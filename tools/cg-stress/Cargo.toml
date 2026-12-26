@@ -1,0 +1,34 @@
+[package]
+name = "cg-stress"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cg-stress"
+path = "src/main.rs"
+
+[features]
+default = ["vulkan"]
+vulkan = ["cg-agg/vulkan", "cg-client/vulkan", "cg-model-burn/vulkan"]
+rocm = ["cg-agg/rocm", "cg-client/rocm", "cg-model-burn/rocm"]
+cuda = ["cg-agg/cuda", "cg-client/cuda", "cg-model-burn/cuda"]
+metal = ["cg-agg/metal", "cg-client/metal", "cg-model-burn/metal"]
+
+[dependencies]
+anyhow.workspace = true
+cg-agg = { path = "../../crates/cg-agg", default-features = false }
+cg-client = { path = "../../crates/cg-client", default-features = false }
+cg-coord = { path = "../../crates/cg-coord" }
+cg-data = { path = "../../crates/cg-data" }
+cg-engine = { path = "../../crates/cg-engine" }
+cg-model-burn = { path = "../../crates/cg-model-burn", default-features = false }
+cg-proto = { path = "../../crates/cg-proto" }
+cg-storage = { path = "../../crates/cg-storage" }
+cg-verify = { path = "../../crates/cg-verify" }
+clap.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

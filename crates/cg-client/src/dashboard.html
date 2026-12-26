@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>CrowdGPT v2 — Volunteer Node</title>
+<style>
+  :root {
+    --bg: #0b0f17;
+    --panel: #131926;
+    --border: #232d42;
+    --text: #e6edf7;
+    --muted: #8b9bb4;
+    --accent: #38bdf8;
+    --green: #34d399;
+    --amber: #fbbf24;
+    --red: #f87171;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.45;
+    padding: 20px;
+    max-width: 1120px;
+    margin: 0 auto;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 20px;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .brand h1 { font-size: 1.35rem; font-weight: 700; letter-spacing: -0.02em; }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 12px;
+    border-radius: 999px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    background: #1e293b;
+    border: 1px solid var(--border);
+  }
+  .badge.ok { color: var(--green); border-color: rgba(52,211,153,0.4); }
+  .badge.warn { color: var(--amber); border-color: rgba(251,191,36,0.4); }
+  .badge.stop { color: var(--red); border-color: rgba(248,113,113,0.4); }
+  .controls { display: flex; gap: 8px; }
+  button {
+    cursor: pointer;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    color: var(--text);
+    padding: 8px 14px;
+    border-radius: 8px;
+    font-weight: 600;
+    font-size: 0.85rem;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  button:hover { background: #1c2538; border-color: var(--accent); }
+  button.danger:hover { border-color: var(--red); color: var(--red); }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 14px;
+    margin-bottom: 18px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px;
+  }
+  .label { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .value { font-size: 1.55rem; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .sub { font-size: 0.82rem; color: var(--muted); margin-top: 4px; }
+  .progress-wrap {
+    margin-top: 10px;
+    background: #0b0f17;
+    border-radius: 999px;
+    height: 10px;
+    overflow: hidden;
+    border: 1px solid var(--border);
+  }
+  .progress-bar {
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, var(--accent), var(--green));
+    transition: width 0.25s ease;
+  }
+  .two-col {
+    display: grid;
+    grid-template-columns: 1.2fr 1fr;
+    gap: 14px;
+    margin-bottom: 18px;
+  }
+  @media (max-width: 820px) { .two-col { grid-template-columns: 1fr; } }
+  svg { width: 100%; height: 140px; display: block; margin-top: 10px; }
+  .log-box {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.78rem;
+    background: #080b12;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px;
+    height: 210px;
+    overflow-y: auto;
+    color: #cbd5e1;
+  }
+  .log-line { padding: 2px 0; border-bottom: 1px solid rgba(255,255,255,0.03); }
+</style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>CrowdGPT v2</h1>
+      <span id="statusBadge" class="badge">Connecting...</span>
+      <span id="versionTag" class="sub"></span>
+    </div>
+    <div class="controls">
+      <button id="pauseBtn" onclick="togglePause()">Pause</button>
+      <button class="danger" onclick="stopWorker()">Graceful Stop</button>
+    </div>
+  </header>
+
+  <div class="grid">
+    <div class="card">
+      <div class="label">Hardware &amp; Precision</div>
+      <div id="deviceName" class="value" style="font-size:1.05rem;">—</div>
+      <div id="backendInfo" class="sub">—</div>
+    </div>
+    <div class="card">
+      <div class="label">Throughput</div>
+      <div id="liveTokS" class="value">0.0 tok/s</div>
+      <div id="calibTokS" class="sub">Calibrated: —</div>
+    </div>
+    <div class="card">
+      <div class="label">Training Loss</div>
+      <div id="lastLoss" class="value">—</div>
+      <div id="stepInfo" class="sub">Global Step: 0</div>
+    </div>
+    <div class="card">
+      <div class="label">Contributions &amp; CGPT2</div>
+      <div id="tokensContributed" class="value">0</div>
+      <div id="netInfo" class="sub">Diffs: 0 · UL/DL: 0 / 0 MiB</div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-bottom:18px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <span class="label">Current Round Progress</span>
+      <span id="roundLabel" class="sub">Round 0 · Local Step 0 / 0</span>
+    </div>
+    <div class="progress-wrap"><div id="progressBar" class="progress-bar"></div></div>
+    <div id="gamingNotice" class="sub" style="margin-top:8px;">Gaming/Activity Auto-Pause: Active</div>
+  </div>
+
+  <div class="two-col">
+    <div class="card">
+      <div class="label">Live Training Loss Curve</div>
+      <svg id="lossSvg" viewBox="0 0 400 120" preserveAspectRatio="none"></svg>
+    </div>
+    <div class="card">
+      <div class="label">Node Metadata</div>
+      <div id="metaBox" class="sub" style="margin-top:8px;line-height:1.8;">—</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="label" style="margin-bottom:8px;">Live Event Log</div>
+    <div id="logBox" class="log-box"></div>
+  </div>
+
+<script>
+let manualPaused = false;
+
+async function togglePause() {
+  const endpoint = manualPaused ? '/api/resume' : '/api/pause';
+  await fetch(endpoint, { method: 'POST' });
+  await refresh();
+}
+
+async function stopWorker() {
+  await fetch('/api/stop', { method: 'POST' });
+  await refresh();
+}
+
+function renderSparkline(svgId, values, color) {
+  const svg = document.getElementById(svgId);
+  if (!values || values.length < 2) {
+    svg.innerHTML = '<text x="12" y="64" fill="#64748b" font-size="13">Waiting for training steps...</text>';
+    return;
+  }
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  const span = Math.max(max - min, 1e-4);
+  const pts = values.map((v, i) => {
+    const x = (i / (values.length - 1)) * 392 + 4;
+    const y = 112 - ((v - min) / span) * 100;
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  }).join(' ');
+  svg.innerHTML =
+    `<polyline fill="none" stroke="${color}" stroke-width="2.2" points="${pts}" />` +
+    `<text x="6" y="14" fill="#8b9bb4" font-size="11">max ${max.toFixed(4)}</text>` +
+    `<text x="6" y="116" fill="#8b9bb4" font-size="11">min ${min.toFixed(4)}</text>`;
+}
+
+async function refresh() {
+  try {
+    const res = await fetch('/api/state');
+    const s = await res.json();
+    manualPaused = !!s.paused_manual;
+    document.getElementById('pauseBtn').textContent = manualPaused ? 'Resume' : 'Pause';
+    document.getElementById('versionTag').textContent = `v${s.version} · ${s.volunteer_id}`;
+
+    const badge = document.getElementById('statusBadge');
+    badge.textContent = s.status;
+    badge.className = 'badge ' + (
+      s.status.includes('Stop') ? 'stop' :
+      s.status.includes('Pause') ? 'warn' : 'ok'
+    );
+
+    document.getElementById('deviceName').textContent = s.device_name;
+    document.getElementById('backendInfo').textContent =
+      `${s.backend} · ${s.precision.toUpperCase()} · ${s.vram_budget_gb.toFixed(1)} GiB Budget`;
+    document.getElementById('liveTokS').textContent = `${s.live_tok_s.toFixed(1)} tok/s`;
+    document.getElementById('calibTokS').textContent = `Calibrated: ${s.calibrated_tok_s.toFixed(1)} tok/s`;
+    document.getElementById('lastLoss').textContent = s.last_loss !== null ? s.last_loss.toFixed(4) : '—';
+    document.getElementById('stepInfo').textContent = `Global Step: ${s.global_step} · Preset: ${s.preset}`;
+    document.getElementById('tokensContributed').textContent = s.total_tokens_contributed.toLocaleString();
+
+    const dlMib = (s.total_downloaded_bytes / (1024*1024)).toFixed(2);
+    const ulMib = (s.total_uploaded_bytes / (1024*1024)).toFixed(2);
+    document.getElementById('netInfo').textContent =
+      `Rounds: ${s.total_rounds_completed} (Diffs: ${s.diff_patch_rounds}) · UL ${ulMib} / DL ${dlMib} MiB`;
+
+    const pct = s.local_steps_total > 0 ? Math.min(100, (s.local_step / s.local_steps_total) * 100) : 0;
+    document.getElementById('progressBar').style.width = `${pct.toFixed(1)}%`;
+    const targetTxt = s.target_rounds > 0 ? ` / ${s.target_rounds}` : ' (continuous)';
+    document.getElementById('roundLabel').textContent =
+      `Round ${s.current_round}${targetTxt} · Local Step ${s.local_step} / ${s.local_steps_total}`;
+
+    document.getElementById('gamingNotice').textContent = s.paused_activity_reason
+      ? `Gaming/Activity Pause ENGAGED: ${s.paused_activity_reason}`
+      : `Gaming/Activity Auto-Pause: ${s.gaming_pause_enabled ? 'Monitoring (idle)' : 'Disabled'}`;
+
+    document.getElementById('metaBox').innerHTML =
+      `Coordinator: <code>${s.coord_url}</code><br>` +
+      `Uptime: <strong>${s.uptime_secs}s</strong><br>` +
+      `Volunteer ID: <code>${s.volunteer_id}</code><br>` +
+      `Wire Format: <strong>CGPT2 Block-INT4 + Zstd</strong>`;
+
+    renderSparkline('lossSvg', s.loss_history, '#38bdf8');
+
+    const logBox = document.getElementById('logBox');
+    logBox.innerHTML = s.event_log.map(l => `<div class="log-line">${l.replace(/</g,'&lt;')}</div>`).join('');
+    logBox.scrollTop = logBox.scrollHeight;
+  } catch (e) {
+    document.getElementById('statusBadge').textContent = 'Disconnected';
+  }
+}
+
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>

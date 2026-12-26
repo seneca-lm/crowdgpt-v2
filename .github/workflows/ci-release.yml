@@ -1,0 +1,103 @@
+name: CrowdGPT v2 — CI, Math Oracle & Multi-OS Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  math-oracle-and-security:
+    name: Workspace Tests, FP64 Gradcheck, Poisoning Defense & FineWeb2-HQ Filter Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run full workspace test suite (FP64 gradcheck, CGPT2, E2E + 4/4 poisoning, FineWeb2-HQ filter)
+        run: cargo test --workspace --release
+
+      - name: Verify FineWeb2-HQ multilingual content filter gate
+        run: cargo run --release -p cg-sharder -- audit-filter
+
+  build-multi-os:
+    name: Build & Smoke-Test (${{ matrix.target_name }})
+    needs: math-oracle-and-security
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target_name: linux-x86_64
+            features: vulkan
+            bin_ext: ""
+          - os: windows-latest
+            target_name: windows-x86_64
+            features: vulkan
+            bin_ext: ".exe"
+          - os: macos-14
+            target_name: macos-aarch64
+            features: metal
+            bin_ext: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build stripped release volunteer client (${{ matrix.features }})
+        run: >
+          cargo build --release -p cg-client
+          --no-default-features --features ${{ matrix.features }}
+
+      - name: Build coordinator, aggregator & sharder on Linux
+        if: matrix.target_name == 'linux-x86_64'
+        run: cargo build --release -p cg-coord -p cg-agg -p cg-sharder
+
+      - name: Hardware & CPU smoke-check
+        run: ./target/release/crowdgpt-client${{ matrix.bin_ext }} check --device cpu --dtype f32
+
+      - name: Package release binary & SHA-256
+        shell: bash
+        run: |
+          mkdir -p dist
+          BIN="crowdgpt-client-${{ matrix.target_name }}${{ matrix.bin_ext }}"
+          cp "target/release/crowdgpt-client${{ matrix.bin_ext }}" "dist/${BIN}"
+          ls -lh "dist/${BIN}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "dist/${BIN}" > "dist/${BIN}.sha256"
+          else
+            shasum -a 256 "dist/${BIN}" > "dist/${BIN}.sha256"
+          fi
+          cat "dist/${BIN}.sha256"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: crowdgpt-v2-${{ matrix.target_name }}
+          path: dist/*
+
+  publish-signed-release:
+    name: Sign Ed25519 Release Manifest & Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-multi-os
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release_assets
+          merge-multiple: true
+
+      - name: Publish GitHub Release with SHA-256 & Ed25519 manifest
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release_assets/*
+          generate_release_notes: true

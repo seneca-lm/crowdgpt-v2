@@ -1,0 +1,134 @@
+use crate::device::PrecisionMode;
+use cg_proto::ModelSpec;
+use serde::{Deserialize, Serialize};
+
+/// Static memory & chunking plan computed BEFORE allocating GPU tensors so Burn never hits OOM panic.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VramBudgetPlan {
+    pub vram_limit_bytes: u64,
+    pub compute_precision: PrecisionMode,
+    pub micro_batch: usize,
+    pub seq_len: usize,
+    pub ce_chunk_tokens: usize,
+    pub attn_tile: usize,
+    pub checkpoint_blocks: bool,
+    pub offload_optimizer_to_host: bool,
+    pub offload_engram_to_host: bool,
+    pub est_gpu_weights_bytes: u64,
+    pub est_gpu_grad_scratch_bytes: u64,
+    pub est_gpu_activations_bytes: u64,
+    pub est_gpu_peak_bytes: u64,
+    pub est_host_ram_bytes: u64,
+    pub fits_budget: bool,
+}
+
+pub struct VramBudgetPlanner;
+
+impl VramBudgetPlanner {
+    pub fn plan(
+        spec: &ModelSpec,
+        vram_limit_bytes: u64,
+        precision: PrecisionMode,
+        requested_batch: usize,
+        seq_len: usize,
+    ) -> VramBudgetPlan {
+        let elem_bytes = precision.bytes_per_element() as u64;
+        let core_params = spec.core_param_count() as u64;
+        let engram_params = spec.engram_table_param_count() as u64;
+
+        // GPU-resident weights in compute dtype (BF16/F16 = 2B, F32 = 4B)
+        let est_gpu_weights_bytes = core_params * elem_bytes;
+
+        // Host RAM: FP32 master + AdamW m + AdamW v (12 B/param) + Engram table + AdamW (12 B/param)
+        let offload_optimizer_to_host = vram_limit_bytes < 20 * 1024 * 1024 * 1024;
+        let offload_engram_to_host = spec.engram.is_some();
+
+        // When optimizer is offloaded, GPU holds at most one block's autodiff graph + persistent
+        // BF16/FP32 gradient accumulator or streaming grad buffer.
+        // In our Gate-0 resident-weight engine:
+        // - GPU holds resident compute weights (core_params * elem_bytes)
+        // - Block-level activation checkpointing keeps only boundary activations:
+        //   (effective_layers + 4) * B * T * D * elem_bytes
+        // - Single-block backward workspace + chunked CE logits ([ce_chunk, vocab] * 4B)
+        let mut micro_batch = requested_batch.max(1);
+        let mut ce_chunk_tokens = spec.chunked_ce_tokens.max(2048).min(2048);
+        let mut attn_tile = if vram_limit_bytes <= 9 * 1024 * 1024 * 1024 {
+            256
+        } else {
+            512
+        };
+
+        let safe_ceiling = (vram_limit_bytes as f64 * 0.88) as u64;
+
+        let estimate = |b: usize, ce_chunk: usize, tile: usize| -> (u64, u64, u64) {
+            let boundary_count = (spec.effective_layers() + 6) as u64;
+            let boundary_bytes =
+                boundary_count * (b as u64) * (seq_len as u64) * (spec.hidden_size as u64) * elem_bytes;
+            // Single-block transient graph + attention tile + chunked CE logits (FP32)
+            let attn_bytes = (b as u64)
+                * (spec.num_attention_heads as u64)
+                * (tile as u64)
+                * (seq_len as u64)
+                * 4
+                * 3;
+            // Fused CubeCL CE+ZLoss stores only logits + d_logits in compute_dtype (no FP32 log_softmax tape!)
+            let ce_bytes = (ce_chunk as u64) * (spec.vocab_size as u64) * elem_bytes * 2;
+            // Peak single-block MLP/proj activation + grad scratch
+            let block_scratch = (b as u64)
+                * (seq_len as u64)
+                * (spec.intermediate_size as u64)
+                * 4
+                * 6;
+            let act_bytes = boundary_bytes + attn_bytes.max(ce_bytes).max(block_scratch);
+            // Gradient accumulator on GPU (F32 when comfortable, BF16/host-streamed on tight 8 GB)
+            let grad_bytes = if offload_optimizer_to_host {
+                // Keep only current block + tied embedding grad on GPU (~256-512 MB)
+                let emb_grad = (spec.vocab_size as u64) * (spec.hidden_size as u64) * 4;
+                emb_grad + 256 * 1024 * 1024
+            } else {
+                core_params * 4
+            };
+            // Runtime allocator & CubeCL cache overhead (~450 MB)
+            let runtime_overhead = 450 * 1024 * 1024;
+            let peak = est_gpu_weights_bytes + act_bytes + grad_bytes + runtime_overhead;
+            (grad_bytes, act_bytes, peak)
+        };
+
+        let (mut grad_bytes, mut act_bytes, mut peak) = estimate(micro_batch, ce_chunk_tokens, attn_tile);
+
+        // Deterministically step down chunking & micro-batch before ever risking OOM
+        while peak > safe_ceiling && ce_chunk_tokens > 128 {
+            ce_chunk_tokens /= 2;
+            (grad_bytes, act_bytes, peak) = estimate(micro_batch, ce_chunk_tokens, attn_tile);
+        }
+        while peak > safe_ceiling && attn_tile > 128 {
+            attn_tile /= 2;
+            (grad_bytes, act_bytes, peak) = estimate(micro_batch, ce_chunk_tokens, attn_tile);
+        }
+        while peak > safe_ceiling && micro_batch > 1 {
+            micro_batch /= 2;
+            (grad_bytes, act_bytes, peak) = estimate(micro_batch, ce_chunk_tokens, attn_tile);
+        }
+
+        let est_host_ram_bytes =
+            (core_params + engram_params) * 12 + (core_params * 4);
+
+        VramBudgetPlan {
+            vram_limit_bytes,
+            compute_precision: precision,
+            micro_batch,
+            seq_len,
+            ce_chunk_tokens,
+            attn_tile,
+            checkpoint_blocks: true,
+            offload_optimizer_to_host,
+            offload_engram_to_host,
+            est_gpu_weights_bytes,
+            est_gpu_grad_scratch_bytes: grad_bytes,
+            est_gpu_activations_bytes: act_bytes,
+            est_gpu_peak_bytes: peak,
+            est_host_ram_bytes,
+            fits_budget: peak <= vram_limit_bytes,
+        }
+    }
+}

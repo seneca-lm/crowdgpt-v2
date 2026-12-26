@@ -1,0 +1,24 @@
+[package]
+name = "cg-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["vulkan"]
+rocm = ["cg-model-burn/rocm"]
+vulkan = ["cg-model-burn/vulkan"]
+cuda = ["cg-model-burn/cuda"]
+metal = ["cg-model-burn/metal"]
+
+[dependencies]
+anyhow.workspace = true
+cg-codec = { path = "../../crates/cg-codec" }
+cg-engine = { path = "../../crates/cg-engine" }
+cg-model-burn = { path = "../../crates/cg-model-burn", default-features = false }
+cg-proto = { path = "../../crates/cg-proto" }
+clap.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true

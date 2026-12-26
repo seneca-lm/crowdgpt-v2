@@ -1,0 +1,28 @@
+[package]
+name = "cg-model-burn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["vulkan"]
+rocm = ["burn/rocm"]
+vulkan = ["burn/vulkan"]
+cuda = ["burn/cuda"]
+metal = ["burn/metal"]
+
+[dependencies]
+anyhow.workspace = true
+burn.workspace = true
+burn-backend.workspace = true
+burn-cubecl.workspace = true
+burn-fusion.workspace = true
+burn-ir.workspace = true
+cubecl.workspace = true
+cg-engine = { path = "../cg-engine" }
+cg-proto = { path = "../cg-proto" }
+half.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true

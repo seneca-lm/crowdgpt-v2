@@ -1,0 +1,58 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/cg-proto",
+    "crates/cg-codec",
+    "crates/cg-data",
+    "crates/cg-storage",
+    "crates/cg-engine",
+    "crates/cg-model-burn",
+    "crates/cg-verify",
+    "crates/cg-coord",
+    "crates/cg-agg",
+    "crates/cg-client",
+    "tools/cg-bench",
+    "tools/cg-sharder",
+    "tools/cg-stress",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "GPL-3.0-only"
+
+[workspace.dependencies]
+anyhow = "1.0"
+axum = "0.8"
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive"] }
+crossterm = "0.28"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+half = "2.7"
+hex = "0.4"
+rand = "0.8"
+ratatui = "0.29"
+rayon = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "signal"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+zstd = "0.11"
+
+# Burn 0.22 + CubeCL unified GPU compute stack
+burn = { version = "0.22.1", default-features = false, features = ["std", "autodiff", "flex", "fusion", "autotune", "extension"] }
+burn-backend = { version = "0.22.1", default-features = false, features = ["std"] }
+burn-cubecl = { version = "0.22.1", default-features = false, features = ["std", "fusion"] }
+burn-fusion = { version = "0.22.1", default-features = false }
+burn-ir = { version = "0.22.1", default-features = false }
+cubecl = { version = "0.11.4", default-features = false, features = ["std"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

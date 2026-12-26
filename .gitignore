@@ -1,0 +1,23 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Runtime state, databases & local object store
+coord_state/
+*.db
+*.db-shm
+*.db-wal
+*.safetensors
+*.cgpt2
+*.cgs1
+dist/
+release_assets/
+
+# Large generated PyTorch reference fixtures (regenerable via tools/cg-oracle)
+tests/golden_fixtures/*.json
+
+# OS / Editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

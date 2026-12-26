@@ -1,0 +1,17 @@
+[package]
+name = "cg-verify"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cg-codec = { path = "../cg-codec" }
+cg-data = { path = "../cg-data" }
+cg-engine = { path = "../cg-engine" }
+cg-model-burn = { path = "../cg-model-burn" }
+cg-proto = { path = "../cg-proto" }
+rayon.workspace = true
+serde.workspace = true
+sha2.workspace = true

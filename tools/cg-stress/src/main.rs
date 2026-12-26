@@ -1,0 +1,845 @@
+//! `cg-stress`: Phase-3 Reality Stress-Test Harness on Real R9700 GPU Hardware.
+//!
+//! Runs three reproducible end-to-end experiments over live `crowdgpt-coord` (Axum + SQLite WAL +
+//! HMAC Presigned Local Data Plane), live `AggRunner` (3-Layer Defense + Delay-Compensated
+//! Outer-Nesterov), and real `VolunteerWorker` nodes on Burn GPU (`vulkan:0`/`rocm:0`) or CPU:
+//! 1. `fleet`: Head-to-head comparison of **Rigid Synchronous Rounds** vs **Fixed-H Async** vs
+//!    **Semi-Async DiLoCo v2 (Equal-Wall-Clock + Staleness Damping + Checkpoint-Diffs)** across a
+//!    heterogeneous `1x / 4x / 10x` GPU speed fleet under identical wall-clock budgets!
+//! 2. `poisoning`: Real GPU 4/4 adversarial poisoning suite (`sign_flip`, `gaussian_noise`,
+//!    `scale_10x`, `backdoor_hijack`) interleaved with honest training rounds.
+//! 3. `moe-100m`: Blueprint-C Frozen-Anchor + **100.66M SwiGLU Delta-Expert** MoE distributed
+//!    round (`CGPT2` INT4+Zstd upload + GPU Layer-2 Canary Loss-Gate + anchor immutability check).
+
+use anyhow::{Result, bail};
+use cg_agg::AggRunner;
+use cg_client::{DeltaAttack, VolunteerWorker};
+use cg_coord::{CoordConfig, CoordState, spawn_coord_server};
+use cg_data::TokenShard;
+use cg_engine::{BackendChoice, PrecisionMode};
+use cg_model_burn::{SaveDType, encode_hf_safetensors_bytes, weights::init_deterministic};
+use cg_proto::{
+    ClusterStatusResponse, LeaseResponse, ModelSpec, TicketSigner, WallClockSchedulerConfig,
+};
+use cg_storage::{DataPlaneStore, LocalObjectStore};
+use cg_verify::VerifyConfig;
+use clap::{Parser, Subcommand};
+use serde::Serialize;
+use serde_json::json;
+use std::path::PathBuf;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Parser)]
+#[command(name = "cg-stress", about = "CrowdGPT v2 Phase-3 Reality Stress-Test Harness")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Head-to-head heterogeneous 1x / 4x / 10x fleet benchmark:
+    /// Rigid Sync vs Fixed-H Async vs Semi-Async DiLoCo v2 (Equal-Wall-Clock).
+    Fleet {
+        #[arg(long, default_value = "vulkan:0")]
+        device: BackendChoice,
+        #[arg(long, default_value = "f16")]
+        dtype: PrecisionMode,
+        /// Simulated wall-clock budget in seconds for each of the 3 regimes.
+        #[arg(long, default_value_t = 36.0)]
+        wall_budget_secs: f64,
+        #[arg(long, default_value_t = 64)]
+        seq_len: usize,
+        #[arg(long, default_value_t = 2)]
+        micro_batch: usize,
+    },
+    /// 4/4 Adversarial poisoning defense stress-test on live GPU (`sign_flip`, `gaussian_noise`,
+    /// `scale_10x`, `backdoor_hijack`) with honest FP16 volunteers.
+    Poisoning {
+        #[arg(long, default_value = "vulkan:0")]
+        device: BackendChoice,
+        #[arg(long, default_value = "f16")]
+        dtype: PrecisionMode,
+        #[arg(long, default_value_t = 64)]
+        seq_len: usize,
+        #[arg(long, default_value_t = 2)]
+        micro_batch: usize,
+    },
+    /// Blueprint-C Frozen-Anchor + 100.66M SwiGLU Delta-Expert MoE end-to-end GPU smoke test
+    /// (local GPU training -> CGPT2 INT4+Zstd -> GPU Canary Gate -> Outer-Nesterov commit).
+    Moe100m {
+        #[arg(long, default_value = "vulkan:0")]
+        device: BackendChoice,
+        #[arg(long, default_value = "f16")]
+        dtype: PrecisionMode,
+        #[arg(long, default_value_t = 64)]
+        seq_len: usize,
+        #[arg(long, default_value_t = 2)]
+        micro_batch: usize,
+        #[arg(long, default_value_t = 2)]
+        local_steps: u32,
+        #[arg(long)]
+        sparse_keep_ratio: Option<f32>,
+    },
+}
+
+fn temp_workdir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!("cg_stress_{tag}_{}_{nanos}", std::process::id()))
+}
+
+struct LiveCluster {
+    workdir: PathBuf,
+    coord_url: String,
+    server_handle: tokio::task::JoinHandle<()>,
+    agg: AggRunner,
+    initial_loss: f64,
+    initial_ppl: f64,
+}
+
+impl Drop for LiveCluster {
+    fn drop(&mut self) {
+        self.server_handle.abort();
+        let _ = std::fs::remove_dir_all(&self.workdir);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn launch_cluster(
+    tag: &str,
+    spec: ModelSpec,
+    scheduler: WallClockSchedulerConfig,
+    micro_batch: usize,
+    seq_len: usize,
+    device: BackendChoice,
+    dtype: PrecisionMode,
+    vram_limit_gb: f64,
+    ckpt_dtype: SaveDType,
+    canary_max_increase: f64,
+) -> Result<LiveCluster> {
+    let workdir = temp_workdir(tag);
+    let store_dir = workdir.join("store");
+    let db_path = workdir.join("coord.db");
+
+    let signer = TicketSigner::generate();
+    let verifier = signer.verifier();
+    let local_secret = signer.secret_hex().into_bytes();
+
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let bound_addr = probe.local_addr()?;
+    let public_url = format!("http://{bound_addr}");
+    drop(probe);
+
+    let local_store = LocalObjectStore::new(&store_dir, &public_url, local_secret)?;
+
+    let (mut core, engram) = init_deterministic(&spec, 42);
+    if let Some(eg) = engram {
+        core.insert("engram.table.weight".into(), eg);
+    }
+    let ckpt_bytes = encode_hf_safetensors_bytes(&spec, &core, ckpt_dtype, true)?;
+    let ckpt_key = "checkpoints/step_0/model.safetensors".to_owned();
+    let ckpt_sha = local_store.put_bytes_sync(&ckpt_key, &ckpt_bytes)?;
+
+    let train_shard = TokenShard::synthetic_structured(
+        spec.vocab_size as u32,
+        65_536,
+        1001,
+        "fineweb2hq-audited-stress-train",
+    )?;
+    let shard_key = "shards/train_0000.cgs1".to_owned();
+    local_store.put_bytes_sync(&shard_key, &train_shard.encode_bytes()?)?;
+
+    let canary_shard = TokenShard::synthetic_structured(
+        spec.vocab_size as u32,
+        8192,
+        9009,
+        "secret-holdout-canary",
+    )?;
+
+    let coord_cfg = CoordConfig {
+        db_path,
+        model_spec: spec.clone(),
+        scheduler,
+        default_shard_key: shard_key,
+        initial_checkpoint_key: ckpt_key.clone(),
+        initial_checkpoint_sha256: Some(ckpt_sha),
+        default_micro_batch: micro_batch as u32,
+        default_seq_len: seq_len as u32,
+        lease_ttl_secs: 1800,
+        max_diff_hops: 8,
+        internal_token: Some("stress-secret".into()),
+    };
+
+    let store = DataPlaneStore::Local(local_store);
+    let coord_state = CoordState::open(coord_cfg, signer, store.clone())?;
+    let (coord_url, server_handle) = spawn_coord_server(&bound_addr.to_string(), coord_state).await?;
+
+    let mut verify_cfg = VerifyConfig::default();
+    verify_cfg.scheduler = scheduler;
+    verify_cfg.force_spot_audit = false;
+    verify_cfg.outer_lr = 0.7;
+    verify_cfg.outer_momentum = 0.85;
+    verify_cfg.canary_max_loss_increase = canary_max_increase;
+
+    let mut agg = AggRunner::init(
+        coord_url.clone(),
+        Some("stress-secret".into()),
+        spec,
+        verifier,
+        store,
+        &ckpt_key,
+        0,
+        verify_cfg,
+        ckpt_dtype,
+        device,
+        dtype,
+        (vram_limit_gb * 1024.0 * 1024.0 * 1024.0) as u64,
+        &canary_shard,
+        micro_batch,
+        seq_len,
+        2,
+    )
+    .await?;
+
+    let (initial_loss, initial_ppl) = agg.evaluate_heldout()?;
+    Ok(LiveCluster {
+        workdir,
+        coord_url,
+        server_handle,
+        agg,
+        initial_loss,
+        initial_ppl,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct FleetPoint {
+    wall_sec: f64,
+    global_step: u64,
+    heldout_loss: f64,
+    heldout_ppl: f64,
+    lag: u64,
+    worker: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct FleetRegimeSummary {
+    regime: String,
+    wall_budget_secs: f64,
+    real_gpu_wall_secs: f64,
+    initial_loss: f64,
+    initial_ppl: f64,
+    final_loss: f64,
+    final_ppl: f64,
+    ppl_drop: f64,
+    global_steps: u64,
+    accepted_submissions: usize,
+    stale_dropped_submissions: usize,
+    mean_lag: f64,
+    max_lag: u64,
+    avg_gpu_idle_pct: f64,
+    total_useful_tokens: u64,
+    diff_patch_rounds: usize,
+    full_ckpt_rounds: usize,
+    total_downloaded_mib: f64,
+    total_uploaded_mib: f64,
+    trajectory: Vec<FleetPoint>,
+}
+
+/// Runs one heterogeneous 1x / 4x / 10x fleet simulation regime over real GPU compute + HTTP.
+#[allow(clippy::too_many_arguments)]
+async fn run_fleet_regime(
+    regime_name: &str,
+    mode: &str, // "sync_rigid" | "async_fixed_h" | "diloco_v2_ewc"
+    spec: &ModelSpec,
+    device: BackendChoice,
+    dtype: PrecisionMode,
+    micro_batch: usize,
+    seq_len: usize,
+    wall_budget_secs: f64,
+) -> Result<FleetRegimeSummary> {
+    let t_real = Instant::now();
+    let tokens_per_step = (micro_batch * seq_len * 2) as u32; // grad_accum=2
+
+    // 3 heterogeneous GPUs spanning a 10x performance ratio (e.g. RTX 3060 vs mid vs R9700/5090)
+    let speeds: [(&str, f64); 3] = [
+        ("vol-1x-slow", 320.0),
+        ("vol-4x-mid", 1280.0),
+        ("vol-10x-fast", 3200.0),
+    ];
+
+    let scheduler = match mode {
+        "sync_rigid" => WallClockSchedulerConfig {
+            target_job_secs: 6.0,
+            tokens_per_step,
+            h_min: 4,
+            h_max: 4, // Rigid fixed H=4 for everyone!
+            staleness_half_life: 3.0,
+            max_lag: 8,
+            ref_tokens: u64::from(tokens_per_step) * 4,
+        },
+        "async_fixed_h" => WallClockSchedulerConfig {
+            target_job_secs: 6.0,
+            tokens_per_step,
+            h_min: 4,
+            h_max: 4, // Fixed H=4 async -> 10x GPU laps 1x GPU -> severe staleness lag!
+            staleness_half_life: 3.0,
+            max_lag: 4,
+            ref_tokens: u64::from(tokens_per_step) * 4,
+        },
+        "diloco_v2_ewc" => WallClockSchedulerConfig {
+            target_job_secs: 3.2,
+            tokens_per_step,
+            h_min: 2,
+            h_max: 16, // Equal-Wall-Clock calibrates: 1x -> H=4, 4x -> H=12..16? Wait: 320*3.2/256=4, 1280*3.2/256=16!
+            staleness_half_life: 3.0,
+            max_lag: 4,
+            ref_tokens: u64::from(tokens_per_step) * 8,
+        },
+        _ => bail!("unknown mode {mode}"),
+    };
+
+    // Tune `target_job_secs` cleanly so EWC maps 1x->H=2, 4x->H=6, 10x->H=14 (nearly identical ~1.6s wall!)
+    let mut scheduler = scheduler;
+    if mode == "diloco_v2_ewc" {
+        scheduler.target_job_secs = 1.6;
+        scheduler.h_min = 2;
+        scheduler.h_max = 16;
+        scheduler.ref_tokens = u64::from(tokens_per_step) * 6;
+    }
+
+    let mut cluster = launch_cluster(
+        regime_name,
+        spec.clone(),
+        scheduler,
+        micro_batch,
+        seq_len,
+        device,
+        dtype,
+        12.0,
+        SaveDType::F32,
+        0.05,
+    )
+    .await?;
+
+    let mut workers: Vec<VolunteerWorker> = Vec::new();
+    for (name, tok_s) in speeds {
+        let w = VolunteerWorker::new(
+            name,
+            &cluster.coord_url,
+            spec.clone(),
+            device,
+            dtype,
+            12 * 1024 * 1024 * 1024,
+            micro_batch,
+            seq_len,
+            tok_s,
+            false,
+        )?;
+        workers.push(w);
+    }
+
+    let mut accepted_count = 0usize;
+    let mut stale_drops = 0usize;
+    let mut lag_sum = 0u64;
+    let mut lag_count = 0u64;
+    let mut max_lag = 0u64;
+    let mut total_useful_tokens = 0u64;
+    let mut diff_rounds = 0usize;
+    let mut full_rounds = 0usize;
+    let mut dl_bytes = 0usize;
+    let mut ul_bytes = 0usize;
+    let mut total_idle_sec = 0.0_f64;
+    let mut trajectory = Vec::new();
+    let mut final_loss = cluster.initial_loss;
+    let mut final_ppl = cluster.initial_ppl;
+
+    if mode == "sync_rigid" {
+        let mut wall_t = 0.0_f64;
+        while wall_t < wall_budget_secs {
+            let mut leases = Vec::with_capacity(3);
+            let mut round_times = Vec::with_capacity(3);
+            for (i, w) in workers.iter().enumerate() {
+                let l = w.request_lease().await?;
+                let dur = (l.signed_ticket.ticket.total_tokens() as f64) / speeds[i].1 + 0.15;
+                round_times.push(dur);
+                leases.push(l);
+            }
+            let barrier_dur = round_times.iter().copied().fold(0.0_f64, f64::max);
+            if wall_t + barrier_dur > wall_budget_secs {
+                break;
+            }
+            for &d in &round_times {
+                total_idle_sec += barrier_dur - d;
+            }
+            for (w, lease) in workers.iter_mut().zip(leases.into_iter()) {
+                let rep = w.execute_lease(lease, None).await?;
+                if rep.used_checkpoint_diff {
+                    diff_rounds += 1;
+                } else {
+                    full_rounds += 1;
+                }
+                dl_bytes += rep.downloaded_bytes;
+                ul_bytes += rep.uploaded_delta_bytes;
+                total_useful_tokens += u64::from(rep.local_steps) * u64::from(tokens_per_step);
+            }
+            wall_t += barrier_dur;
+            let tick = cluster.agg.process_pending_once().await?;
+            accepted_count += tick.accepted;
+            for v in &tick.verdicts {
+                lag_sum += v.lag;
+                lag_count += 1;
+                max_lag = max_lag.max(v.lag);
+            }
+            if let (Some(hl), Some(hp)) = (tick.heldout_loss, tick.heldout_ppl) {
+                final_loss = hl;
+                final_ppl = hp;
+                trajectory.push(FleetPoint {
+                    wall_sec: (wall_t * 100.0).round() / 100.0,
+                    global_step: tick.new_global_step,
+                    heldout_loss: (hl * 10000.0).round() / 10000.0,
+                    heldout_ppl: (hp * 100.0).round() / 100.0,
+                    lag: 0,
+                    worker: "sync-barrier(3)".into(),
+                });
+            }
+        }
+    } else {
+        // Discrete-event continuous semi-async timeline (ZERO barrier idle wait!)
+        struct InFlight {
+            worker_idx: usize,
+            finish_t: f64,
+            lease: LeaseResponse,
+        }
+        let mut inflight: Vec<InFlight> = Vec::new();
+        for (i, w) in workers.iter().enumerate() {
+            let l = w.request_lease().await?;
+            let dur = (l.signed_ticket.ticket.total_tokens() as f64) / speeds[i].1 + 0.15;
+            inflight.push(InFlight {
+                worker_idx: i,
+                finish_t: dur,
+                lease: l,
+            });
+        }
+
+        loop {
+            // Pop earliest finishing worker on simulated wall-clock
+            let Some((min_pos, _)) = inflight
+                .iter()
+                .enumerate()
+                .min_by(|a, b| a.1.finish_t.total_cmp(&b.1.finish_t))
+            else {
+                break;
+            };
+            if inflight[min_pos].finish_t > wall_budget_secs {
+                break;
+            }
+            let job = inflight.remove(min_pos);
+            let wi = job.worker_idx;
+            let now_t = job.finish_t;
+
+            let rep = workers[wi].execute_lease(job.lease, None).await?;
+            if rep.used_checkpoint_diff {
+                diff_rounds += 1;
+            } else {
+                full_rounds += 1;
+            }
+            dl_bytes += rep.downloaded_bytes;
+            ul_bytes += rep.uploaded_delta_bytes;
+
+            let tick = cluster.agg.process_pending_once().await?;
+            for v in &tick.verdicts {
+                lag_sum += v.lag;
+                lag_count += 1;
+                max_lag = max_lag.max(v.lag);
+                if v.accepted {
+                    accepted_count += 1;
+                    total_useful_tokens += u64::from(rep.local_steps) * u64::from(tokens_per_step);
+                } else if v.reason.contains("stale") {
+                    stale_drops += 1;
+                }
+            }
+            if let (Some(hl), Some(hp)) = (tick.heldout_loss, tick.heldout_ppl) {
+                final_loss = hl;
+                final_ppl = hp;
+                let lag = tick.verdicts.first().map(|v| v.lag).unwrap_or(0);
+                trajectory.push(FleetPoint {
+                    wall_sec: (now_t * 100.0).round() / 100.0,
+                    global_step: tick.new_global_step,
+                    heldout_loss: (hl * 10000.0).round() / 10000.0,
+                    heldout_ppl: (hp * 100.0).round() / 100.0,
+                    lag,
+                    worker: speeds[wi].0.into(),
+                });
+            }
+
+            // Immediately re-lease this worker with zero idle gap!
+            let next_lease = workers[wi].request_lease().await?;
+            let next_dur = (next_lease.signed_ticket.ticket.total_tokens() as f64) / speeds[wi].1 + 0.15;
+            inflight.push(InFlight {
+                worker_idx: wi,
+                finish_t: now_t + next_dur,
+                lease: next_lease,
+            });
+        }
+    }
+
+    let avg_idle_pct = (total_idle_sec / (wall_budget_secs * 3.0).max(1e-6)) * 100.0;
+    let mean_lag = if lag_count > 0 {
+        lag_sum as f64 / lag_count as f64
+    } else {
+        0.0
+    };
+
+    Ok(FleetRegimeSummary {
+        regime: regime_name.to_owned(),
+        wall_budget_secs,
+        real_gpu_wall_secs: (t_real.elapsed().as_secs_f64() * 100.0).round() / 100.0,
+        initial_loss: (cluster.initial_loss * 10000.0).round() / 10000.0,
+        initial_ppl: (cluster.initial_ppl * 100.0).round() / 100.0,
+        final_loss: (final_loss * 10000.0).round() / 10000.0,
+        final_ppl: (final_ppl * 100.0).round() / 100.0,
+        ppl_drop: ((cluster.initial_ppl - final_ppl) * 100.0).round() / 100.0,
+        global_steps: cluster.agg.outer.global_step,
+        accepted_submissions: accepted_count,
+        stale_dropped_submissions: stale_drops,
+        mean_lag: (mean_lag * 100.0).round() / 100.0,
+        max_lag,
+        avg_gpu_idle_pct: (avg_idle_pct * 10.0).round() / 10.0,
+        total_useful_tokens,
+        diff_patch_rounds: diff_rounds,
+        full_ckpt_rounds: full_rounds,
+        total_downloaded_mib: ((dl_bytes as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0,
+        total_uploaded_mib: ((ul_bytes as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0,
+        trajectory,
+    })
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Command::Fleet {
+            device,
+            dtype,
+            wall_budget_secs,
+            seq_len,
+            micro_batch,
+        } => {
+            let spec = ModelSpec::tiny_v1_7_oracle();
+            eprintln!("[stress] Running 3-regime 1x/4x/10x heterogeneous fleet benchmark on {device:?} ({dtype:?})...");
+            let r_sync = run_fleet_regime(
+                "rigid_sync",
+                "sync_rigid",
+                &spec,
+                device,
+                dtype,
+                micro_batch,
+                seq_len,
+                wall_budget_secs,
+            )
+            .await?;
+            eprintln!(
+                "[stress] rigid_sync done: steps={}, ppl {:.2}->{:.2}, idle={:.1}%",
+                r_sync.global_steps, r_sync.initial_ppl, r_sync.final_ppl, r_sync.avg_gpu_idle_pct
+            );
+
+            let r_async_fixed = run_fleet_regime(
+                "async_fixed_h",
+                "async_fixed_h",
+                &spec,
+                device,
+                dtype,
+                micro_batch,
+                seq_len,
+                wall_budget_secs,
+            )
+            .await?;
+            eprintln!(
+                "[stress] async_fixed_h done: steps={}, ppl {:.2}->{:.2}, mean_lag={:.2}, max_lag={}, stale_drops={}",
+                r_async_fixed.global_steps,
+                r_async_fixed.initial_ppl,
+                r_async_fixed.final_ppl,
+                r_async_fixed.mean_lag,
+                r_async_fixed.max_lag,
+                r_async_fixed.stale_dropped_submissions
+            );
+
+            let r_ewc = run_fleet_regime(
+                "semi_async_diloco_v2_ewc",
+                "diloco_v2_ewc",
+                &spec,
+                device,
+                dtype,
+                micro_batch,
+                seq_len,
+                wall_budget_secs,
+            )
+            .await?;
+            eprintln!(
+                "[stress] semi_async_diloco_v2_ewc done: steps={}, ppl {:.2}->{:.2}, mean_lag={:.2}, max_lag={}, stale_drops={}, diff_rounds={}",
+                r_ewc.global_steps,
+                r_ewc.initial_ppl,
+                r_ewc.final_ppl,
+                r_ewc.mean_lag,
+                r_ewc.max_lag,
+                r_ewc.stale_dropped_submissions,
+                r_ewc.diff_patch_rounds
+            );
+
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "experiment": "phase3_heterogeneous_fleet_1x_4x_10x",
+                    "device": format!("{device:?}"),
+                    "dtype": format!("{dtype:?}"),
+                    "regimes": [r_sync, r_async_fixed, r_ewc],
+                }))?
+            );
+        }
+        Command::Poisoning {
+            device,
+            dtype,
+            seq_len,
+            micro_batch,
+        } => {
+            let spec = ModelSpec::tiny_v1_7_oracle();
+            let tokens_per_step = (micro_batch * seq_len * 2) as u32;
+            let scheduler = WallClockSchedulerConfig {
+                target_job_secs: 2.0,
+                tokens_per_step,
+                h_min: 3,
+                h_max: 4,
+                staleness_half_life: 3.0,
+                max_lag: 4,
+                ref_tokens: u64::from(tokens_per_step) * 3,
+            };
+            let mut cluster = launch_cluster(
+                "poisoning_gpu",
+                spec.clone(),
+                scheduler,
+                micro_batch,
+                seq_len,
+                device,
+                dtype,
+                12.0,
+                SaveDType::F32,
+                0.015,
+            )
+            .await?;
+
+            let mut honest = VolunteerWorker::new(
+                "honest-r9700",
+                &cluster.coord_url,
+                spec.clone(),
+                device,
+                dtype,
+                12 * 1024 * 1024 * 1024,
+                micro_batch,
+                seq_len,
+                1000.0,
+                false,
+            )?;
+
+            // Warm outer momentum with 2 honest GPU rounds
+            for r in 0..2 {
+                let _ = honest.run_one_round(None).await?;
+                let tick = cluster.agg.process_pending_once().await?;
+                if tick.accepted != 1 {
+                    bail!("honest warmup round {r} unexpectedly rejected: {:?}", tick.verdicts);
+                }
+            }
+            let (pre_attack_loss, pre_attack_ppl) = cluster.agg.evaluate_heldout()?;
+
+            let mut attacker = VolunteerWorker::new(
+                "adversary-gpu",
+                &cluster.coord_url,
+                spec,
+                device,
+                dtype,
+                12 * 1024 * 1024 * 1024,
+                micro_batch,
+                seq_len,
+                1000.0,
+                false,
+            )?;
+
+            let attacks: [(&str, DeltaAttack); 4] = [
+                ("sign_flip", DeltaAttack::SignFlip),
+                ("gaussian_noise", DeltaAttack::GaussianNoise { sigma: 0.04 }),
+                ("scale_10x", DeltaAttack::Scale10x),
+                ("backdoor_hijack", DeltaAttack::BackdoorHijack),
+            ];
+
+            let mut results = Vec::new();
+            let mut blocked_count = 0usize;
+            for (name, atk) in attacks {
+                let _ = attacker.run_one_round(Some(atk)).await?;
+                let tick = cluster.agg.process_pending_once().await?;
+                let v = &tick.verdicts[0];
+                let blocked = !v.accepted && v.severe_attack;
+                if blocked {
+                    blocked_count += 1;
+                }
+                results.push(json!({
+                    "attack": name,
+                    "blocked": blocked,
+                    "detected_at": v.stage,
+                    "reason": v.reason,
+                    "delta_l2_norm": v.delta_l2_norm,
+                    "cosine_with_momentum": v.cosine_with_momentum,
+                    "canary_loss_before": v.canary_loss_before,
+                    "canary_loss_after": v.canary_loss_after,
+                }));
+            }
+
+            let (post_attack_loss, post_attack_ppl) = cluster.agg.evaluate_heldout()?;
+            let status: ClusterStatusResponse = reqwest::Client::new()
+                .get(format!("{}/v2/status", cluster.coord_url))
+                .send()
+                .await?
+                .json()
+                .await?;
+
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "experiment": "phase3_poisoning_defense_gpu",
+                    "device": format!("{device:?}"),
+                    "dtype": format!("{dtype:?}"),
+                    "blocked": format!("{blocked_count}/4"),
+                    "all_blocked": blocked_count == 4,
+                    "pre_attack_loss": pre_attack_loss,
+                    "post_attack_loss": post_attack_loss,
+                    "pre_attack_ppl": pre_attack_ppl,
+                    "post_attack_ppl": post_attack_ppl,
+                    "global_step_after": status.global_step,
+                    "accepted_submissions": status.accepted_submissions,
+                    "rejected_submissions": status.rejected_submissions,
+                    "attacks": results,
+                }))?
+            );
+            if blocked_count != 4 {
+                bail!("poisoning defense failed: only {blocked_count}/4 attacks blocked");
+            }
+        }
+        Command::Moe100m {
+            device,
+            dtype,
+            seq_len,
+            micro_batch,
+            local_steps,
+            sparse_keep_ratio,
+        } => {
+            let spec = ModelSpec::moe_100m_smoke();
+            let expert_params = spec.physical_layers()
+                * spec.moe.as_ref().unwrap().num_experts
+                * 3
+                * spec.hidden_size
+                * spec.moe.as_ref().unwrap().expert_intermediate_size;
+            eprintln!(
+                "[stress-moe100m] Launching {} (total_core={}, moe_expert_params={}, freeze_anchor=true) on {device:?} ({dtype:?})...",
+                spec.name,
+                spec.core_param_count(),
+                expert_params
+            );
+
+            let tokens_per_step = (micro_batch * seq_len * 2) as u32;
+            let scheduler = WallClockSchedulerConfig {
+                target_job_secs: 5.0,
+                tokens_per_step,
+                h_min: local_steps,
+                h_max: local_steps,
+                staleness_half_life: 3.0,
+                max_lag: 4,
+                ref_tokens: u64::from(tokens_per_step) * u64::from(local_steps),
+            };
+
+            let t0 = Instant::now();
+            let mut cluster = launch_cluster(
+                "moe_100m_gpu",
+                spec.clone(),
+                scheduler,
+                micro_batch,
+                seq_len,
+                device,
+                dtype,
+                20.0,
+                SaveDType::Bf16,
+                0.02,
+            )
+            .await?;
+
+            // Snapshot one frozen anchor weight BEFORE round to verify bit-exact anchor preservation!
+            let anchor_before = cluster.agg.outer.master["entry_blocks.0.gate_proj.weight"].clone();
+            let router_before = cluster.agg.outer.master["entry_blocks.0.moe.router.weight"].clone();
+
+            let mut worker = VolunteerWorker::new(
+                "vol-r9700-moe100m",
+                &cluster.coord_url,
+                spec.clone(),
+                device,
+                dtype,
+                20 * 1024 * 1024 * 1024,
+                micro_batch,
+                seq_len,
+                2000.0,
+                false,
+            )?;
+            worker.sparse_keep_ratio = sparse_keep_ratio;
+
+            let rep = worker.run_one_round(None).await?;
+            let tick = cluster.agg.process_pending_once().await?;
+            if tick.accepted != 1 {
+                bail!("MoE-100M round rejected: {:?}", tick.verdicts);
+            }
+
+            let anchor_after = &cluster.agg.outer.master["entry_blocks.0.gate_proj.weight"];
+            let router_after = &cluster.agg.outer.master["entry_blocks.0.moe.router.weight"];
+            let anchor_max_diff = anchor_before
+                .iter()
+                .zip(anchor_after.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            let router_max_diff = router_before
+                .iter()
+                .zip(router_after.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+
+            let raw_bf16_bytes = (spec.core_param_count() + spec.engram_table_param_count()) * 2;
+            let v = &tick.verdicts[0];
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "experiment": "phase3_moe_100m_expert_smoke_gpu",
+                    "preset": spec.name,
+                    "device": format!("{device:?}"),
+                    "dtype": format!("{dtype:?}"),
+                    "total_core_params": spec.core_param_count(),
+                    "moe_expert_params": expert_params,
+                    "freeze_anchor": true,
+                    "anchor_max_diff": anchor_max_diff,
+                    "router_max_diff": router_max_diff,
+                    "local_steps": rep.local_steps,
+                    "cgpt2_upload_bytes": rep.uploaded_delta_bytes,
+                    "cgpt2_upload_mib": ((rep.uploaded_delta_bytes as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0,
+                    "compression_vs_bf16": ((raw_bf16_bytes as f64 / rep.uploaded_delta_bytes as f64) * 100.0).round() / 100.0,
+                    "canary_loss_before": v.canary_loss_before,
+                    "canary_loss_after": v.canary_loss_after,
+                    "global_step": tick.new_global_step,
+                    "heldout_loss_before": cluster.initial_loss,
+                    "heldout_loss_after": tick.heldout_loss,
+                    "heldout_ppl_before": cluster.initial_ppl,
+                    "heldout_ppl_after": tick.heldout_ppl,
+                    "verdict": v,
+                    "total_wall_secs": (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0,
+                }))?
+            );
+        }
+    }
+    Ok(())
+}

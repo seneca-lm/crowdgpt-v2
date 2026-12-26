@@ -1,0 +1,36 @@
+[package]
+name = "cg-agg"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "crowdgpt-agg"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+cg-codec = { path = "../cg-codec" }
+cg-data = { path = "../cg-data" }
+cg-engine = { path = "../cg-engine" }
+cg-model-burn = { path = "../cg-model-burn" }
+cg-proto = { path = "../cg-proto" }
+cg-storage = { path = "../cg-storage" }
+cg-verify = { path = "../cg-verify" }
+clap.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[features]
+default = ["vulkan"]
+vulkan = ["cg-model-burn/vulkan"]
+rocm = ["cg-model-burn/rocm"]
+cuda = ["cg-model-burn/cuda"]
+metal = ["cg-model-burn/metal"]
+
+[dev-dependencies]
+cg-client = { path = "../cg-client", default-features = false }
+cg-coord = { path = "../cg-coord" }
