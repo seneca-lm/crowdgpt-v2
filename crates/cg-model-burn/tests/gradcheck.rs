@@ -486,3 +486,58 @@ fn test_hf_safetensors_export_reload_equivalence() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_host_grad_streaming_matches_gpu_grad_accum_across_microbatches() {
+    let spec = ModelSpec::tiny_v1_7_oracle();
+    let (batch, seq_len) = (1, 32);
+    let tokens1 = make_tokens(spec.vocab_size, batch, seq_len);
+    let tokens2: Vec<i64> = tokens1.iter().map(|&t| (t + 7) % (spec.vocab_size as i64)).collect();
+    let (mut core, engram) = init_deterministic(&spec, 707);
+    activate_control_gates(&mut core);
+
+    let mut eng_gpu = build_cpu_engine(&spec, core.clone(), engram.clone(), batch, seq_len);
+    eng_gpu.set_stream_grads_to_host(false);
+
+    let mut eng_stream = build_cpu_engine(&spec, core, engram, batch, seq_len);
+    eng_stream.set_stream_grads_to_host(true);
+    // Force multiple batched Transaction flushes mid-backward on the tiny oracle model
+    eng_stream.set_stream_flush_threshold_bytes(16 * 1024);
+
+    // Accumulate 2 micro-batches in both modes
+    let r1a = eng_gpu.forward_backward_microbatch(&tokens1, batch, seq_len).unwrap();
+    let r2a = eng_gpu.forward_backward_microbatch(&tokens2, batch, seq_len).unwrap();
+    let r1b = eng_stream.forward_backward_microbatch(&tokens1, batch, seq_len).unwrap();
+    assert!(eng_stream.gpu_grads_is_empty(), "streamed gpu_grads should be drained after microbatch 1");
+    let r2b = eng_stream.forward_backward_microbatch(&tokens2, batch, seq_len).unwrap();
+    assert!(eng_stream.gpu_grads_is_empty(), "streamed gpu_grads should be drained after microbatch 2");
+    assert_eq!(r1a.total_loss, r1b.total_loss);
+    assert_eq!(r2a.total_loss, r2b.total_loss);
+
+    let ga = eng_gpu.download_gpu_grads_f32();
+    let gb = eng_stream.download_gpu_grads_f32();
+    assert_eq!(ga.len(), gb.len());
+    for (k, va) in &ga {
+        let max_d = va
+            .iter()
+            .zip(gb[k].iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_d < 1e-6, "streamed grad mismatch on '{k}': {max_d}");
+    }
+
+    let opt_a = eng_gpu.optimizer_step(0.5).unwrap();
+    let opt_b = eng_stream.optimizer_step(0.5).unwrap();
+    assert!((opt_a.grad_norm - opt_b.grad_norm).abs() < 1e-6);
+    let wa = eng_gpu.export_master_weights();
+    let wb = eng_stream.export_master_weights();
+    assert_eq!(wa.len(), wb.len());
+    for (k, va) in &wa {
+        let max_d = va
+            .iter()
+            .zip(wb[k].iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_d < 1e-6, "streamed master weight mismatch on '{k}': {max_d}");
+    }
+}

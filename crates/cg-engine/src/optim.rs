@@ -1,7 +1,15 @@
+use half::{bf16, f16};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackedGradDType {
+    F32,
+    F16,
+    Bf16,
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct HostAdamWConfig {
@@ -64,6 +72,80 @@ impl ParamSlot {
             *dst += src;
         }
     }
+
+    /// Parallel zero-allocation decode + accumulate from raw little-endian GPU tensor bytes
+    /// (`F32`, `F16`, or `BF16`) directly into this slot's FP32 gradient buffer.
+    pub fn accumulate_grad_bytes(&mut self, raw: &[u8], dtype: PackedGradDType) {
+        const PAR_CHUNK: usize = 65_536;
+        match dtype {
+            PackedGradDType::F32 => {
+                assert_eq!(
+                    raw.len(),
+                    self.grad.len() * 4,
+                    "f32 grad byte mismatch for {}",
+                    self.name
+                );
+                if self.grad.len() >= PAR_CHUNK * 2 {
+                    self.grad
+                        .par_chunks_mut(PAR_CHUNK)
+                        .zip(raw.par_chunks(PAR_CHUNK * 4))
+                        .for_each(|(dst_c, src_c)| {
+                            for (dst, b) in dst_c.iter_mut().zip(src_c.chunks_exact(4)) {
+                                *dst += f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                            }
+                        });
+                } else {
+                    for (dst, b) in self.grad.iter_mut().zip(raw.chunks_exact(4)) {
+                        *dst += f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                    }
+                }
+            }
+            PackedGradDType::F16 => {
+                assert_eq!(
+                    raw.len(),
+                    self.grad.len() * 2,
+                    "f16 grad byte mismatch for {}",
+                    self.name
+                );
+                if self.grad.len() >= PAR_CHUNK * 2 {
+                    self.grad
+                        .par_chunks_mut(PAR_CHUNK)
+                        .zip(raw.par_chunks(PAR_CHUNK * 2))
+                        .for_each(|(dst_c, src_c)| {
+                            for (dst, b) in dst_c.iter_mut().zip(src_c.chunks_exact(2)) {
+                                *dst += f16::from_le_bytes([b[0], b[1]]).to_f32();
+                            }
+                        });
+                } else {
+                    for (dst, b) in self.grad.iter_mut().zip(raw.chunks_exact(2)) {
+                        *dst += f16::from_le_bytes([b[0], b[1]]).to_f32();
+                    }
+                }
+            }
+            PackedGradDType::Bf16 => {
+                assert_eq!(
+                    raw.len(),
+                    self.grad.len() * 2,
+                    "bf16 grad byte mismatch for {}",
+                    self.name
+                );
+                if self.grad.len() >= PAR_CHUNK * 2 {
+                    self.grad
+                        .par_chunks_mut(PAR_CHUNK)
+                        .zip(raw.par_chunks(PAR_CHUNK * 2))
+                        .for_each(|(dst_c, src_c)| {
+                            for (dst, b) in dst_c.iter_mut().zip(src_c.chunks_exact(2)) {
+                                *dst += bf16::from_le_bytes([b[0], b[1]]).to_f32();
+                            }
+                        });
+                } else {
+                    for (dst, b) in self.grad.iter_mut().zip(raw.chunks_exact(2)) {
+                        *dst += bf16::from_le_bytes([b[0], b[1]]).to_f32();
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Rayon-parallel FP32 Master + AdamW in Host RAM.
@@ -115,6 +197,29 @@ impl HostAdamW {
         if let Some(slot) = self.slots.get_mut(name) {
             slot.accumulate_grad(incoming);
         }
+    }
+
+    /// Accumulates a batch of raw little-endian GPU tensor buffers (`F32`/`F16`/`BF16`) into
+    /// FP32 host gradient slots in parallel across all CPU cores (both across slots and within
+    /// large tensors like `embed_tokens.weight`) with zero intermediate `Vec<f32>` allocations.
+    pub fn accumulate_batch_bytes(&mut self, items: &[(&str, PackedGradDType, &[u8])]) {
+        if items.is_empty() {
+            return;
+        }
+        let lookup: HashMap<&str, (PackedGradDType, &[u8])> = items
+            .iter()
+            .map(|&(name, dt, bytes)| (name, (dt, bytes)))
+            .collect();
+        let mut targets: Vec<(&mut ParamSlot, PackedGradDType, &[u8])> =
+            Vec::with_capacity(items.len());
+        for (name, slot) in self.slots.iter_mut() {
+            if let Some(&(dt, bytes)) = lookup.get(name.as_str()) {
+                targets.push((slot, dt, bytes));
+            }
+        }
+        targets.into_par_iter().for_each(|(slot, dt, bytes)| {
+            slot.accumulate_grad_bytes(bytes, dt);
+        });
     }
 
     /// Scans all accumulated parameter gradients in parallel for NaN/Inf (used by GradScaler

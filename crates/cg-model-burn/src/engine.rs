@@ -19,13 +19,14 @@ use crate::safetensors_io::{
 use crate::weights::{init_deterministic, parameter_layout};
 use anyhow::{Context, Result, bail};
 use burn::tensor::{
-    DType, Device, Gradients, Tensor, TensorData,
+    DType, Device, Gradients, Tensor, TensorData, Transaction,
     activation::sigmoid,
     module::embedding,
 };
 use cg_engine::{
     BackendChoice, ComputeEngine, EngineCapabilities, GradScaler, HostAdamW, HostAdamWConfig,
-    MicroStepReport, OptimizerStepReport, PrecisionMode, VramBudgetPlan, VramBudgetPlanner,
+    MicroStepReport, OptimizerStepReport, PackedGradDType, PrecisionMode, VramBudgetPlan,
+    VramBudgetPlanner,
 };
 use cg_proto::{BlockSection, ModelSpec, MoeMode};
 use std::collections::BTreeMap;
@@ -154,9 +155,18 @@ pub struct BurnComputeEngine {
     /// Number of initial stages (0..=stages.len()) that use block-level activation checkpointing.
     /// `stages.len()` = full 8 GB floor checkpointing; `0` = zero recomputation (high-VRAM tier).
     ckpt_stages: usize,
-    /// When true (auto-enabled on >= 12 GB VRAM), caches compact `DeltaNetSaved` + `FlashAttnSaved`
-    /// from forward (~2.5 GiB total) so backward skips 100% of DeltaNet & FlashAttention recomputation!
+    /// When true (auto-enabled on >= 12 GB VRAM when not grad-streaming), caches compact
+    /// `DeltaNetSaved` + `FlashAttnSaved` from forward so backward skips recomputation.
     cache_fused_states: bool,
+    /// When true (auto-enabled when weights + full FP32 gpu_grads exceed VRAM limit, e.g. 2B on
+    /// 8 GB VRAM), batches stage gradients on GPU up to `stream_flush_threshold_bytes` (~384 MiB),
+    /// then downloads them via a single Burn `Transaction` directly into FP32 `host_optim` so
+    /// CubeCL's memory pool immediately reuses the slabs (~5.8 GiB VRAM saved on 2B!).
+    stream_grads_to_host: bool,
+    /// Approximate resident bytes currently held in `self.gpu_grads`.
+    pending_gpu_grad_bytes: usize,
+    /// Byte threshold at which `stream_grads_to_host` triggers a batched `Transaction` flush.
+    stream_flush_threshold_bytes: usize,
     /// Precomputed GPU caches keyed by active seq_len.
     step_cache: Option<StepCache>,
     /// Dynamic FP16 GradScaler (auto-enabled on FP16 in `new`/`from_hf_checkpoint`/`from_v17_flat_blobs`,
@@ -315,9 +325,13 @@ impl BurnComputeEngine {
         engram_weights: Option<Vec<f32>>,
     ) -> Result<Self> {
         let compute_dtype = burn_dtype(caps.active_precision);
-        // Keep GPU gradient accumulators in BF16 on tight <=10GB budgets (1.32 GB vs 2.64 GB),
-        // and FP32 when comfortable or when running FP32/F16.
-        let grad_dtype = if compute_dtype == DType::BF16
+        // When host-gradient streaming is active, keep 2D stage grads in `compute_dtype` (F16/BF16),
+        // matching the exact dtype already emitted by `linear_2d_bwd`: 2x less GPU staging VRAM,
+        // 2x less PCIe bandwidth, zero GPU F16->F32 cast, and immediate accumulation into FP32 on CPU!
+        // When unstreamed, keep BF16 grads on tight <=10GB budgets and FP32 otherwise.
+        let grad_dtype = if budget.stream_grads_to_host {
+            compute_dtype
+        } else if compute_dtype == DType::BF16
             && budget.vram_limit_bytes <= 10 * 1024 * 1024 * 1024
         {
             DType::BF16
@@ -363,7 +377,9 @@ impl BurnComputeEngine {
 
         let stages = build_stages(&spec);
         let ckpt_stages = stages.len();
-        let cache_fused_states = budget.vram_limit_bytes >= 12 * 1024 * 1024 * 1024;
+        let stream_grads_to_host = budget.stream_grads_to_host;
+        let cache_fused_states =
+            budget.vram_limit_bytes >= 12 * 1024 * 1024 * 1024 && !stream_grads_to_host;
         let step_cache = Some(StepCache::new(&spec, budget.seq_len, budget.attn_tile, &device));
 
         Ok(Self {
@@ -381,9 +397,83 @@ impl BurnComputeEngine {
             engram_table,
             ckpt_stages,
             cache_fused_states,
+            stream_grads_to_host,
+            pending_gpu_grad_bytes: 0,
+            stream_flush_threshold_bytes: 384 * 1024 * 1024,
             step_cache,
             grad_scaler: GradScaler::disabled(),
         })
+    }
+
+    pub fn set_stream_grads_to_host(&mut self, enable: bool) {
+        self.stream_grads_to_host = enable;
+        if enable {
+            self.cache_fused_states = false;
+            self.grad_dtype = self.compute_dtype;
+        }
+    }
+
+    pub fn set_stream_flush_threshold_bytes(&mut self, bytes: usize) {
+        self.stream_flush_threshold_bytes = bytes.max(1);
+    }
+
+    pub fn gpu_grads_is_empty(&self) -> bool {
+        self.gpu_grads.is_empty()
+    }
+
+    /// Triggers a batched `Transaction` flush when `stream_grads_to_host` is active and
+    /// accumulated resident GPU gradient bytes reach `stream_flush_threshold_bytes`.
+    fn maybe_flush_gpu_grads(&mut self) {
+        if self.stream_grads_to_host
+            && self.pending_gpu_grad_bytes >= self.stream_flush_threshold_bytes
+        {
+            self.flush_gpu_grads_to_host();
+        }
+    }
+
+    /// Flushes all currently resident GPU gradient buffers into FP32 `host_optim` in bounded
+    /// Burn `Transaction` batches (<= 512 MiB per GPU sync, zero `Tensor::cat` copies, native
+    /// F16/BF16/F32 PCIe transfer, rayon-parallel in-place CPU decode + accumulate) and drops
+    /// GPU tensor handles immediately so CubeCL reuses the memory slabs.
+    fn flush_gpu_grads_to_host(&mut self) {
+        if self.gpu_grads.is_empty() {
+            self.pending_gpu_grad_bytes = 0;
+            return;
+        }
+        let pending = std::mem::take(&mut self.gpu_grads);
+        self.pending_gpu_grad_bytes = 0;
+
+        const MAX_TX_BYTES: usize = 512 * 1024 * 1024;
+        let mut iter = pending.into_iter().peekable();
+        while iter.peek().is_some() {
+            let mut names: Vec<String> = Vec::new();
+            let mut tx = Transaction::default();
+            let mut batch_bytes: usize = 0;
+            while let Some((name, g_tensor)) = iter.next() {
+                let t_bytes = g_tensor.dims()[0] * g_tensor.dtype().size();
+                names.push(name);
+                tx = tx.register(g_tensor);
+                batch_bytes += t_bytes;
+                if batch_bytes >= MAX_TX_BYTES {
+                    break;
+                }
+            }
+            let datas = tx.execute();
+            let items: Vec<(&str, PackedGradDType, &[u8])> = names
+                .iter()
+                .zip(datas.iter())
+                .map(|(n, d)| {
+                    let kind = match d.dtype() {
+                        DType::F32 => PackedGradDType::F32,
+                        DType::F16 => PackedGradDType::F16,
+                        DType::BF16 => PackedGradDType::Bf16,
+                        other => panic!("unsupported gradient dtype in flush: {other:?}"),
+                    };
+                    (n.as_str(), kind, d.bytes().as_ref())
+                })
+                .collect();
+            self.host_optim.accumulate_batch_bytes(&items);
+        }
     }
 
     pub fn set_grad_scaler(&mut self, scaler: GradScaler) {
@@ -405,6 +495,7 @@ impl BurnComputeEngine {
     /// kernels across rounds, Layer-2 Canary probes, and Layer-3 Spot-Audits with zero overhead!).
     pub fn reload_weights(&mut self, weights: &BTreeMap<String, Vec<f32>>) -> Result<()> {
         self.gpu_grads.clear();
+        self.pending_gpu_grad_bytes = 0;
         for (name, slot) in self.host_optim.slots.iter_mut() {
             let src = weights
                 .get(name)
@@ -423,6 +514,7 @@ impl BurnComputeEngine {
 
             let is_1d = self.is_1d_control.get(name).copied().unwrap_or(true);
             let target_dtype = if is_1d { DType::F32 } else { self.compute_dtype };
+            self.gpu_params.remove(name);
             self.gpu_params.insert(
                 name.clone(),
                 upload_f32_1d(src, &self.device, target_dtype),
@@ -596,6 +688,7 @@ impl BurnComputeEngine {
         if let Some(prev) = self.gpu_grads.remove(name) {
             self.gpu_grads.insert(name.to_owned(), prev.add(g));
         } else {
+            self.pending_gpu_grad_bytes += g.dims()[0] * g.dtype().size();
             self.gpu_grads.insert(name.to_owned(), g);
         }
     }
@@ -1847,16 +1940,30 @@ impl BurnComputeEngine {
             None
         };
 
+        self.maybe_flush_gpu_grads();
+
         // ONE single scalar sync!
         let scalars = download_f32(Tensor::cat(vec![total_loss_gpu, main_ce_gpu, mtp_ce_gpu], 0));
         (scalars[0], scalars[1], scalars[2], d_hidden, d_emb_mtp)
     }
 
-    /// Exports current GPU-accumulated gradients as FP32 Vecs (used by Golden Parity Oracle).
+    /// Exports current accumulated gradients (both GPU-resident and host-streamed) as FP32 Vecs.
     pub fn download_gpu_grads_f32(&self) -> BTreeMap<String, Vec<f32>> {
         let mut out = BTreeMap::new();
+        for (name, slot) in &self.host_optim.slots {
+            if self.stream_grads_to_host || slot.grad.iter().any(|&x| x != 0.0) {
+                out.insert(name.clone(), slot.grad.clone());
+            }
+        }
         for (name, g) in &self.gpu_grads {
-            out.insert(name.clone(), download_f32(g.clone()));
+            let g_vec = download_f32(g.clone());
+            if let Some(existing) = out.get_mut(name) {
+                for (dst, &src) in existing.iter_mut().zip(g_vec.iter()) {
+                    *dst += src;
+                }
+            } else {
+                out.insert(name.clone(), g_vec);
+            }
         }
         if let Some(table) = &self.engram_table {
             let mut full = vec![0.0_f32; table.buckets * table.dim];
@@ -2231,6 +2338,7 @@ impl ComputeEngine for BurnComputeEngine {
                         _ => None,
                     };
                     dx = self.backward_deltanet_block_zero_ad(prefix, *loop_idx, x_f32, dx, dn_cached);
+                    self.maybe_flush_gpu_grads();
                     if trace {
                         eprintln!(
                             "[trace] bwd(zero-ad-dn) stage {rev_i}: {:?} {:.1}ms",
@@ -2266,6 +2374,7 @@ impl ComputeEngine for BurnComputeEngine {
                         &mut d_v0_acc,
                         gqa_cached,
                     );
+                    self.maybe_flush_gpu_grads();
                     if trace {
                         eprintln!(
                             "[trace] bwd(zero-ad-gqa) stage {rev_i}: {:?} {:.1}ms",
@@ -2352,6 +2461,7 @@ impl ComputeEngine for BurnComputeEngine {
                 }
 
                 self.collect_stage_grads(params, &mut g);
+                self.maybe_flush_gpu_grads();
                 if trace {
                     eprintln!("[trace] bwd(ckpt) stage {rev_i}: {:?} {:.1}ms", stage.param_prefix(), t_s.elapsed().as_secs_f64() * 1000.0);
                 }
@@ -2371,6 +2481,10 @@ impl ComputeEngine for BurnComputeEngine {
             if let Some(dw_emb) = wte_leaf.grad_remove(&mut g_emb) {
                 self.add_gpu_grad(WTE, dw_emb);
             }
+        }
+
+        if self.stream_grads_to_host {
+            self.flush_gpu_grads_to_host();
         }
 
         // 5. Scatter CPU-Engram gradient if active (single deferred GPU->CPU read after backward!)
@@ -2397,12 +2511,8 @@ impl ComputeEngine for BurnComputeEngine {
     }
 
     fn optimizer_step(&mut self, grad_scale: f32) -> Result<OptimizerStepReport> {
-        // 1. Download accumulated GPU grads ONCE per optimizer step
-        let gpu_grads = std::mem::take(&mut self.gpu_grads);
-        for (name, g_tensor) in gpu_grads {
-            let g_vec = download_f32(g_tensor);
-            self.host_optim.accumulate(&name, &g_vec);
-        }
+        // 1. Download any remaining GPU-resident grads ONCE per optimizer step
+        self.flush_gpu_grads_to_host();
 
         // 2. Dynamic FP16 GradScaler overflow guard (check BEFORE mutating master weights!)
         let found_inf = self.host_optim.has_non_finite_grads()
@@ -2444,7 +2554,7 @@ impl ComputeEngine for BurnComputeEngine {
             );
         }
 
-        // 5. Sync updated weights back to GPU ONCE in compute_dtype
+        // 5. Sync updated weights back to GPU ONCE in compute_dtype (drop old slab first!)
         let t_sync = Instant::now();
         for (name, slot) in &self.host_optim.slots {
             if slot.frozen {
@@ -2452,6 +2562,7 @@ impl ComputeEngine for BurnComputeEngine {
             }
             let is_1d = self.is_1d_control.get(name).copied().unwrap_or(true);
             let target_dtype = if is_1d { DType::F32 } else { self.compute_dtype };
+            self.gpu_params.remove(name);
             self.gpu_params.insert(
                 name.clone(),
                 upload_f32_1d(&slot.master, &self.device, target_dtype),
@@ -2474,6 +2585,7 @@ impl ComputeEngine for BurnComputeEngine {
 
     fn zero_grads(&mut self) {
         self.gpu_grads.clear();
+        self.pending_gpu_grad_bytes = 0;
         self.host_optim.zero_grads();
         if let Some(tbl) = self.engram_table.as_mut() {
             tbl.zero_grads();

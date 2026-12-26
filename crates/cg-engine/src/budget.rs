@@ -14,6 +14,10 @@ pub struct VramBudgetPlan {
     pub checkpoint_blocks: bool,
     pub offload_optimizer_to_host: bool,
     pub offload_engram_to_host: bool,
+    /// When true, flushes per-stage gradients from GPU to Host RAM right after each block's
+    /// backward pass so 2B+ models fit comfortably inside an 8 GB VRAM floor (dropping peak
+    /// GPU gradient residency from 6.4+ GiB down to ~0.5 GiB).
+    pub stream_grads_to_host: bool,
     pub est_gpu_weights_bytes: u64,
     pub est_gpu_grad_scratch_bytes: u64,
     pub est_gpu_activations_bytes: u64,
@@ -42,6 +46,12 @@ impl VramBudgetPlanner {
         // Host RAM: FP32 master + AdamW m + AdamW v (12 B/param) + Engram table + AdamW (12 B/param)
         let offload_optimizer_to_host = vram_limit_bytes < 20 * 1024 * 1024 * 1024;
         let offload_engram_to_host = spec.engram.is_some();
+        // Auto-enable per-stage host gradient streaming whenever resident weights + full FP32
+        // GPU gradients + 1.5 GiB activation/runtime headroom exceed the target VRAM ceiling.
+        // Leaves 1B models on 8 GB and 2B models on 24 GB completely unstreamed (max speed!),
+        // while allowing 2B Looped Dense to run cleanly inside 8 GB VRAM!
+        let stream_grads_to_host =
+            est_gpu_weights_bytes + core_params * 4 + 1_500_000_000 > vram_limit_bytes;
 
         // When optimizer is offloaded, GPU holds at most one block's autodiff graph + persistent
         // BF16/FP32 gradient accumulator or streaming grad buffer.
@@ -80,11 +90,11 @@ impl VramBudgetPlanner {
                 * 4
                 * 6;
             let act_bytes = boundary_bytes + attn_bytes.max(ce_bytes).max(block_scratch);
-            // Gradient accumulator on GPU (F32 when comfortable, BF16/host-streamed on tight 8 GB)
-            let grad_bytes = if offload_optimizer_to_host {
-                // Keep only current block + tied embedding grad on GPU (~256-512 MB)
-                let emb_grad = (spec.vocab_size as u64) * (spec.hidden_size as u64) * 4;
-                emb_grad + 256 * 1024 * 1024
+            // Gradient accumulator on GPU (full FP32 when comfortable, batched half-precision
+            // host-streamed on tight VRAM so at most ~384-512 MiB of grads reside on GPU at once)
+            let grad_bytes = if stream_grads_to_host {
+                let emb_grad = (spec.vocab_size as u64) * (spec.hidden_size as u64) * elem_bytes;
+                emb_grad.max(384 * 1024 * 1024)
             } else {
                 core_params * 4
             };
@@ -123,6 +133,7 @@ impl VramBudgetPlanner {
             checkpoint_blocks: true,
             offload_optimizer_to_host,
             offload_engram_to_host,
+            stream_grads_to_host,
             est_gpu_weights_bytes,
             est_gpu_grad_scratch_bytes: grad_bytes,
             est_gpu_activations_bytes: act_bytes,

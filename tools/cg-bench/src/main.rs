@@ -86,6 +86,9 @@ enum Command {
         /// Disable dynamic FP16 GradScaler (for ablation).
         #[arg(long)]
         disable_scaler: bool,
+        /// Override host-gradient streaming flush threshold in MiB (e.g. 1 = per-stage, 128, 384).
+        #[arg(long)]
+        stream_flush_mb: Option<usize>,
     },
     /// Import a HuggingFace safetensors checkpoint or Crowd-v1.7 flat blobs, optionally run
     /// a forward+backward verification step on GPU, export standard HF safetensors, and verify reload.
@@ -330,6 +333,7 @@ fn main() -> Result<()> {
             ckpt_stages,
             attn_tile,
             disable_scaler,
+            stream_flush_mb,
         } => {
             let mut spec = preset_spec(&preset)?;
             if no_deltanet {
@@ -362,6 +366,20 @@ fn main() -> Result<()> {
             if let Some(at) = attn_tile {
                 engine.set_attn_tile(at);
             }
+            if let Some(mb) = stream_flush_mb {
+                engine.set_stream_flush_threshold_bytes(mb * 1024 * 1024);
+            }
+            let log_vram = |phase: &str| {
+                if let Some(cur) = vram_sysfs.as_ref().and_then(read_u64_sysfs) {
+                    let pk = peak_vram.load(Ordering::Relaxed);
+                    eprintln!(
+                        "[vram:{phase}] cur={:.1} MiB peak={:.1} MiB",
+                        cur as f64 / (1024.0 * 1024.0),
+                        pk as f64 / (1024.0 * 1024.0),
+                    );
+                }
+            };
+            log_vram("after_init");
             eprintln!("[gate0] init done in {:.1} ms; running self_check...", t_init.elapsed().as_secs_f64() * 1000.0);
             engine.self_check()?;
             let init_ms = t_init.elapsed().as_secs_f64() * 1000.0;
@@ -382,6 +400,7 @@ fn main() -> Result<()> {
                     rep.total_ms, rep.forward_ms, rep.backward_ms, rep.total_loss
                 );
             }
+            log_vram("after_warmup");
 
             // Reset peak sampler right after warmup (keep post-init peak as well)
             let post_warmup_peak = peak_vram.load(Ordering::Relaxed);
@@ -413,12 +432,14 @@ fn main() -> Result<()> {
                 last_aux = rep.aux_loss;
             }
             let elapsed = t0.elapsed().as_secs_f64();
+            log_vram("after_steps");
 
             let optim_report = if include_optim {
                 Some(engine.optimizer_step(1.0 / (steps as f32))?)
             } else {
                 None
             };
+            log_vram("after_optim");
 
             stop_mon.store(true, Ordering::Relaxed);
             let peak_bytes = peak_vram.load(Ordering::Relaxed).max(post_warmup_peak);

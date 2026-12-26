@@ -1,5 +1,7 @@
 use burn::tensor::{DType, Device, Int, Tensor, TensorData};
 use cg_proto::ModelSpec;
+use half::{bf16, f16};
+use rayon::prelude::*;
 use std::collections::HashMap;
 
 /// Precomputed GPU-resident RoPE tables, tiled causal attention masks, and DeltaNet WY masks.
@@ -134,11 +136,61 @@ impl DeltaNetMasks {
 }
 
 pub fn upload_f32_1d(values: &[f32], device: &Device, dtype: DType) -> Tensor<1> {
-    let t = Tensor::<1>::from_data(TensorData::new(values.to_vec(), [values.len()]), device);
-    if dtype == DType::F32 {
-        t
-    } else {
-        t.cast(dtype)
+    const PAR_CHUNK: usize = 65_536;
+    match dtype {
+        DType::F32 => {
+            Tensor::<1>::from_data(TensorData::new(values.to_vec(), [values.len()]), device)
+        }
+        DType::F16 => {
+            let mut bytes = vec![0u8; values.len() * 2];
+            if values.len() >= PAR_CHUNK * 2 {
+                bytes
+                    .par_chunks_mut(PAR_CHUNK * 2)
+                    .zip(values.par_chunks(PAR_CHUNK))
+                    .for_each(|(dst_c, src_c)| {
+                        for (dst, &v) in dst_c.chunks_exact_mut(2).zip(src_c.iter()) {
+                            dst.copy_from_slice(&f16::from_f32(v).to_le_bytes());
+                        }
+                    });
+            } else {
+                for (dst, &v) in bytes.chunks_exact_mut(2).zip(values.iter()) {
+                    dst.copy_from_slice(&f16::from_f32(v).to_le_bytes());
+                }
+            }
+            let t = Tensor::<1>::from_data(
+                TensorData::from_bytes_vec(bytes, [values.len()], DType::F16),
+                (device, DType::F16),
+            );
+            debug_assert_eq!(t.dtype(), DType::F16);
+            t
+        }
+        DType::BF16 => {
+            let mut bytes = vec![0u8; values.len() * 2];
+            if values.len() >= PAR_CHUNK * 2 {
+                bytes
+                    .par_chunks_mut(PAR_CHUNK * 2)
+                    .zip(values.par_chunks(PAR_CHUNK))
+                    .for_each(|(dst_c, src_c)| {
+                        for (dst, &v) in dst_c.chunks_exact_mut(2).zip(src_c.iter()) {
+                            dst.copy_from_slice(&bf16::from_f32(v).to_le_bytes());
+                        }
+                    });
+            } else {
+                for (dst, &v) in bytes.chunks_exact_mut(2).zip(values.iter()) {
+                    dst.copy_from_slice(&bf16::from_f32(v).to_le_bytes());
+                }
+            }
+            let t = Tensor::<1>::from_data(
+                TensorData::from_bytes_vec(bytes, [values.len()], DType::BF16),
+                (device, DType::BF16),
+            );
+            debug_assert_eq!(t.dtype(), DType::BF16);
+            t
+        }
+        other => {
+            let t = Tensor::<1>::from_data(TensorData::new(values.to_vec(), [values.len()]), device);
+            t.cast(other)
+        }
     }
 }
 
