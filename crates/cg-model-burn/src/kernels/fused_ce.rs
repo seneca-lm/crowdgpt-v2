@@ -4,7 +4,7 @@
 //! Replaces Burn autodiff over `[N, 65536]` FP32 `log_softmax` + `gather` + `z_loss`,
 //! cutting head memory ~3x and eliminating ~25 unfused backward kernels per chunk.
 
-use crate::kernels::native_blas::{fast_linear_bwd_2d, fast_matmul_2d};
+use crate::kernels::native_blas::{fast_linear_bwd_2d, fast_linear_bwd_2d_accum, fast_matmul_2d};
 use burn::tensor::{DType, IndexingUpdateOp, Int, Shape, Tensor as BurnTensor, activation::log_softmax};
 use burn_backend::cubecl::dtype_to_storage_type;
 use burn_cubecl::{
@@ -555,4 +555,63 @@ pub fn fused_chunk_ce_fwd_bwd(
     let (d_h_scaled, d_wte_scaled) = fast_linear_bwd_2d(d_logits_scaled, h_c, w_c);
 
     (obj_sum, nll_sum, d_h_scaled, d_wte_scaled)
+}
+
+/// Fused Chunked Cross-Entropy + Z-Loss Forward + Backward with DIRECT BLAS FP32 `WTE` gradient
+/// accumulation (`wte_grad += dw_alpha * (d_logits^T @ h_c)` via `cType = R_32F`, `beta = 0.0 / 1.0`).
+/// Eliminates 4x 201 MiB transient BF16 `d_wte` buffers (~804 MiB VRAM) and `flush_wte_direct`!
+/// Returns `(obj_sum, nll_sum, d_h_scaled, direct_wte_grad, fallback_dw_2d)`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn fused_chunk_ce_fwd_bwd_accum(
+    h_2d: BurnTensor<2>,
+    wte_2d: BurnTensor<2>,
+    targets: BurnTensor<1, Int>,
+    z_weight: f32,
+    compute_dtype: DType,
+    kernel_scale: f32,
+    prev_wte_grad: Option<BurnTensor<1>>,
+    dw_dtype: DType,
+    dw_alpha: f32,
+) -> (
+    BurnTensor<1>,
+    BurnTensor<1>,
+    BurnTensor<2>,
+    Option<BurnTensor<1>>,
+    Option<BurnTensor<2>>,
+) {
+    let h_c = if h_2d.dtype() == compute_dtype {
+        h_2d
+    } else {
+        h_2d.cast(compute_dtype)
+    };
+    let w_c = if wte_2d.dtype() == compute_dtype {
+        wte_2d
+    } else {
+        wte_2d.cast(compute_dtype)
+    };
+
+    let logits = fast_matmul_2d(h_c.clone(), w_c.clone().transpose());
+    let (d_logits_scaled, obj_sum, nll_sum) =
+        fused_ce_logits_and_grad(logits, targets, z_weight, kernel_scale);
+
+    match fast_linear_bwd_2d_accum(
+        d_logits_scaled.clone(),
+        h_c.clone(),
+        w_c.clone(),
+        prev_wte_grad,
+        dw_dtype,
+        dw_alpha,
+    ) {
+        Ok((d_h_scaled, updated_wte_grad)) => (
+            obj_sum,
+            nll_sum,
+            d_h_scaled,
+            Some(updated_wte_grad),
+            None,
+        ),
+        Err(orig_prev) => {
+            let (d_h_scaled, d_wte_scaled) = fast_linear_bwd_2d(d_logits_scaled, h_c, w_c);
+            (obj_sum, nll_sum, d_h_scaled, orig_prev, Some(d_wte_scaled))
+        }
+    }
 }

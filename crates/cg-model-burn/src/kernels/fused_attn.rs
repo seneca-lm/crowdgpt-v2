@@ -900,6 +900,39 @@ pub fn fused_flash_attn_fwd_dt(
     compute_dtype: DType,
     save_for_bwd: bool,
 ) -> (BurnTensor<3>, Option<FlashAttnSaved>) {
+    fused_flash_attn_fwd_dt_impl(q, k, v, nh, nk, attn_tile, compute_dtype, save_for_bwd, true)
+}
+
+/// Same as `fused_flash_attn_fwd` but always uses the portable CubeCL FlashAttention-2 path
+/// (bypasses cuDNN 9; used by `cg-bench diag` for direct cuDNN 9 vs CubeCL parity checks).
+#[allow(clippy::too_many_arguments)]
+pub fn fused_flash_attn_fwd_cubecl(
+    q: BurnTensor<3>,
+    k: BurnTensor<3>,
+    v: BurnTensor<3>,
+    nh: usize,
+    nk: usize,
+    attn_tile: usize,
+    compute_dtype: DType,
+    save_for_bwd: bool,
+) -> (BurnTensor<3>, Option<FlashAttnSaved>) {
+    let (o_c, saved) =
+        fused_flash_attn_fwd_dt_impl(q, k, v, nh, nk, attn_tile, compute_dtype, save_for_bwd, false);
+    (cast_to(o_c, DType::F32), saved)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fused_flash_attn_fwd_dt_impl(
+    q: BurnTensor<3>,
+    k: BurnTensor<3>,
+    v: BurnTensor<3>,
+    nh: usize,
+    nk: usize,
+    attn_tile: usize,
+    compute_dtype: DType,
+    save_for_bwd: bool,
+    allow_cudnn: bool,
+) -> (BurnTensor<3>, Option<FlashAttnSaved>) {
     let [b_nh, t, hd] = q.dims();
     let [b_nk, _, _] = k.dims();
     let group_size = nh / nk;
@@ -912,22 +945,26 @@ pub fn fused_flash_attn_fwd_dt(
 
     // Optional CUDA cuDNN 9 Fused Causal GQA SDPA fast-path (Ampere sm_80 -> Blackwell RTX 50-series sm_120).
     // Automatically returns None on Pascal/Turing/FP32/ROCm/Vulkan/Metal/CPU or CROWDGPT_ATTN=cubecl.
-    if let Some((o_c, lse)) = try_cudnn_sdpa_fwd(q_c.clone(), k_c.clone(), v_c.clone(), nh, nk, scale) {
-        let saved = if save_for_bwd {
-            Some(FlashAttnSaved {
-                nh,
-                nk,
-                attn_tile: qt,
-                q_c,
-                k_c,
-                v_c,
-                o_c: o_c.clone(),
-                lse,
-            })
-        } else {
-            None
-        };
-        return (o_c, saved);
+    if allow_cudnn {
+        if let Some((o_c, lse)) =
+            try_cudnn_sdpa_fwd(q_c.clone(), k_c.clone(), v_c.clone(), nh, nk, scale)
+        {
+            let saved = if save_for_bwd {
+                Some(FlashAttnSaved {
+                    nh,
+                    nk,
+                    attn_tile: qt,
+                    q_c,
+                    k_c,
+                    v_c,
+                    o_c: o_c.clone(),
+                    lse,
+                })
+            } else {
+                None
+            };
+            return (o_c, saved);
+        }
     }
 
     let n_tiles = (t + qt - 1) / qt;
@@ -1041,6 +1078,24 @@ pub fn fused_flash_attn_bwd(
     saved: FlashAttnSaved,
     loss_scale: f32,
 ) -> (BurnTensor<3>, BurnTensor<3>, BurnTensor<3>) {
+    fused_flash_attn_bwd_impl(d_out, saved, loss_scale, true)
+}
+
+/// Same as `fused_flash_attn_bwd` but always uses portable CubeCL FlashAttention-2 backward.
+pub fn fused_flash_attn_bwd_cubecl(
+    d_out: BurnTensor<3>,
+    saved: FlashAttnSaved,
+    loss_scale: f32,
+) -> (BurnTensor<3>, BurnTensor<3>, BurnTensor<3>) {
+    fused_flash_attn_bwd_impl(d_out, saved, loss_scale, false)
+}
+
+fn fused_flash_attn_bwd_impl(
+    d_out: BurnTensor<3>,
+    saved: FlashAttnSaved,
+    loss_scale: f32,
+    allow_cudnn: bool,
+) -> (BurnTensor<3>, BurnTensor<3>, BurnTensor<3>) {
     let [b_nh, t, hd] = saved.q_c.dims();
     let [b_nk, _, _] = saved.k_c.dims();
     let group_size = saved.nh / saved.nk;
@@ -1059,23 +1114,25 @@ pub fn fused_flash_attn_bwd(
     let do_c = cast_to(d_out, dt);
 
     // Optional CUDA cuDNN 9 Fused Causal GQA SDPA Backward fast-path (Ampere sm_80 -> Blackwell RTX 50-series sm_120).
-    // Automatically returns None on Pascal/Turing/FP32/ROCm/Vulkan/Metal/CPU or default CROWDGPT_ATTN.
-    if let Some((dq_c, dk_c, dv_c)) = try_cudnn_sdpa_bwd(
-        saved.q_c.clone(),
-        saved.k_c.clone(),
-        saved.v_c.clone(),
-        saved.o_c.clone(),
-        do_c.clone(),
-        saved.lse.clone(),
-        saved.nh,
-        saved.nk,
-        scale,
-    ) {
-        return (
-            cast_to(dq_c, DType::F32),
-            cast_to(dk_c, DType::F32),
-            cast_to(dv_c, DType::F32),
-        );
+    // Automatically returns None on Pascal/Turing/FP32/ROCm/Vulkan/Metal/CPU or CROWDGPT_ATTN=cubecl.
+    if allow_cudnn {
+        if let Some((dq_c, dk_c, dv_c)) = try_cudnn_sdpa_bwd(
+            saved.q_c.clone(),
+            saved.k_c.clone(),
+            saved.v_c.clone(),
+            saved.o_c.clone(),
+            do_c.clone(),
+            saved.lse.clone(),
+            saved.nh,
+            saved.nk,
+            scale,
+        ) {
+            return (
+                cast_to(dq_c, DType::F32),
+                cast_to(dk_c, DType::F32),
+                cast_to(dv_c, DType::F32),
+            );
+        }
     }
 
     let d_all = dispatch_attn_bwd_d_vec(do_c.clone(), saved.o_c.clone()).unwrap_or_else(|| {

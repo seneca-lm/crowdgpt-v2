@@ -523,6 +523,87 @@ impl Client {
             .unwrap_or_resume()
     }
 
+    /// Asynchronously resolves all `handles` directly on the server actor thread and invokes `op`
+    /// with the resolved [`ManagedResource`]s — zero `submit_blocking` roundtrips.
+    ///
+    /// Executes in strict FIFO order on the server actor thread after all previously submitted
+    /// allocations and kernel launches on `stream_id`, keeping the resolved resources alive until
+    /// `op` finishes enqueueing its native GPU work on the active stream.
+    pub fn submit_with_resources<S, F>(
+        &self,
+        handles: Vec<Handle>,
+        op: F,
+    ) -> Result<(), ServerError>
+    where
+        S: ServerStorage,
+        F: FnOnce(Vec<ManagedResource<<S::Storage as ComputeStorage>::Resource>>)
+            + Send
+            + 'static,
+    {
+        let stream_id = self.stream_id();
+        let mut bindings = Vec::with_capacity(handles.len());
+        for handle in handles {
+            let binding = handle.binding();
+            self.local(&binding)?;
+            bindings.push(binding);
+        }
+        if !self.is_service::<S>() {
+            return Err(ServerError::ServiceMismatch {
+                client: format!("{}", self.service_id()),
+                requested: String::from(core::any::type_name::<S>()),
+                backtrace: BackTrace::capture(),
+            });
+        }
+
+        self.device.submit(move |server| {
+            let server = (server as &mut dyn Any)
+                .downcast_mut::<S>()
+                .expect("is_service passed, so this is the server's type");
+            let mut out = Vec::with_capacity(bindings.len());
+            for binding in bindings {
+                match server.get_resource(binding, stream_id) {
+                    Ok(res) => out.push(res),
+                    Err(err) => {
+                        log::error!("submit_with_resources get_resource failed: {err}");
+                        return;
+                    }
+                }
+            }
+            op(out);
+        });
+        Ok(())
+    }
+
+    /// Runs `op(resources, is_async)` either asynchronously on the server actor thread
+    /// (`run_async == true`, zero `submit_blocking` roundtrips!) or synchronously on the
+    /// calling thread via [`Self::get_resources`].
+    pub fn with_resources_result<S, E, F>(
+        &self,
+        handles: Vec<Handle>,
+        run_async: bool,
+        op: F,
+        on_async_err: impl FnOnce(E) + Send + 'static,
+    ) -> Result<Result<(), E>, ServerError>
+    where
+        S: ServerStorage,
+        E: Send + 'static,
+        F: FnOnce(Vec<ManagedResource<<S::Storage as ComputeStorage>::Resource>>, bool) -> Result<(), E>
+            + Send
+            + 'static,
+    {
+        if run_async {
+            self.submit_with_resources::<S, _>(handles, move |res| {
+                if let Err(err) = op(res, true) {
+                    on_async_err(err);
+                }
+            })?;
+            Ok(Ok(()))
+        } else {
+            let res = self.get_resources::<S>(handles)?;
+            Ok(op(res, false))
+        }
+    }
+
     fn do_create_from_slices(
         &self,
         descriptors: Vec<MemoryLayoutDescriptor>,

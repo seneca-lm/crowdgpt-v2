@@ -9,17 +9,19 @@ use crate::kernels::fused_block_ops::{
     cast_to, fused_dn_ab_gates_bwd, fused_dn_ab_gates_fwd, fused_dn_out_bwd, fused_dn_out_fwd,
     fused_dn_pre_bwd, fused_dn_pre_fwd, fused_embedding_bwd_add_f32, fused_gqa_qk_norm_rope_fwd,
     fused_gqa_qkv_bwd_prep, fused_grad_accum_f32, fused_grad_accum_f32_scaled,
-    fused_grad_accum_f32_scaled4, fused_grad_accum_f32_slice_scaled, fused_interleaved_rope,
-    fused_rmsnorm_bwd, fused_rmsnorm_fwd, fused_scale_cast_f32, fused_scale_cast_f32_slice,
-    fused_scale_sum4_cast_f32, fused_sum_dim0_2d, fused_swiglu_bwd_packed,
+    fused_grad_accum_f32_scaled4, fused_interleaved_rope, fused_rmsnorm_bwd, fused_rmsnorm_fwd,
+    fused_scale_cast_f32, fused_scale_sum4_cast_f32, fused_sum_dim0_2d, fused_swiglu_bwd_packed,
     fused_swiglu_fwd_packed, linear_2d_bwd, linear_2d_bwd_pair_shared_x, linear_2d_fwd,
     linear_2d_fwd_pair_shared_x,
 };
-use crate::kernels::fused_ce::fused_chunk_ce_fwd_bwd;
+use crate::kernels::fused_ce::{fused_chunk_ce_fwd_bwd, fused_chunk_ce_fwd_bwd_accum};
 use crate::kernels::fused_deltanet::{
     DeltaNetSaved, fused_chunkwise_wy_bwd, fused_chunkwise_wy_fwd,
 };
 use crate::kernels::gpu_adamw::GpuAdamW;
+use crate::kernels::native_blas::{
+    fast_linear_bwd_2d_accum, fast_linear_bwd_pair_shared_x_accum,
+};
 use crate::moe::{MoeSaved, moe_ffn_bwd, moe_ffn_fwd};
 use crate::ops::{apply_rope_cached, causal_attention_cached, proj_mixed, rms_norm, swiglu_ffn};
 use crate::safetensors_io::{
@@ -692,17 +694,35 @@ impl BurnComputeEngine {
                 }
             }
             let datas = tx.execute();
-            let items: Vec<(&str, PackedGradDType, &[u8])> = names
+            let mut unpacked_meta: Vec<(String, usize, PackedGradDType, usize, usize)> =
+                Vec::with_capacity(names.len() * 2);
+            for (idx, (n, d)) in names.iter().zip(datas.iter()).enumerate() {
+                let kind = match d.dtype() {
+                    DType::F32 => PackedGradDType::F32,
+                    DType::F16 => PackedGradDType::F16,
+                    DType::BF16 => PackedGradDType::Bf16,
+                    other => panic!("unsupported gradient dtype in flush: {other:?}"),
+                };
+                let elem_bytes = d.dtype().size();
+                if let Some(members) = self.packed_grad_members(n) {
+                    for (member_name, off, len) in members {
+                        unpacked_meta.push((
+                            member_name,
+                            idx,
+                            kind,
+                            off * elem_bytes,
+                            (off + len) * elem_bytes,
+                        ));
+                    }
+                } else {
+                    let b_len = d.bytes().len();
+                    unpacked_meta.push((n.clone(), idx, kind, 0, b_len));
+                }
+            }
+            let items: Vec<(&str, PackedGradDType, &[u8])> = unpacked_meta
                 .iter()
-                .zip(datas.iter())
-                .map(|(n, d)| {
-                    let kind = match d.dtype() {
-                        DType::F32 => PackedGradDType::F32,
-                        DType::F16 => PackedGradDType::F16,
-                        DType::BF16 => PackedGradDType::Bf16,
-                        other => panic!("unsupported gradient dtype in flush: {other:?}"),
-                    };
-                    (n.as_str(), kind, d.bytes().as_ref())
+                .map(|(m_name, idx, kind, b0, b1)| {
+                    (m_name.as_str(), *kind, &datas[*idx].bytes()[*b0..*b1])
                 })
                 .collect();
             self.host_optim.accumulate_batch_bytes(&items);
@@ -1032,28 +1052,193 @@ impl BurnComputeEngine {
             .collect()
     }
 
-    /// Zero-copy slice-offset accumulation directly from a packed weight gradient (`dw_gate_up`,
-    /// `dw_qkv`, `dw_qkvg`, `dw_ab`) without calling `.narrow()` (eliminates 176 slice copies/step!).
-    fn add_gpu_grad_slice(&mut self, name: &str, packed_grad: Tensor<1>, offset: usize, len: usize) {
-        let is_1d = self.is_1d_control.get(name).copied().unwrap_or(true);
-        let target_dtype = if is_1d { DType::F32 } else { self.grad_dtype };
-        if target_dtype == DType::F32 {
-            if let Some(prev) = self.gpu_grads.remove(name) {
-                let merged = fused_grad_accum_f32_slice_scaled(prev, packed_grad, offset, 1.0);
-                self.gpu_grads.insert(name.to_owned(), merged);
-            } else {
-                let g = fused_scale_cast_f32_slice(packed_grad, offset, len, 1.0);
-                self.pending_gpu_grad_bytes += g.dims()[0] * g.dtype().size();
-                self.gpu_grads.insert(name.to_owned(), g);
+    /// Resolves a packed gradient key (`{prefix}.__packed_{gate_up|qkv|qkvg|ab}`) into its
+    /// ordered member parameter names and `(offset, len)` element ranges.
+    fn packed_grad_members(&self, key: &str) -> Option<Vec<(String, usize, usize)>> {
+        let (prefix, suffix) = key.split_once(".__packed_")?;
+        let member_names: Vec<String> = match suffix {
+            "gate_up" => vec![
+                format!("{prefix}.gate_proj.weight"),
+                format!("{prefix}.up_proj.weight"),
+            ],
+            "qkv" => vec![
+                format!("{prefix}.q_proj.weight"),
+                format!("{prefix}.k_proj.weight"),
+                format!("{prefix}.v_proj.weight"),
+            ],
+            "qkvg" => vec![
+                format!("{prefix}.deltanet.q_proj.weight"),
+                format!("{prefix}.deltanet.k_proj.weight"),
+                format!("{prefix}.deltanet.v_proj.weight"),
+                format!("{prefix}.deltanet.g_proj.weight"),
+            ],
+            "ab" => vec![
+                format!("{prefix}.deltanet.alpha_proj.weight"),
+                format!("{prefix}.deltanet.beta_proj.weight"),
+            ],
+            _ => return None,
+        };
+        let mut out = Vec::with_capacity(member_names.len());
+        let mut off = 0usize;
+        for name in member_names {
+            let len = self.gpu_params.get(&name)?.dims()[0];
+            out.push((name, off, len));
+            off += len;
+        }
+        Some(out)
+    }
+
+    /// Expands any packed entries in `self.gpu_grads` into zero-copy `.narrow()` views for
+    /// `GpuAdamW` (called ONCE per optimizer step, zero GPU copies!).
+    fn unpack_packed_gpu_grads(&mut self) {
+        let packed_keys: Vec<String> = self
+            .gpu_grads
+            .keys()
+            .filter(|k| k.contains(".__packed_"))
+            .cloned()
+            .collect();
+        for pkey in packed_keys {
+            let Some(members) = self.packed_grad_members(&pkey) else {
+                continue;
+            };
+            let Some(packed) = self.gpu_grads.remove(&pkey) else {
+                continue;
+            };
+            let total_len = packed.dims()[0];
+            let dt = packed.dtype();
+            let expected: usize = members.iter().map(|(_, _, len)| *len).sum();
+            debug_assert_eq!(total_len, expected, "packed grad length mismatch on {pkey}");
+            self.pending_gpu_grad_bytes = self
+                .pending_gpu_grad_bytes
+                .saturating_sub(total_len * dt.size());
+            for (name, off, len) in members {
+                let view = packed.clone().narrow(0, off, len);
+                if let Some(prev) = self.gpu_grads.remove(&name) {
+                    let prev_dt = prev.dtype();
+                    let merged = if prev_dt == DType::F32 && view.dtype() != DType::F32 {
+                        fused_grad_accum_f32(prev, view)
+                    } else {
+                        prev.add(cast_to(view, prev_dt))
+                    };
+                    self.gpu_grads.insert(name, merged);
+                } else {
+                    self.pending_gpu_grad_bytes += len * view.dtype().size();
+                    self.gpu_grads.insert(name, view);
+                }
             }
-        } else {
-            self.add_gpu_grad(name, packed_grad.narrow(0, offset, len));
+        }
+    }
+
+    /// 2D Linear backward with direct native BLAS FP32/grad_dtype in-place accumulation onto
+    /// `self.gpu_grads[grad_key]` (`cType = R_32F`, `beta = 0.0/1.0`) -> eliminates temporary
+    /// BF16/F16 `dw` allocations AND separate `add_gpu_grad*` accumulation kernels!
+    /// Falls back cleanly to `linear_2d_bwd` + `add_gpu_grad` on Vulkan/Metal/CPU or when disabled.
+    fn linear_2d_bwd_accum(
+        &mut self,
+        grad_key: &str,
+        dy: Tensor<2>,
+        x: Tensor<2>,
+        w_1d: Tensor<1>,
+        dt: DType,
+    ) -> Tensor<2> {
+        let [_n, out_d] = dy.dims();
+        let [_, in_d] = x.dims();
+        let dy_c = cast_to(dy, dt);
+        let x_c = cast_to(x, dt);
+        let w_c = cast_to(w_1d.clone(), dt).reshape([out_d, in_d]);
+        let target_dt = self.grad_dtype;
+        let prev = self.gpu_grads.remove(grad_key);
+        let had_prev = prev.is_some();
+        match fast_linear_bwd_2d_accum(dy_c.clone(), x_c.clone(), w_c, prev, target_dt, 1.0) {
+            Ok((dx_c, dw_accum)) => {
+                if !had_prev {
+                    self.pending_gpu_grad_bytes +=
+                        dw_accum.dims()[0] * dw_accum.dtype().size();
+                }
+                self.gpu_grads.insert(grad_key.to_owned(), dw_accum);
+                dx_c
+            }
+            Err(orig_prev) => {
+                if let Some(p) = orig_prev {
+                    self.gpu_grads.insert(grad_key.to_owned(), p);
+                }
+                let (dx_c, dw_1d) = linear_2d_bwd(dy_c, x_c, w_1d, dt);
+                self.add_gpu_grad(grad_key, dw_1d);
+                dx_c
+            }
+        }
+    }
+
+    /// Paired 2D Linear backward sharing `x` with direct native BLAS in-place accumulation onto
+    /// `self.gpu_grads[grad_key0]` & `self.gpu_grads[grad_key1]`.
+    #[allow(clippy::too_many_arguments)]
+    fn linear_2d_bwd_pair_accum(
+        &mut self,
+        grad_key0: &str,
+        grad_key1: &str,
+        dy0: Tensor<2>,
+        dy1: Tensor<2>,
+        x: Tensor<2>,
+        w0_1d: Tensor<1>,
+        w1_1d: Tensor<1>,
+        dt: DType,
+    ) -> Tensor<2> {
+        let [_n, out_d0] = dy0.dims();
+        let [_, out_d1] = dy1.dims();
+        let [_, in_d] = x.dims();
+        let dy0_c = cast_to(dy0, dt);
+        let dy1_c = cast_to(dy1, dt);
+        let x_c = cast_to(x, dt);
+        let w0_c = cast_to(w0_1d.clone(), dt).reshape([out_d0, in_d]);
+        let w1_c = cast_to(w1_1d.clone(), dt).reshape([out_d1, in_d]);
+        let target_dt = self.grad_dtype;
+        let prev0 = self.gpu_grads.remove(grad_key0);
+        let prev1 = self.gpu_grads.remove(grad_key1);
+        let had0 = prev0.is_some();
+        let had1 = prev1.is_some();
+        match fast_linear_bwd_pair_shared_x_accum(
+            dy0_c.clone(),
+            dy1_c.clone(),
+            x_c.clone(),
+            w0_c,
+            w1_c,
+            prev0,
+            prev1,
+            target_dt,
+        ) {
+            Ok((dx_c, dw0_accum, dw1_accum)) => {
+                if !had0 {
+                    self.pending_gpu_grad_bytes +=
+                        dw0_accum.dims()[0] * dw0_accum.dtype().size();
+                }
+                if !had1 {
+                    self.pending_gpu_grad_bytes +=
+                        dw1_accum.dims()[0] * dw1_accum.dtype().size();
+                }
+                self.gpu_grads.insert(grad_key0.to_owned(), dw0_accum);
+                self.gpu_grads.insert(grad_key1.to_owned(), dw1_accum);
+                dx_c
+            }
+            Err((orig0, orig1)) => {
+                if let Some(p0) = orig0 {
+                    self.gpu_grads.insert(grad_key0.to_owned(), p0);
+                }
+                if let Some(p1) = orig1 {
+                    self.gpu_grads.insert(grad_key1.to_owned(), p1);
+                }
+                let (dx_c, dw0, dw1) =
+                    linear_2d_bwd_pair_shared_x(dy0_c, dy1_c, x_c, w0_1d, w1_1d, dt);
+                self.add_gpu_grad(grad_key0, dw0);
+                self.add_gpu_grad(grad_key1, dw1);
+                dx_c
+            }
         }
     }
 
     /// Accumulates GPU-resident inner gradient tensor into `self.gpu_grads` without CPU sync.
     fn add_gpu_grad(&mut self, name: &str, grad_inner: Tensor<1>) {
-        let is_1d = self.is_1d_control.get(name).copied().unwrap_or(true);
+        let is_1d = !name.contains(".__packed_")
+            && self.is_1d_control.get(name).copied().unwrap_or(true);
         let target_dtype = if is_1d { DType::F32 } else { self.grad_dtype };
         if let Some(prev) = self.gpu_grads.remove(name) {
             let merged = if target_dtype == DType::F32 && grad_inner.dtype() != DType::F32 {
@@ -1234,32 +1419,34 @@ impl BurnComputeEngine {
             let w_gate_up = self.gpu_params[&format!("{prefix}.__packed_gate_up")].clone();
             let w_down = self.gpu_params[&format!("{prefix}.down_proj.weight")].clone();
 
-            let d_out_c = cast_to(d_out_2d.clone(), dt);
-            let (d_act_c, dw_down) = linear_2d_bwd(d_out_c, act_c, w_down, dt);
-            let d_gate_up_c = fused_swiglu_bwd_packed(gate_up_c, d_act_c);
-            let (d_z2_c, dw_gate_up) = linear_2d_bwd(d_gate_up_c, saved.z2_c, w_gate_up, dt);
-
             let freeze_anchor = self
                 .spec
                 .moe
                 .as_ref()
                 .is_some_and(|m| m.mode == MoeMode::FrozenAnchorDelta && m.freeze_anchor);
-            if !freeze_anchor {
-                let half_w = dw_gate_up.dims()[0] / 2;
-                self.add_gpu_grad(&format!("{prefix}.down_proj.weight"), dw_down);
-                self.add_gpu_grad_slice(
-                    &format!("{prefix}.gate_proj.weight"),
-                    dw_gate_up.clone(),
-                    0,
-                    half_w,
+            let d_out_c = cast_to(d_out_2d.clone(), dt);
+            let d_z2_c = if freeze_anchor {
+                let (d_act_c, _dw_down) = linear_2d_bwd(d_out_c, act_c, w_down, dt);
+                let d_gate_up_c = fused_swiglu_bwd_packed(gate_up_c, d_act_c);
+                let (d_z2_c, _dw_gate_up) = linear_2d_bwd(d_gate_up_c, saved.z2_c, w_gate_up, dt);
+                d_z2_c
+            } else {
+                let d_act_c = self.linear_2d_bwd_accum(
+                    &format!("{prefix}.down_proj.weight"),
+                    d_out_c,
+                    act_c,
+                    w_down,
+                    dt,
                 );
-                self.add_gpu_grad_slice(
-                    &format!("{prefix}.up_proj.weight"),
-                    dw_gate_up,
-                    half_w,
-                    half_w,
-                );
-            }
+                let d_gate_up_c = fused_swiglu_bwd_packed(gate_up_c, d_act_c);
+                self.linear_2d_bwd_accum(
+                    &format!("{prefix}.__packed_gate_up"),
+                    d_gate_up_c,
+                    saved.z2_c,
+                    w_gate_up,
+                    dt,
+                )
+            };
             d_z2_in = Some(d_z2_c);
         }
 
@@ -1506,10 +1693,15 @@ impl BurnComputeEngine {
         let t_ffn = if mp { sync2(&d_h_2d); t0.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
         let t1 = Instant::now();
 
-        // 2. o_proj 2D backward
+        // 2. o_proj 2D backward (direct BLAS grad accumulation!)
         let w_o = self.gpu_params[&format!("{prefix}.o_proj.weight")].clone();
-        let (d_a_flat_c, dw_o) = linear_2d_bwd(cast_to(d_h_2d.clone(), dt), saved.a_flat_c, w_o, dt);
-        self.add_gpu_grad(&format!("{prefix}.o_proj.weight"), dw_o);
+        let d_a_flat_c = self.linear_2d_bwd_accum(
+            &format!("{prefix}.o_proj.weight"),
+            cast_to(d_h_2d.clone(), dt),
+            saved.a_flat_c,
+            w_o,
+            dt,
+        );
         let d_a = d_a_flat_c
             .reshape([b, t, nh, hd])
             .swap_dims(1, 2)
@@ -1608,24 +1800,14 @@ impl BurnComputeEngine {
         let t_qkn = if mp { sync2(&d_qkv); t3.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
         let t5 = Instant::now();
 
-        // 7. Fused Q/K/V 2D linear backward (6 GEMMs -> 2 GEMMs!)
+        // 7. Fused Q/K/V 2D linear backward (6 GEMMs -> 2 GEMMs + direct BLAS packed FP32 accum!)
         let w_qkv = self.gpu_params[&format!("{prefix}.__packed_qkv")].clone();
-        let (d_z1_c, dw_qkv) = linear_2d_bwd(d_qkv, saved.z1_c, w_qkv, dt);
-
-        let q_wlen = nh * hd * d;
-        let kv_wlen = nk * hd * d;
-        self.add_gpu_grad_slice(&format!("{prefix}.q_proj.weight"), dw_qkv.clone(), 0, q_wlen);
-        self.add_gpu_grad_slice(
-            &format!("{prefix}.k_proj.weight"),
-            dw_qkv.clone(),
-            q_wlen,
-            kv_wlen,
-        );
-        self.add_gpu_grad_slice(
-            &format!("{prefix}.v_proj.weight"),
-            dw_qkv,
-            q_wlen + kv_wlen,
-            kv_wlen,
+        let d_z1_c = self.linear_2d_bwd_accum(
+            &format!("{prefix}.__packed_qkv"),
+            d_qkv,
+            saved.z1_c,
+            w_qkv,
+            dt,
         );
 
         // 8. norm1 backward + residual merge
@@ -1814,11 +1996,15 @@ impl BurnComputeEngine {
         let t_ffn = if mp { sync2(&d_h_2d); t0.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
         let t1 = Instant::now();
 
-        // 2-3. deltanet.proj 2D backward + single-launch fused o_norm * g_out backward
+        // 2-3. deltanet.proj 2D backward (direct BLAS grad accum!) + single-launch fused o_norm * g_out bwd
         let w_proj = self.gpu_params[&format!("{prefix}.deltanet.proj.weight")].clone();
-        let (d_normed_2d_c, dw_proj) =
-            linear_2d_bwd(cast_to(d_h_2d.clone(), dt), saved.normed_2d_c, w_proj, dt);
-        self.add_gpu_grad(&format!("{prefix}.deltanet.proj.weight"), dw_proj);
+        let d_normed_2d_c = self.linear_2d_bwd_accum(
+            &format!("{prefix}.deltanet.proj.weight"),
+            cast_to(d_h_2d.clone(), dt),
+            saved.normed_2d_c,
+            w_proj,
+            dt,
+        );
 
         let w_o_norm = self.gpu_params[&format!("{prefix}.deltanet.o_norm.weight")].clone();
         let (d_y, d_g_out, dw_o_norm) = fused_dn_out_bwd(
@@ -1860,11 +2046,13 @@ impl BurnComputeEngine {
         let t4 = Instant::now();
 
         // 7-8. Single-launch fused alpha/beta gate backward + Paired Q/K/V/G + Alpha/Beta 2D linear bwd
-        // (4 GEMMs in ONE CustomOpIr using BLAS beta=1.0 -> zero `dz1_ab` buffer & zero `.add()` kernel!)
+        // (4 GEMMs in ONE CustomOpIr using BLAS beta=1.0 -> zero `dz1_ab` buffer & direct FP32 packed accum!)
         let d_ab = fused_dn_ab_gates_bwd(d_log_a, d_beta, saved.sig_a, saved.beta, b, t, nh);
         let w_qkvg = self.gpu_params[&format!("{prefix}.__packed_qkvg")].clone();
         let w_ab = self.gpu_params[&format!("{prefix}.__packed_ab")].clone();
-        let (d_z1_c, dw_qkvg, dw_ab) = linear_2d_bwd_pair_shared_x(
+        let d_z1_c = self.linear_2d_bwd_pair_accum(
+            &format!("{prefix}.__packed_qkvg"),
+            &format!("{prefix}.__packed_ab"),
             d_qkvg,
             cast_to(d_ab.clone(), dt),
             saved.z1_c,
@@ -1875,46 +2063,7 @@ impl BurnComputeEngine {
         let db_ab = fused_sum_dim0_2d(d_ab);
         let db_a = db_ab.clone().narrow(0, 0, nh);
         let db_b = db_ab.narrow(0, nh, nh);
-
-        let q_wlen = nh * hd * d;
-        let ab_wlen = nh * d;
-        self.add_gpu_grad_slice(
-            &format!("{prefix}.deltanet.q_proj.weight"),
-            dw_qkvg.clone(),
-            0,
-            q_wlen,
-        );
-        self.add_gpu_grad_slice(
-            &format!("{prefix}.deltanet.k_proj.weight"),
-            dw_qkvg.clone(),
-            q_wlen,
-            q_wlen,
-        );
-        self.add_gpu_grad_slice(
-            &format!("{prefix}.deltanet.v_proj.weight"),
-            dw_qkvg.clone(),
-            2 * q_wlen,
-            q_wlen,
-        );
-        self.add_gpu_grad_slice(
-            &format!("{prefix}.deltanet.g_proj.weight"),
-            dw_qkvg,
-            3 * q_wlen,
-            q_wlen,
-        );
-        self.add_gpu_grad_slice(
-            &format!("{prefix}.deltanet.alpha_proj.weight"),
-            dw_ab.clone(),
-            0,
-            ab_wlen,
-        );
         self.add_gpu_grad(&format!("{prefix}.deltanet.alpha_proj.bias"), db_a);
-        self.add_gpu_grad_slice(
-            &format!("{prefix}.deltanet.beta_proj.weight"),
-            dw_ab,
-            ab_wlen,
-            ab_wlen,
-        );
         self.add_gpu_grad(&format!("{prefix}.deltanet.beta_proj.bias"), db_b);
 
         // 9. norm1 backward + residual merge
@@ -2335,14 +2484,39 @@ impl BurnComputeEngine {
                 .narrow(1, start, n)
                 .reshape([batch * n]);
 
-            let (obj_sum, nll_sum, d_h_scaled, d_wte_scaled) = fused_chunk_ce_fwd_bwd(
-                h_chunk,
-                wte_2d.clone(),
-                labels,
-                self.spec.z_loss_weight,
-                dt,
-                kernel_scale,
-            );
+            let (obj_sum, nll_sum, d_h_scaled, fallback_dw) = if direct_wte_f32 {
+                let prev_wte = self.gpu_grads.remove(WTE);
+                let had_prev = prev_wte.is_some();
+                let (obj_s, nll_s, dh_s, direct_wte, fb_dw) = fused_chunk_ce_fwd_bwd_accum(
+                    h_chunk,
+                    wte_2d.clone(),
+                    labels,
+                    self.spec.z_loss_weight,
+                    dt,
+                    kernel_scale,
+                    prev_wte,
+                    DType::F32,
+                    main_post_scale,
+                );
+                if let Some(updated_wte) = direct_wte {
+                    if !had_prev {
+                        self.pending_gpu_grad_bytes +=
+                            updated_wte.dims()[0] * updated_wte.dtype().size();
+                    }
+                    self.gpu_grads.insert(WTE.to_owned(), updated_wte);
+                }
+                (obj_s, nll_s, dh_s, fb_dw)
+            } else {
+                let (obj_s, nll_s, dh_s, dw_s) = fused_chunk_ce_fwd_bwd(
+                    h_chunk,
+                    wte_2d.clone(),
+                    labels,
+                    self.spec.z_loss_weight,
+                    dt,
+                    kernel_scale,
+                );
+                (obj_s, nll_s, dh_s, Some(dw_s))
+            };
 
             total_loss_gpu = total_loss_gpu.add(obj_sum.div_scalar(main_denom));
             main_ce_gpu = main_ce_gpu.add(nll_sum.div_scalar(main_denom));
@@ -2350,22 +2524,24 @@ impl BurnComputeEngine {
             let d_h = cast_to(d_h_scaled, DType::F32);
             d_hidden_chunks.push(d_h.mul_scalar(main_post_scale).reshape([batch, n, d]));
 
-            let dw_1d = d_wte_scaled.reshape([v * d]);
-            if direct_wte_f32 {
-                wte_pending.push(dw_1d);
-                if wte_pending.len() >= wte_batch_cap {
-                    flush_wte_direct(
-                        &mut wte_pending,
-                        &mut self.gpu_grads,
-                        &mut self.pending_gpu_grad_bytes,
-                        main_post_scale,
-                    );
+            if let Some(d_wte_scaled) = fallback_dw {
+                let dw_1d = d_wte_scaled.reshape([v * d]);
+                if direct_wte_f32 {
+                    wte_pending.push(dw_1d);
+                    if wte_pending.len() >= wte_batch_cap {
+                        flush_wte_direct(
+                            &mut wte_pending,
+                            &mut self.gpu_grads,
+                            &mut self.pending_gpu_grad_bytes,
+                            main_post_scale,
+                        );
+                    }
+                } else {
+                    d_wte_acc = Some(match d_wte_acc {
+                        Some(prev) => fused_grad_accum_f32(prev, dw_1d),
+                        None => cast_to(dw_1d, DType::F32),
+                    });
                 }
-            } else {
-                d_wte_acc = Some(match d_wte_acc {
-                    Some(prev) => fused_grad_accum_f32(prev, dw_1d),
-                    None => cast_to(dw_1d, DType::F32),
-                });
             }
         }
 
@@ -2417,14 +2593,39 @@ impl BurnComputeEngine {
                     .narrow(1, start + 1, n)
                     .reshape([batch * n]);
 
-                let (obj_sum, nll_sum, d_feat_scaled, d_wte_scaled) = fused_chunk_ce_fwd_bwd(
-                    feat_chunk,
-                    wte_2d.clone(),
-                    labels,
-                    0.0,
-                    dt,
-                    mtp_kernel_scale,
-                );
+                let (obj_sum, nll_sum, d_feat_scaled, fallback_dw) = if direct_wte_f32 {
+                    let prev_wte = self.gpu_grads.remove(WTE);
+                    let had_prev = prev_wte.is_some();
+                    let (obj_s, nll_s, df_s, direct_wte, fb_dw) = fused_chunk_ce_fwd_bwd_accum(
+                        feat_chunk,
+                        wte_2d.clone(),
+                        labels,
+                        0.0,
+                        dt,
+                        mtp_kernel_scale,
+                        prev_wte,
+                        DType::F32,
+                        main_post_scale,
+                    );
+                    if let Some(updated_wte) = direct_wte {
+                        if !had_prev {
+                            self.pending_gpu_grad_bytes +=
+                                updated_wte.dims()[0] * updated_wte.dtype().size();
+                        }
+                        self.gpu_grads.insert(WTE.to_owned(), updated_wte);
+                    }
+                    (obj_s, nll_s, df_s, fb_dw)
+                } else {
+                    let (obj_s, nll_s, df_s, dw_s) = fused_chunk_ce_fwd_bwd(
+                        feat_chunk,
+                        wte_2d.clone(),
+                        labels,
+                        0.0,
+                        dt,
+                        mtp_kernel_scale,
+                    );
+                    (obj_s, nll_s, df_s, Some(dw_s))
+                };
 
                 total_loss_gpu = total_loss_gpu.add(
                     obj_sum.mul_scalar(self.spec.mtp_weight / mtp_denom),
@@ -2433,22 +2634,24 @@ impl BurnComputeEngine {
 
                 d_feat_chunks.push(d_feat_scaled.reshape([batch, n, d]));
 
-                let dw_1d = d_wte_scaled.reshape([v * d]);
-                if direct_wte_f32 {
-                    wte_pending.push(dw_1d);
-                    if wte_pending.len() >= wte_batch_cap {
-                        flush_wte_direct(
-                            &mut wte_pending,
-                            &mut self.gpu_grads,
-                            &mut self.pending_gpu_grad_bytes,
-                            main_post_scale,
-                        );
+                if let Some(d_wte_scaled) = fallback_dw {
+                    let dw_1d = d_wte_scaled.reshape([v * d]);
+                    if direct_wte_f32 {
+                        wte_pending.push(dw_1d);
+                        if wte_pending.len() >= wte_batch_cap {
+                            flush_wte_direct(
+                                &mut wte_pending,
+                                &mut self.gpu_grads,
+                                &mut self.pending_gpu_grad_bytes,
+                                main_post_scale,
+                            );
+                        }
+                    } else {
+                        d_wte_acc = Some(match d_wte_acc {
+                            Some(prev) => fused_grad_accum_f32(prev, dw_1d),
+                            None => cast_to(dw_1d, DType::F32),
+                        });
                     }
-                } else {
-                    d_wte_acc = Some(match d_wte_acc {
-                        Some(prev) => fused_grad_accum_f32(prev, dw_1d),
-                        None => cast_to(dw_1d, DType::F32),
-                    });
                 }
             }
 
@@ -2460,8 +2663,13 @@ impl BurnComputeEngine {
             let d_feat = cast_to(d_feat_cat.reshape([mtp_n, d]), DType::F32).mul_scalar(main_post_scale);
             let (d_fused, dw_out_norm) =
                 fused_rmsnorm_bwd(d_feat, fused, inv_out, w_out_norm);
-            let (d_pair_c, dw_proj) =
-                linear_2d_bwd(cast_to(d_fused.clone(), dt), pair_c, w_proj, dt);
+            let d_pair_c = self.linear_2d_bwd_accum(
+                "mtp_head.proj.weight",
+                cast_to(d_fused.clone(), dt),
+                pair_c,
+                w_proj,
+                dt,
+            );
             let d_h_n = d_pair_c.clone().narrow(1, 0, d);
             let d_e_n = d_pair_c.narrow(1, d, d);
             let (d_prior_norm, dw_norm_h) =
@@ -2470,7 +2678,6 @@ impl BurnComputeEngine {
                 fused_rmsnorm_bwd(d_e_n, next_e, inv_e, w_norm_e);
 
             self.add_gpu_grad("mtp_head.out_norm.weight", dw_out_norm);
-            self.add_gpu_grad("mtp_head.proj.weight", dw_proj);
             self.add_gpu_grad("mtp_head.norm_h.weight", dw_norm_h);
             self.add_gpu_grad("mtp_head.norm_e.weight", dw_norm_e);
 
@@ -2514,7 +2721,18 @@ impl BurnComputeEngine {
         }
         for (name, g) in &self.gpu_grads {
             let g_vec = download_f32(g.clone());
-            if let Some(existing) = out.get_mut(name) {
+            if let Some(members) = self.packed_grad_members(name) {
+                for (member_name, off, len) in members {
+                    let slice = &g_vec[off..off + len];
+                    if let Some(existing) = out.get_mut(&member_name) {
+                        for (dst, &src) in existing.iter_mut().zip(slice.iter()) {
+                            *dst += src;
+                        }
+                    } else {
+                        out.insert(member_name, slice.to_vec());
+                    }
+                }
+            } else if let Some(existing) = out.get_mut(name) {
                 for (dst, &src) in existing.iter_mut().zip(g_vec.iter()) {
                     *dst += src;
                 }
@@ -3031,9 +3249,13 @@ impl ComputeEngine for BurnComputeEngine {
                     self.add_gpu_grad("engram.gate", d_gate);
 
                     let d_proj_c = cast_to(dx_2d.mul(th.reshape([1, 1])), dt);
-                    let (d_normed_c, dw_proj) =
-                        linear_2d_bwd(d_proj_c, eg_saved.normed_2d_c, w_proj, dt);
-                    self.add_gpu_grad("engram.proj.weight", dw_proj);
+                    let d_normed_c = self.linear_2d_bwd_accum(
+                        "engram.proj.weight",
+                        d_proj_c,
+                        eg_saved.normed_2d_c,
+                        w_proj,
+                        dt,
+                    );
 
                     let (d_mem_2d, dw_norm) =
                         fused_rmsnorm_bwd(d_normed_c, eg_saved.mem_2d_c, eg_saved.inv, w_norm);
@@ -3357,6 +3579,7 @@ impl ComputeEngine for BurnComputeEngine {
     fn optimizer_step(&mut self, grad_scale: f32) -> Result<OptimizerStepReport> {
         // Fast path: 100% GPU-resident Fused CubeCL FP32 AdamW (zero PCIe grad/weight round-trip!)
         if let Some(mut g_opt) = self.gpu_optim.take() {
+            self.unpack_packed_gpu_grads();
             let eff_scale = grad_scale / self.grad_scaler.scale();
             let t_opt = Instant::now();
             let (grad_norm, gpu_non_finite) = g_opt.grad_norm_and_finite(&self.gpu_grads, eff_scale);

@@ -272,7 +272,7 @@ fn main() -> Result<()> {
                 backend::burn_dtype,
                 cache::{download_f32, upload_f32_1d},
                 kernels::{
-                    fused_attn::{fused_flash_attn_bwd, fused_flash_attn_fwd},
+                    fused_attn::{fused_flash_attn_bwd_cubecl, fused_flash_attn_fwd_cubecl},
                     fused_block_ops::{
                         fused_interleaved_rope, fused_rmsnorm_bwd, fused_rmsnorm_fwd,
                         fused_swiglu_bwd, fused_swiglu_fwd,
@@ -430,13 +430,33 @@ fn main() -> Result<()> {
                 let k = upload_f32_1d(&k_v, &dev, DType::F32).reshape([b * nk, t, hd]);
                 let v = upload_f32_1d(&v_v, &dev, DType::F32).reshape([b * nk, t, hd]);
                 let d_o = upload_f32_1d(&do_v, &dev, DType::F32).reshape([b * nh, t, hd]);
-                let (o1, s1) = fused_flash_attn_fwd(q.clone(), k.clone(), v.clone(), nh, nk, 512, dt, true);
-                let (o2, s2) = fused_flash_attn_fwd(q.clone(), k.clone(), v.clone(), nh, nk, 512, dt, true);
+                let (o1, s1) = fused_flash_attn_fwd_cubecl(
+                    q.clone(),
+                    k.clone(),
+                    v.clone(),
+                    nh,
+                    nk,
+                    512,
+                    dt,
+                    true,
+                );
+                let (o2, s2) = fused_flash_attn_fwd_cubecl(
+                    q.clone(),
+                    k.clone(),
+                    v.clone(),
+                    nh,
+                    nk,
+                    512,
+                    dt,
+                    true,
+                );
                 let o1_v = download_f32(o1);
                 let o2_v = download_f32(o2);
                 let det_o = o1_v.iter().zip(o2_v.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
-                let (dq1, dk1, dv1) = fused_flash_attn_bwd(d_o.clone(), s1.unwrap(), 1.0);
-                let (dq2, dk2, dv2) = fused_flash_attn_bwd(d_o, s2.unwrap(), 1.0);
+                let (dq1, dk1, dv1) =
+                    fused_flash_attn_bwd_cubecl(d_o.clone(), s1.unwrap(), 1.0);
+                let (dq2, dk2, dv2) =
+                    fused_flash_attn_bwd_cubecl(d_o, s2.unwrap(), 1.0);
                 let dq1_v = download_f32(dq1);
                 let dk1_v = download_f32(dk1);
                 let dv1_v = download_f32(dv1);
@@ -480,15 +500,22 @@ fn main() -> Result<()> {
                             nk,
                             scale,
                         ) {
-                            let rel_dq_cd = rel_l2(&download_f32(dq_cd), &dq1_v);
-                            let rel_dk_cd = rel_l2(&download_f32(dk_cd), &dk1_v);
-                            let rel_dv_cd = rel_l2(&download_f32(dv_cd), &dv1_v);
+                            let dq_cd_v = download_f32(dq_cd);
+                            let dk_cd_v = download_f32(dk_cd);
+                            let dv_cd_v = download_f32(dv_cd);
+                            let nf_cd = dq_cd_v.iter().chain(dk_cd_v.iter()).chain(dv_cd_v.iter()).filter(|x| !x.is_finite()).count();
+                            let rel_dq_cd = rel_l2(&dq_cd_v, &dq1_v);
+                            let rel_dk_cd = rel_l2(&dk_cd_v, &dk1_v);
+                            let rel_dv_cd = rel_l2(&dv_cd_v, &dv1_v);
                             eprintln!(
-                                "[diag:cudnn9-gqa] ver={:?} rel_o={rel_o_cd:.4e} rel_dq={rel_dq_cd:.4e} rel_dk={rel_dk_cd:.4e} rel_dv={rel_dv_cd:.4e}",
+                                "[diag:cudnn9-gqa] ver={:?} rel_o={rel_o_cd:.4e} rel_dq={rel_dq_cd:.4e} rel_dk={rel_dk_cd:.4e} rel_dv={rel_dv_cd:.4e} non_finite={nf_cd}",
                                 cg_model_burn::kernels::cudnn_sdpa::cudnn_version()
                             );
                         } else {
-                            eprintln!("[diag:cudnn9-gqa] fwd rel_o={rel_o_cd:.4e}, bwd fell back to CubeCL");
+                            eprintln!(
+                                "[diag:cudnn9-gqa] ver={:?} fwd rel_o={rel_o_cd:.4e}, bwd fell back to CubeCL",
+                                cg_model_burn::kernels::cudnn_sdpa::cudnn_version()
+                            );
                         }
                     } else {
                         eprintln!(

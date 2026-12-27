@@ -24,7 +24,8 @@ use burn::tensor::Tensor as BurnTensor;
 mod imp {
     use super::*;
     use crate::kernels::native_blas::cuda_compute_capability;
-    use burn::tensor::Shape;
+    use burn::tensor::{Shape, TensorData};
+    use burn_backend::ops::FloatTensorOps;
     use burn_cubecl::{
         Cube, CubeBackend, kernel::into_contiguous, ops::numeric::empty_device_dtype,
         tensor::CubeTensor,
@@ -194,6 +195,11 @@ mod imp {
         k_s: [i64; 4],
         v_s: [i64; 4],
         o_s: [i64; 4],
+        do_s: [i64; 4],
+        lse_s: [i64; 4],
+        dq_s: [i64; 4],
+        dk_s: [i64; 4],
+        dv_s: [i64; 4],
     }
 
     struct CachedPlan {
@@ -700,7 +706,7 @@ mod imp {
         let kt_d = make_tensor_desc(api, UID_K, key.dt, &kt_dims, &kt_strides, false, false)?;
         let v_d = make_tensor_desc(api, UID_V, key.dt, &[b, nk, t, hd], &key.v_s, false, false)?;
         let o_d = make_tensor_desc(api, UID_O, key.dt, &[b, nh, t, hd], &key.o_s, false, false)?;
-        let stats_d = make_tensor_desc(api, UID_STATS, CUDNN_DATA_FLOAT, &st_dims, &st_strides, false, false)?;
+        let stats_d = make_tensor_desc(api, UID_STATS, CUDNN_DATA_FLOAT, &st_dims, &key.lse_s, false, false)?;
         let scale_d = make_tensor_desc(api, UID_SCALE, CUDNN_DATA_FLOAT, &sc_dims, &sc_strides, false, true)?;
         let neginf_d = make_tensor_desc(api, UID_NEG_INF, CUDNN_DATA_FLOAT, &sc_dims, &sc_strides, false, true)?;
 
@@ -770,13 +776,13 @@ mod imp {
         let k_dims = [b, nk, t, hd];
         let bhsd_q_strides = [nh * t * hd, t * hd, hd, 1];
 
-        // Non-virtual graph inputs / outputs / workspace intermediates
+        // Non-virtual graph inputs / outputs / workspace intermediates (each uses its EXACT tensor strides!)
         let q_d = make_tensor_desc(api, UID_Q, key.dt, &q_dims, &key.q_s, false, false)?;
         let kt_d = make_tensor_desc(api, UID_K, key.dt, &kt_dims, &kt_strides, false, false)?;
         let vt_d = make_tensor_desc(api, UID_V, key.dt, &vt_dims, &vt_strides, false, false)?;
         let o_d = make_tensor_desc(api, UID_O, key.dt, &q_dims, &key.o_s, false, false)?;
-        let do_d = make_tensor_desc(api, UID_DO, key.dt, &q_dims, &key.o_s, false, false)?;
-        let stats_d = make_tensor_desc(api, UID_STATS, CUDNN_DATA_FLOAT, &stat_dims, &stat_strides, false, false)?;
+        let do_d = make_tensor_desc(api, UID_DO, key.dt, &q_dims, &key.do_s, false, false)?;
+        let stats_d = make_tensor_desc(api, UID_STATS, CUDNN_DATA_FLOAT, &stat_dims, &key.lse_s, false, false)?;
         let scale_d = make_tensor_desc(api, UID_SCALE, CUDNN_DATA_FLOAT, &sc_dims, &sc_strides, false, true)?;
         let neginf_d = make_tensor_desc(api, UID_NEG_INF, CUDNN_DATA_FLOAT, &sc_dims, &sc_strides, false, true)?;
         let one_d = make_tensor_desc(api, UID_ONE, CUDNN_DATA_FLOAT, &sc_dims, &sc_strides, false, true)?;
@@ -798,12 +804,12 @@ mod imp {
             false,
             false,
         )?;
-        let dq_d = make_tensor_desc(api, UID_DQ, key.dt, &q_dims, &key.q_s, false, false)?;
-        let dk_d = make_tensor_desc(api, UID_DK, key.dt, &k_dims, &key.k_s, false, false)?;
-        let dv_d = make_tensor_desc(api, UID_DV, key.dt, &k_dims, &key.v_s, false, false)?;
+        let dq_d = make_tensor_desc(api, UID_DQ, key.dt, &q_dims, &key.dq_s, false, false)?;
+        let dk_d = make_tensor_desc(api, UID_DK, key.dt, &k_dims, &key.dk_s, false, false)?;
+        let dv_d = make_tensor_desc(api, UID_DV, key.dt, &k_dims, &key.dv_s, false, false)?;
 
         // Virtual intermediate descriptors
-        let mul_do_o = make_tensor_desc(api, 200, CUDNN_DATA_FLOAT, &q_dims, &key.o_s, true, false)?;
+        let mul_do_o = make_tensor_desc(api, 200, CUDNN_DATA_FLOAT, &q_dims, &bhsd_q_strides, true, false)?;
         let red_do_o = make_tensor_desc(api, 201, CUDNN_DATA_FLOAT, &stat_dims, &stat_strides, true, false)?;
         let s_raw = make_tensor_desc(api, 202, CUDNN_DATA_FLOAT, &s_dims, &s_strides, true, false)?;
         let s_scaled = make_tensor_desc(api, 203, CUDNN_DATA_FLOAT, &s_dims, &s_strides, true, false)?;
@@ -987,6 +993,54 @@ mod imp {
         [(heads as i64) * s0, s0, s1, s2]
     }
 
+    fn strides_4d_from_2d(t: &CubeTensor, heads: usize) -> [i64; 4] {
+        let s = t.meta.strides();
+        let s0 = s[0] as i64;
+        let s1 = s[1] as i64;
+        [(heads as i64) * s0, s0, s1, 1]
+    }
+
+    /// Ensures the cuDNN execution plan for `key` (with exact pitched/unpitched tensor strides)
+    /// is compiled and cached before dispatching async execution on the server actor thread.
+    fn ensure_plan_cached(api: &CudnnApi, dev_idx: usize, key: &PlanKey) -> Result<(), String> {
+        let mut guard = api.devices.lock().unwrap();
+        unsafe {
+            let ctx = get_or_init_device(api, &mut guard, dev_idx)?;
+            if !ctx.plans.contains_key(key) {
+                let built = if key.is_bwd {
+                    build_bwd_plan(api, ctx.handle, key)?
+                } else {
+                    build_fwd_plan(api, ctx.handle, key)?
+                };
+                ctx.plans.insert(*key, built);
+            }
+        }
+        Ok(())
+    }
+
+    macro_rules! run_cuda_sdpa_res {
+        ($client:expr, $handles:expr, $label:expr, $body:expr) => {{
+            let _use_async = !cudnn_force_sync()
+                && !matches!(
+                    std::env::var("CG_NATIVE_BLAS_ASYNC").ok().as_deref().map(str::trim),
+                    Some("0" | "false" | "FALSE" | "off" | "no")
+                );
+            if !_use_async && cudnn_force_sync() {
+                cubecl::future::block_on($client.sync())
+                    .map_err(|e| format!("cuda sync: {e:?}"))?;
+            }
+            let _label = $label;
+            $client
+                .with_resources_result::<CudaServer, String, _>(
+                    $handles,
+                    _use_async,
+                    $body,
+                    move |err| eprintln!("[cudnn_sdpa] async {_label} error: {err}"),
+                )
+                .map_err(|e| format!("{e:?}"))?
+        }};
+    }
+
     fn exec_fwd(
         dev_idx: usize,
         q: CubeTensor,
@@ -1012,26 +1066,11 @@ mod imp {
         let v_c = into_contiguous(v);
         let client = q_c.client.clone();
 
-        let res = client
-            .get_resources::<CudaServer>(vec![
-                q_c.handle.clone(),
-                k_c.handle.clone(),
-                v_c.handle.clone(),
-                o.handle.clone(),
-                lse.handle.clone(),
-            ])
-            .map_err(|e| format!("{e:?}"))?;
-        let [q_res, k_res, v_res, o_res, s_res]: [_; 5] =
-            res.try_into().map_err(|_| "cuda sdpa fwd res len".to_string())?;
-
-        let cubecl_stream = o_res.resource().stream;
-        let use_zero_sync = !cudnn_force_sync()
-            && !cubecl_stream.is_null()
-            && s_res.resource().stream == cubecl_stream;
-        if !use_zero_sync {
-            cubecl::future::block_on(client.sync()).map_err(|e| format!("cuda sync: {e:?}"))?;
-        }
-
+        let q_s = strides_4d_from_3d(&q_c, nh);
+        let k_s = strides_4d_from_3d(&k_c, nk);
+        let v_s = strides_4d_from_3d(&v_c, nk);
+        let o_s = strides_4d_from_3d(&o, nh);
+        let lse_s = strides_4d_from_2d(&lse, nh);
         let key = PlanKey {
             is_bwd: false,
             b,
@@ -1040,68 +1079,90 @@ mod imp {
             t,
             hd,
             dt,
-            q_s: strides_4d_from_3d(&q_c, nh),
-            k_s: strides_4d_from_3d(&k_c, nk),
-            v_s: strides_4d_from_3d(&v_c, nk),
-            o_s: strides_4d_from_3d(&o, nh),
+            q_s,
+            k_s,
+            v_s,
+            o_s,
+            do_s: o_s,
+            lse_s,
+            dq_s: q_s,
+            dk_s: k_s,
+            dv_s: v_s,
         };
+        ensure_plan_cached(api, dev_idx, &key)?;
+        let handles = vec![
+            q_c.handle.clone(),
+            k_c.handle.clone(),
+            v_c.handle.clone(),
+            o.handle.clone(),
+            lse.handle.clone(),
+        ];
 
-        let mut guard = api.devices.lock().unwrap();
-        unsafe {
-            let ctx = get_or_init_device(api, &mut guard, dev_idx)?;
-            let target_stream = if use_zero_sync {
-                cubecl_stream
-            } else {
-                ctx.fallback_stream
-            };
-            select_stream(api, ctx, target_stream)?;
-            if !ctx.plans.contains_key(&key) {
-                let built = build_fwd_plan(api, ctx.handle, &key)?;
-                ctx.plans.insert(key, built);
-            }
-            let (plan_ptr, ws_need) = {
-                let p = ctx.plans.get(&key).unwrap();
-                (p.plan, p.workspace_bytes)
-            };
-            let ws_ptr = ensure_workspace(api, ctx, ws_need)?;
+        run_cuda_sdpa_res!(client, handles, "fwd", move |res: Vec<_>, async_mode: bool| {
+            let [q_res, k_res, v_res, o_res, s_res]: [_; 5] =
+                res.try_into().map_err(|_| "cuda sdpa fwd res len".to_string())?;
+            let cubecl_stream = o_res.resource().stream;
+            let use_zero_sync = !cudnn_force_sync()
+                && !cubecl_stream.is_null()
+                && s_res.resource().stream == cubecl_stream;
 
-            let mut neg_inf: f32 = -1.0e30_f32;
-            let mut scale_v: f32 = scale;
-            let uids: [i64; 7] = [UID_Q, UID_K, UID_V, UID_O, UID_STATS, UID_SCALE, UID_NEG_INF];
-            let ptrs: [*mut c_void; 7] = [
-                q_res.resource().ptr as usize as *mut c_void,
-                k_res.resource().ptr as usize as *mut c_void,
-                v_res.resource().ptr as usize as *mut c_void,
-                o_res.resource().ptr as usize as *mut c_void,
-                s_res.resource().ptr as usize as *mut c_void,
-                (&mut scale_v as *mut f32).cast(),
-                (&mut neg_inf as *mut f32).cast(),
-            ];
+            let mut guard = api.devices.lock().unwrap();
+            unsafe {
+                let ctx = get_or_init_device(api, &mut guard, dev_idx)?;
+                let target_stream = if use_zero_sync {
+                    cubecl_stream
+                } else {
+                    ctx.fallback_stream
+                };
+                select_stream(api, ctx, target_stream)?;
+                if !ctx.plans.contains_key(&key) {
+                    let built = build_fwd_plan(api, ctx.handle, &key)?;
+                    ctx.plans.insert(key, built);
+                }
+                let (plan_ptr, ws_need) = {
+                    let p = ctx.plans.get(&key).unwrap();
+                    (p.plan, p.workspace_bytes)
+                };
+                let ws_ptr = ensure_workspace(api, ctx, ws_need)?;
 
-            let vp = DescGuard::new(api, CUDNN_BACKEND_VARIANT_PACK_DESCRIPTOR)?;
-            vp.set_attr(CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS, CUDNN_TYPE_INT64, 7, uids.as_ptr().cast())?;
-            vp.set_attr(CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS, CUDNN_TYPE_VOID_PTR, 7, ptrs.as_ptr().cast())?;
-            vp.set_attr(CUDNN_ATTR_VARIANT_PACK_WORKSPACE, CUDNN_TYPE_VOID_PTR, 1, (&ws_ptr as *const *mut c_void).cast())?;
-            vp.finalize()?;
+                let mut neg_inf: f32 = -1.0e30_f32;
+                let mut scale_v: f32 = scale;
+                let uids: [i64; 7] = [UID_Q, UID_K, UID_V, UID_O, UID_STATS, UID_SCALE, UID_NEG_INF];
+                let ptrs: [*mut c_void; 7] = [
+                    q_res.resource().ptr as usize as *mut c_void,
+                    k_res.resource().ptr as usize as *mut c_void,
+                    v_res.resource().ptr as usize as *mut c_void,
+                    o_res.resource().ptr as usize as *mut c_void,
+                    s_res.resource().ptr as usize as *mut c_void,
+                    (&mut scale_v as *mut f32).cast(),
+                    (&mut neg_inf as *mut f32).cast(),
+                ];
 
-            let st = (api.execute)(ctx.handle, plan_ptr, vp.ptr);
-            if st != CUDNN_STATUS_SUCCESS {
-                return Err(format!("cudnnBackendExecute(SDPA fwd) failed: {st}"));
-            }
-            if !use_zero_sync {
-                let st_sync = (api.cu_stream_sync)(target_stream);
-                if st_sync != 0 {
-                    return Err(format!("cuStreamSynchronize failed: {st_sync}"));
+                let vp = DescGuard::new(api, CUDNN_BACKEND_VARIANT_PACK_DESCRIPTOR)?;
+                vp.set_attr(CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS, CUDNN_TYPE_INT64, 7, uids.as_ptr().cast())?;
+                vp.set_attr(CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS, CUDNN_TYPE_VOID_PTR, 7, ptrs.as_ptr().cast())?;
+                vp.set_attr(CUDNN_ATTR_VARIANT_PACK_WORKSPACE, CUDNN_TYPE_VOID_PTR, 1, (&ws_ptr as *const *mut c_void).cast())?;
+                vp.finalize()?;
+
+                let st = (api.execute)(ctx.handle, plan_ptr, vp.ptr);
+                if st != CUDNN_STATUS_SUCCESS {
+                    return Err(format!("cudnnBackendExecute(SDPA fwd) failed: {st}"));
+                }
+                if !use_zero_sync {
+                    let st_sync = (api.cu_stream_sync)(target_stream);
+                    if st_sync != 0 && !async_mode {
+                        return Err(format!("cuStreamSynchronize failed: {st_sync}"));
+                    }
                 }
             }
-        }
-        drop(guard);
-        drop(s_res);
-        drop(o_res);
-        drop(v_res);
-        drop(k_res);
-        drop(q_res);
-        Ok(())
+            drop(guard);
+            drop(s_res);
+            drop(o_res);
+            drop(v_res);
+            drop(k_res);
+            drop(q_res);
+            Ok(())
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1137,31 +1198,6 @@ mod imp {
         let lse_c = into_contiguous(lse);
         let client = q_c.client.clone();
 
-        let res = client
-            .get_resources::<CudaServer>(vec![
-                q_c.handle.clone(),
-                k_c.handle.clone(),
-                v_c.handle.clone(),
-                o_c.handle.clone(),
-                do_c.handle.clone(),
-                lse_c.handle.clone(),
-                dq.handle.clone(),
-                dk.handle.clone(),
-                dv.handle.clone(),
-            ])
-            .map_err(|e| format!("{e:?}"))?;
-        let [q_res, k_res, v_res, o_res, do_res, s_res, dq_res, dk_res, dv_res]: [_; 9] =
-            res.try_into().map_err(|_| "cuda sdpa bwd res len".to_string())?;
-
-        let cubecl_stream = dq_res.resource().stream;
-        let use_zero_sync = !cudnn_force_sync()
-            && !cubecl_stream.is_null()
-            && dk_res.resource().stream == cubecl_stream
-            && dv_res.resource().stream == cubecl_stream;
-        if !use_zero_sync {
-            cubecl::future::block_on(client.sync()).map_err(|e| format!("cuda sync: {e:?}"))?;
-        }
-
         let key = PlanKey {
             is_bwd: true,
             b,
@@ -1174,106 +1210,133 @@ mod imp {
             k_s: strides_4d_from_3d(&k_c, nk),
             v_s: strides_4d_from_3d(&v_c, nk),
             o_s: strides_4d_from_3d(&o_c, nh),
+            do_s: strides_4d_from_3d(&do_c, nh),
+            lse_s: strides_4d_from_2d(&lse_c, nh),
+            dq_s: strides_4d_from_3d(&dq, nh),
+            dk_s: strides_4d_from_3d(&dk, nk),
+            dv_s: strides_4d_from_3d(&dv, nk),
         };
+        ensure_plan_cached(api, dev_idx, &key)?;
+        let handles = vec![
+            q_c.handle.clone(),
+            k_c.handle.clone(),
+            v_c.handle.clone(),
+            o_c.handle.clone(),
+            do_c.handle.clone(),
+            lse_c.handle.clone(),
+            dq.handle.clone(),
+            dk.handle.clone(),
+            dv.handle.clone(),
+        ];
 
-        let mut guard = api.devices.lock().unwrap();
-        unsafe {
-            let ctx = get_or_init_device(api, &mut guard, dev_idx)?;
-            let target_stream = if use_zero_sync {
-                cubecl_stream
-            } else {
-                ctx.fallback_stream
-            };
-            select_stream(api, ctx, target_stream)?;
-            if !ctx.plans.contains_key(&key) {
-                let built = build_bwd_plan(api, ctx.handle, &key)?;
-                ctx.plans.insert(key, built);
-            }
-            let (plan_ptr, ws_need) = {
-                let p = ctx.plans.get(&key).unwrap();
-                (p.plan, p.workspace_bytes)
-            };
-            // Partition single device workspace into:
-            //   [0 .. plan_ws_aligned)                  -> cuDNN ExecutionPlan workspace
-            //   [plan_ws_aligned .. +softmax_sum_bytes) -> non-virtual FP32 `softmax_sum`
-            //   [.. +dq_accum_bytes)                    -> non-virtual FP32 `dQ_accum` (zero-filled)
-            let align256 = |n: usize| (n + 255) & !255;
-            let plan_ws_off = align256(ws_need);
-            let softmax_sum_bytes = align256(b * nh * t * 4);
-            let dq_accum_bytes = align256(b * nh * t * hd * 4);
-            let total_ws_bytes = plan_ws_off + softmax_sum_bytes + dq_accum_bytes;
-            let base_ws_ptr = ensure_workspace(api, ctx, total_ws_bytes)?;
-            let base_ws_addr = base_ws_ptr as usize;
-            let softmax_sum_addr = (base_ws_addr + plan_ws_off) as u64;
-            let dq_accum_addr = (base_ws_addr + plan_ws_off + softmax_sum_bytes) as u64;
-            if let Some(memset_fn) = api.cu_memset_d8_async {
-                let _ = memset_fn(dq_accum_addr, 0, b * nh * t * hd * 4, target_stream);
-            }
+        run_cuda_sdpa_res!(client, handles, "bwd", move |res: Vec<_>, async_mode: bool| {
+            let [q_res, k_res, v_res, o_res, do_res, s_res, dq_res, dk_res, dv_res]: [_; 9] =
+                res.try_into().map_err(|_| "cuda sdpa bwd res len".to_string())?;
+            let cubecl_stream = dq_res.resource().stream;
+            let use_zero_sync = !cudnn_force_sync()
+                && !cubecl_stream.is_null()
+                && dk_res.resource().stream == cubecl_stream
+                && dv_res.resource().stream == cubecl_stream;
 
-            let mut neg_inf: f32 = -1.0e30_f32;
-            let mut scale_v: f32 = scale;
-            let mut one_v: f32 = 1.0_f32;
-            let uids: [i64; 14] = [
-                UID_Q,
-                UID_K,
-                UID_V,
-                UID_O,
-                UID_DO,
-                UID_STATS,
-                UID_SCALE,
-                UID_NEG_INF,
-                UID_ONE,
-                UID_SOFTMAX_SUM,
-                UID_DQ_ACCUM,
-                UID_DQ,
-                UID_DK,
-                UID_DV,
-            ];
-            let ptrs: [*mut c_void; 14] = [
-                q_res.resource().ptr as usize as *mut c_void,
-                k_res.resource().ptr as usize as *mut c_void,
-                v_res.resource().ptr as usize as *mut c_void,
-                o_res.resource().ptr as usize as *mut c_void,
-                do_res.resource().ptr as usize as *mut c_void,
-                s_res.resource().ptr as usize as *mut c_void,
-                (&mut scale_v as *mut f32).cast(),
-                (&mut neg_inf as *mut f32).cast(),
-                (&mut one_v as *mut f32).cast(),
-                softmax_sum_addr as usize as *mut c_void,
-                dq_accum_addr as usize as *mut c_void,
-                dq_res.resource().ptr as usize as *mut c_void,
-                dk_res.resource().ptr as usize as *mut c_void,
-                dv_res.resource().ptr as usize as *mut c_void,
-            ];
+            let mut guard = api.devices.lock().unwrap();
+            unsafe {
+                let ctx = get_or_init_device(api, &mut guard, dev_idx)?;
+                let target_stream = if use_zero_sync {
+                    cubecl_stream
+                } else {
+                    ctx.fallback_stream
+                };
+                select_stream(api, ctx, target_stream)?;
+                if !ctx.plans.contains_key(&key) {
+                    let built = build_bwd_plan(api, ctx.handle, &key)?;
+                    ctx.plans.insert(key, built);
+                }
+                let (plan_ptr, ws_need) = {
+                    let p = ctx.plans.get(&key).unwrap();
+                    (p.plan, p.workspace_bytes)
+                };
+                // Partition single device workspace into:
+                //   [0 .. plan_ws_aligned)                  -> cuDNN ExecutionPlan workspace
+                //   [plan_ws_aligned .. +softmax_sum_bytes) -> non-virtual FP32 `softmax_sum`
+                //   [.. +dq_accum_bytes)                    -> non-virtual FP32 `dQ_accum` (zero-filled)
+                let align256 = |n: usize| (n + 255) & !255;
+                let plan_ws_off = align256(ws_need);
+                let softmax_sum_bytes = align256(b * nh * t * 4);
+                let dq_accum_bytes = align256(b * nh * t * hd * 4);
+                let total_ws_bytes = plan_ws_off + softmax_sum_bytes + dq_accum_bytes;
+                let base_ws_ptr = ensure_workspace(api, ctx, total_ws_bytes)?;
+                let base_ws_addr = base_ws_ptr as usize;
+                let softmax_sum_addr = (base_ws_addr + plan_ws_off) as u64;
+                let dq_accum_addr = (base_ws_addr + plan_ws_off + softmax_sum_bytes) as u64;
+                if let Some(memset_fn) = api.cu_memset_d8_async {
+                    let _ = memset_fn(dq_accum_addr, 0, b * nh * t * hd * 4, target_stream);
+                }
 
-            let vp = DescGuard::new(api, CUDNN_BACKEND_VARIANT_PACK_DESCRIPTOR)?;
-            vp.set_attr(CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS, CUDNN_TYPE_INT64, 14, uids.as_ptr().cast())?;
-            vp.set_attr(CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS, CUDNN_TYPE_VOID_PTR, 14, ptrs.as_ptr().cast())?;
-            vp.set_attr(CUDNN_ATTR_VARIANT_PACK_WORKSPACE, CUDNN_TYPE_VOID_PTR, 1, (&base_ws_ptr as *const *mut c_void).cast())?;
-            vp.finalize()?;
+                let mut neg_inf: f32 = -1.0e30_f32;
+                let mut scale_v: f32 = scale;
+                let mut one_v: f32 = 1.0_f32;
+                let uids: [i64; 14] = [
+                    UID_Q,
+                    UID_K,
+                    UID_V,
+                    UID_O,
+                    UID_DO,
+                    UID_STATS,
+                    UID_SCALE,
+                    UID_NEG_INF,
+                    UID_ONE,
+                    UID_SOFTMAX_SUM,
+                    UID_DQ_ACCUM,
+                    UID_DQ,
+                    UID_DK,
+                    UID_DV,
+                ];
+                let ptrs: [*mut c_void; 14] = [
+                    q_res.resource().ptr as usize as *mut c_void,
+                    k_res.resource().ptr as usize as *mut c_void,
+                    v_res.resource().ptr as usize as *mut c_void,
+                    o_res.resource().ptr as usize as *mut c_void,
+                    do_res.resource().ptr as usize as *mut c_void,
+                    s_res.resource().ptr as usize as *mut c_void,
+                    (&mut scale_v as *mut f32).cast(),
+                    (&mut neg_inf as *mut f32).cast(),
+                    (&mut one_v as *mut f32).cast(),
+                    softmax_sum_addr as usize as *mut c_void,
+                    dq_accum_addr as usize as *mut c_void,
+                    dq_res.resource().ptr as usize as *mut c_void,
+                    dk_res.resource().ptr as usize as *mut c_void,
+                    dv_res.resource().ptr as usize as *mut c_void,
+                ];
 
-            let st = (api.execute)(ctx.handle, plan_ptr, vp.ptr);
-            if st != CUDNN_STATUS_SUCCESS {
-                return Err(format!("cudnnBackendExecute(SDPA bwd) failed: {st}"));
-            }
-            if !use_zero_sync {
-                let st_sync = (api.cu_stream_sync)(target_stream);
-                if st_sync != 0 {
-                    return Err(format!("cuStreamSynchronize failed: {st_sync}"));
+                let vp = DescGuard::new(api, CUDNN_BACKEND_VARIANT_PACK_DESCRIPTOR)?;
+                vp.set_attr(CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS, CUDNN_TYPE_INT64, 14, uids.as_ptr().cast())?;
+                vp.set_attr(CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS, CUDNN_TYPE_VOID_PTR, 14, ptrs.as_ptr().cast())?;
+                vp.set_attr(CUDNN_ATTR_VARIANT_PACK_WORKSPACE, CUDNN_TYPE_VOID_PTR, 1, (&base_ws_ptr as *const *mut c_void).cast())?;
+                vp.finalize()?;
+
+                let st = (api.execute)(ctx.handle, plan_ptr, vp.ptr);
+                if st != CUDNN_STATUS_SUCCESS {
+                    return Err(format!("cudnnBackendExecute(SDPA bwd) failed: {st}"));
+                }
+                if !use_zero_sync {
+                    let st_sync = (api.cu_stream_sync)(target_stream);
+                    if st_sync != 0 && !async_mode {
+                        return Err(format!("cuStreamSynchronize failed: {st_sync}"));
+                    }
                 }
             }
-        }
-        drop(guard);
-        drop(dv_res);
-        drop(dk_res);
-        drop(dq_res);
-        drop(s_res);
-        drop(do_res);
-        drop(o_res);
-        drop(v_res);
-        drop(k_res);
-        drop(q_res);
-        Ok(())
+            drop(guard);
+            drop(dv_res);
+            drop(dk_res);
+            drop(dq_res);
+            drop(s_res);
+            drop(do_res);
+            drop(o_res);
+            drop(v_res);
+            drop(k_res);
+            drop(q_res);
+            Ok(())
+        })
     }
 
     pub fn try_sdpa_fwd(
@@ -1340,17 +1403,13 @@ mod imp {
                 let c_client = q_ct.client.clone();
                 let c_dev = q_ct.device.clone();
 
-                let o_ct = empty_device_dtype(
-                    c_client.clone(),
-                    c_dev.clone(),
+                let o_ct = CubeBackend::float_reshape(
+                    empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new([b_nh * t * hd]), dt),
                     Shape::new([b_nh, t, hd]),
-                    dt,
                 );
-                let lse_ct = empty_device_dtype(
-                    c_client,
-                    c_dev.clone(),
+                let lse_ct = CubeBackend::float_reshape(
+                    empty_device_dtype(c_client, c_dev.clone(), Shape::new([b_nh * t]), DType::F32),
                     Shape::new([b_nh, t]),
-                    DType::F32,
                 );
                 let di = match &c_dev {
                     cubecl::Device::Cuda(cu) => cu.index,
@@ -1398,6 +1457,7 @@ mod imp {
         // Check contiguous-stride plan support once per (dev_idx, b, nh, nk, t, hd, dt)
         let q_s = [(nh * t * hd) as i64, (t * hd) as i64, hd as i64, 1];
         let k_s = [(nk * t * hd) as i64, (t * hd) as i64, hd as i64, 1];
+        let lse_s = [(nh * t) as i64, t as i64, 1, 1];
         let key = PlanKey {
             is_bwd: false,
             b,
@@ -1410,6 +1470,11 @@ mod imp {
             k_s,
             v_s: k_s,
             o_s: q_s,
+            do_s: q_s,
+            lse_s,
+            dq_s: q_s,
+            dk_s: k_s,
+            dv_s: k_s,
         };
         let mut guard = api.devices.lock().unwrap();
         unsafe {
@@ -1435,6 +1500,7 @@ mod imp {
         let dt_code = cudnn_dtype(dt).ok_or_else(|| "unsupported dtype".to_string())?;
         let q_s = [(nh * t * hd) as i64, (t * hd) as i64, hd as i64, 1];
         let k_s = [(nk * t * hd) as i64, (t * hd) as i64, hd as i64, 1];
+        let lse_s = [(nh * t) as i64, t as i64, 1, 1];
         let key = PlanKey {
             is_bwd: true,
             b,
@@ -1447,6 +1513,11 @@ mod imp {
             k_s,
             v_s: k_s,
             o_s: q_s,
+            do_s: q_s,
+            lse_s,
+            dq_s: q_s,
+            dk_s: k_s,
+            dv_s: k_s,
         };
         let mut guard = api.devices.lock().unwrap();
         unsafe {
@@ -1486,6 +1557,7 @@ mod imp {
             return None;
         }
 
+        let dev_burn = q_c.device();
         let q_ft = q_c.try_into_primitive::<Cube>().ok()?;
         let k_ft = k_c.try_into_primitive::<Cube>().ok()?;
         let v_ft = v_c.try_into_primitive::<Cube>().ok()?;
@@ -1500,6 +1572,17 @@ mod imp {
         };
 
         if precheck_bwd_plan(dev_idx, b, nh, nk, t, hd, dt).is_err() {
+            BWD_DISABLED_BY_ERROR.store(true, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+
+        // One-shot ~1 ms numerical parity guard on first backward invocation (verifies finite
+        // non-corrupted dQ/dK/dV against exact FP32 CPU causal GQA attention on hd=96!).
+        static BWD_SELFCHECK_OK: OnceLock<bool> = OnceLock::new();
+        let sc_ok = *BWD_SELFCHECK_OK.get_or_init(|| {
+            run_bwd_numeric_selfcheck(&dev_burn, dev_idx, dt)
+        });
+        if !sc_ok {
             BWD_DISABLED_BY_ERROR.store(true, std::sync::atomic::Ordering::Relaxed);
             return None;
         }
@@ -1545,9 +1628,18 @@ mod imp {
                 let c_client = q_ct.client.clone();
                 let c_dev = q_ct.device.clone();
 
-                let dq_ct = empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new([b_nh, t, hd]), dt);
-                let dk_ct = empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new([b_nk, t, hd]), dt);
-                let dv_ct = empty_device_dtype(c_client, c_dev.clone(), Shape::new([b_nk, t, hd]), dt);
+                let dq_ct = CubeBackend::float_reshape(
+                    empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new([b_nh * t * hd]), dt),
+                    Shape::new([b_nh, t, hd]),
+                );
+                let dk_ct = CubeBackend::float_reshape(
+                    empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new([b_nk * t * hd]), dt),
+                    Shape::new([b_nk, t, hd]),
+                );
+                let dv_ct = CubeBackend::float_reshape(
+                    empty_device_dtype(c_client, c_dev.clone(), Shape::new([b_nk * t * hd]), dt),
+                    Shape::new([b_nk, t, hd]),
+                );
                 let di = match &c_dev {
                     cubecl::Device::Cuda(cu) => cu.index,
                     _ => 0,
@@ -1584,6 +1676,234 @@ mod imp {
         let dk_t = BurnTensor::<3>::from_primitive::<Cube>(outputs.pop().unwrap());
         let dq_t = BurnTensor::<3>::from_primitive::<Cube>(outputs.pop().unwrap());
         Some((dq_t, dk_t, dv_t))
+    }
+
+    /// Runs a 1-shot numerical sanity check (`B=1, nh=4, nk=2, T=64, hd=96`) verifying cuDNN 9
+    /// SDPA backward matches exact FP32 CPU causal GQA attention (zero NaN/Inf, `rel_l2 < 0.05`).
+    fn run_bwd_numeric_selfcheck(
+        dev: &burn::tensor::Device,
+        dev_idx: usize,
+        dt: DType,
+    ) -> bool {
+        let (b, nh, nk, t, hd) = (1usize, 4usize, 2usize, 64usize, 96usize);
+        let group = nh / nk;
+        let scale = (hd as f32).sqrt().recip();
+        if precheck_fwd_plan(dev_idx, b, nh, nk, t, hd, dt).is_err()
+            || precheck_bwd_plan(dev_idx, b, nh, nk, t, hd, dt).is_err()
+        {
+            return false;
+        }
+
+        let q_cpu: Vec<f32> = (0..nh * t * hd).map(|i| (((i * 29 + 3) % 499) as f32 / 499.0 - 0.5) * 0.5).collect();
+        let k_cpu: Vec<f32> = (0..nk * t * hd).map(|i| (((i * 43 + 7) % 491) as f32 / 491.0 - 0.5) * 0.5).collect();
+        let v_cpu: Vec<f32> = (0..nk * t * hd).map(|i| (((i * 61 + 11) % 487) as f32 / 487.0 - 0.5) * 0.5).collect();
+        let do_cpu: Vec<f32> = (0..nh * t * hd).map(|i| (((i * 71 + 13) % 479) as f32 / 479.0 - 0.5) * 0.2).collect();
+
+        // Exact FP32 CPU causal GQA reference
+        let mut ref_dq = vec![0.0_f32; nh * t * hd];
+        let mut ref_dk = vec![0.0_f32; nk * t * hd];
+        let mut ref_dv = vec![0.0_f32; nk * t * hd];
+        let mut probs = vec![0.0_f32; t * t];
+        let mut o_row = vec![0.0_f32; hd];
+        for h in 0..nh {
+            let kh = h / group;
+            for i in 0..t {
+                let mut m = f32::NEG_INFINITY;
+                for j in 0..=i {
+                    let mut dot = 0.0_f32;
+                    for d in 0..hd {
+                        dot += q_cpu[(h * t + i) * hd + d] * k_cpu[(kh * t + j) * hd + d];
+                    }
+                    let s = dot * scale;
+                    probs[i * t + j] = s;
+                    if s > m {
+                        m = s;
+                    }
+                }
+                let mut sum = 0.0_f32;
+                for j in 0..=i {
+                    let e = (probs[i * t + j] - m).exp();
+                    probs[i * t + j] = e;
+                    sum += e;
+                }
+                for j in 0..=i {
+                    probs[i * t + j] /= sum;
+                }
+                for j in (i + 1)..t {
+                    probs[i * t + j] = 0.0;
+                }
+                o_row.fill(0.0);
+                for j in 0..=i {
+                    let p = probs[i * t + j];
+                    for d in 0..hd {
+                        o_row[d] += p * v_cpu[(kh * t + j) * hd + d];
+                    }
+                }
+                let mut d_val = 0.0_f32;
+                for d in 0..hd {
+                    d_val += do_cpu[(h * t + i) * hd + d] * o_row[d];
+                }
+                for j in 0..=i {
+                    let p = probs[i * t + j];
+                    let mut dp = 0.0_f32;
+                    for d in 0..hd {
+                        dp += do_cpu[(h * t + i) * hd + d] * v_cpu[(kh * t + j) * hd + d];
+                        ref_dv[(kh * t + j) * hd + d] += p * do_cpu[(h * t + i) * hd + d];
+                    }
+                    let ds = p * (dp - d_val) * scale;
+                    for d in 0..hd {
+                        ref_dq[(h * t + i) * hd + d] += ds * k_cpu[(kh * t + j) * hd + d];
+                        ref_dk[(kh * t + j) * hd + d] += ds * q_cpu[(h * t + i) * hd + d];
+                    }
+                }
+            }
+        }
+
+        let up3 = |v: &[f32], shape: [usize; 3]| {
+            BurnTensor::<1>::from_data(TensorData::new(v.to_vec(), [v.len()]), (dev, DType::F32))
+                .cast(dt)
+                .reshape(shape)
+        };
+        let q_g = up3(&q_cpu, [nh, t, hd]);
+        let k_g = up3(&k_cpu, [nk, t, hd]);
+        let v_g = up3(&v_cpu, [nk, t, hd]);
+        let do_g = up3(&do_cpu, [nh, t, hd]);
+
+        let Some((o_g, lse_g)) = try_sdpa_fwd(q_g.clone(), k_g.clone(), v_g.clone(), nh, nk, scale) else {
+            return false;
+        };
+
+        // Run raw backward directly without recursing into `BWD_SELFCHECK_OK`
+        let (Ok(q_ft), Ok(k_ft), Ok(v_ft), Ok(o_ft), Ok(do_ft), Ok(lse_ft)) = (
+            q_g.try_into_primitive::<Cube>(),
+            k_g.try_into_primitive::<Cube>(),
+            v_g.try_into_primitive::<Cube>(),
+            o_g.try_into_primitive::<Cube>(),
+            do_g.try_into_primitive::<Cube>(),
+            lse_g.try_into_primitive::<Cube>(),
+        ) else {
+            return false;
+        };
+        let client = q_ft.client.clone();
+        let stream = StreamId::current();
+        let (q_ir, k_ir, v_ir, o_ir, do_ir, lse_ir) = (
+            q_ft.into_ir(),
+            k_ft.into_ir(),
+            v_ft.into_ir(),
+            o_ft.into_ir(),
+            do_ft.into_ir(),
+            lse_ft.into_ir(),
+        );
+        let dq_ir = TensorIr::uninit(client.create_empty_handle(), Shape::new([nh, t, hd]), dt);
+        let dk_ir = TensorIr::uninit(client.create_empty_handle(), Shape::new([nk, t, hd]), dt);
+        let dv_ir = TensorIr::uninit(client.create_empty_handle(), Shape::new([nk, t, hd]), dt);
+        let (dq_id, dk_id, dv_id) = (dq_ir.id, dk_ir.id, dv_ir.id);
+        let op_ir = OperationIr::Custom(CustomOpIr::new(
+            "cg_cudnn_sdpa_bwd_selfcheck",
+            &[q_ir.clone(), k_ir.clone(), v_ir.clone(), o_ir.clone(), do_ir.clone(), lse_ir.clone()],
+            &[dq_ir, dk_ir, dv_ir],
+        ));
+        let exec_ok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let exec_ok_c = exec_ok.clone();
+        let mut outputs = client.register(
+            stream,
+            op_ir,
+            OperationFn(move |handles: &mut CubeHandleContainer| {
+                let q_ct = handles.get_float_tensor::<CubeBackend>(&q_ir);
+                let k_ct = handles.get_float_tensor::<CubeBackend>(&k_ir);
+                let v_ct = handles.get_float_tensor::<CubeBackend>(&v_ir);
+                let o_ct = handles.get_float_tensor::<CubeBackend>(&o_ir);
+                let do_ct = handles.get_float_tensor::<CubeBackend>(&do_ir);
+                let lse_ct = handles.get_float_tensor::<CubeBackend>(&lse_ir);
+                let c_client = q_ct.client.clone();
+                let c_dev = q_ct.device.clone();
+                let dq_ct = CubeBackend::float_reshape(
+                    empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new([nh * t * hd]), dt),
+                    Shape::new([nh, t, hd]),
+                );
+                let dk_ct = CubeBackend::float_reshape(
+                    empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new([nk * t * hd]), dt),
+                    Shape::new([nk, t, hd]),
+                );
+                let dv_ct = CubeBackend::float_reshape(
+                    empty_device_dtype(c_client, c_dev.clone(), Shape::new([nk * t * hd]), dt),
+                    Shape::new([nk, t, hd]),
+                );
+                if exec_bwd(
+                    dev_idx,
+                    q_ct,
+                    k_ct,
+                    v_ct,
+                    o_ct,
+                    do_ct,
+                    lse_ct,
+                    dq_ct.clone(),
+                    dk_ct.clone(),
+                    dv_ct.clone(),
+                    b,
+                    nh,
+                    nk,
+                    t,
+                    hd,
+                    scale,
+                )
+                .is_err()
+                {
+                    exec_ok_c.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+                handles.register_float_tensor::<CubeBackend>(&dq_id, dq_ct);
+                handles.register_float_tensor::<CubeBackend>(&dk_id, dk_ct);
+                handles.register_float_tensor::<CubeBackend>(&dv_id, dv_ct);
+                Ok(())
+            }),
+        );
+        let dv_v: Vec<f32> = BurnTensor::<3>::from_primitive::<Cube>(outputs.pop().unwrap())
+            .cast(DType::F32)
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap_or_default();
+        let dk_v: Vec<f32> = BurnTensor::<3>::from_primitive::<Cube>(outputs.pop().unwrap())
+            .cast(DType::F32)
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap_or_default();
+        let dq_v: Vec<f32> = BurnTensor::<3>::from_primitive::<Cube>(outputs.pop().unwrap())
+            .cast(DType::F32)
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap_or_default();
+        if !exec_ok.load(std::sync::atomic::Ordering::Relaxed)
+            || dq_v.len() != ref_dq.len()
+            || dk_v.len() != ref_dk.len()
+            || dv_v.len() != ref_dv.len()
+        {
+            return false;
+        }
+        let check = |got: &[f32], exp: &[f32]| -> (f64, usize) {
+            let mut nf = 0usize;
+            let mut err2 = 0.0_f64;
+            let mut ref2 = 0.0_f64;
+            for (&g, &e) in got.iter().zip(exp.iter()) {
+                if !g.is_finite() {
+                    nf += 1;
+                } else {
+                    let d = (g - e) as f64;
+                    err2 += d * d;
+                }
+                ref2 += (e as f64) * (e as f64);
+            }
+            ((err2.sqrt()) / ref2.sqrt().max(1e-12), nf)
+        };
+        let (rel_dq, nf_q) = check(&dq_v, &ref_dq);
+        let (rel_dk, nf_k) = check(&dk_v, &ref_dk);
+        let (rel_dv, nf_v) = check(&dv_v, &ref_dv);
+        let ok = nf_q == 0 && nf_k == 0 && nf_v == 0 && rel_dq < 0.05 && rel_dk < 0.05 && rel_dv < 0.05;
+        if !ok {
+            eprintln!(
+                "[cudnn_sdpa] bwd self-check FAILED (rel_dq={rel_dq:.3e} nf={nf_q}, rel_dk={rel_dk:.3e} nf={nf_k}, rel_dv={rel_dv:.3e} nf={nf_v}) -> falling back to CubeCL FlashAttention-2 bwd"
+            );
+        }
+        ok
     }
 }
 

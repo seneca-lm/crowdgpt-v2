@@ -83,10 +83,11 @@ impl VramBudgetPlanner {
         } else {
             spec.chunked_ce_tokens.max(1024).min(2048)
         };
+        // Keep `attn_tile = 512` on >9 GiB GPUs: for T=1024, 512x512 tiles keep S+dP (32 MB)
+        // inside GPU L2 cache (e.g. RTX 5080 64 MB L2) AND skip the entire upper-right 512x512
+        // causal zero quadrant (25% fewer attention GEMM FLOPs vs tile=1024!).
         let mut attn_tile = if vram_limit_bytes <= 9 * 1024 * 1024 * 1024 {
             256
-        } else if vram_limit_bytes >= 14 * 1024 * 1024 * 1024 {
-            1024
         } else {
             512
         };

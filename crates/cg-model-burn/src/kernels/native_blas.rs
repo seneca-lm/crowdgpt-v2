@@ -16,9 +16,9 @@
 //!     FP32 accumulation `CUBLAS_COMPUTE_32F` (optional `CG_ALLOW_TF32=1` for F32 TF32 Tensor Cores)
 //!     with 32 MiB workspace enabling `cuBLASLt` Split-K / Hopper / Blackwell TMA SASS kernels.
 
-use burn::tensor::Tensor as BurnTensor;
+use burn::tensor::{DType, Tensor as BurnTensor};
 #[cfg(any(feature = "rocm", feature = "cuda"))]
-use burn::tensor::{DType, Shape};
+use burn::tensor::Shape;
 #[cfg(any(feature = "rocm", feature = "cuda"))]
 use burn_backend::ops::FloatTensorOps;
 #[cfg(any(feature = "rocm", feature = "cuda"))]
@@ -100,6 +100,60 @@ fn native_blas_force_sync() -> bool {
                 .as_deref()
                 .map(str::trim),
             Some("1" | "true" | "TRUE" | "yes" | "on")
+        )
+    })
+}
+
+/// Runs native BLAS directly on CubeCL's server actor thread (`submit_with_resources`) with ZERO
+/// `submit_blocking` roundtrips per step. Opt-out via `CG_NATIVE_BLAS_ASYNC=0` or `CG_NATIVE_BLAS_SYNC=1`.
+#[cfg(any(feature = "rocm", feature = "cuda"))]
+#[inline]
+fn native_blas_async_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        if native_blas_force_sync() {
+            return false;
+        }
+        !matches!(
+            std::env::var("CG_NATIVE_BLAS_ASYNC")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("0" | "false" | "FALSE" | "off" | "no")
+        )
+    })
+}
+
+/// Accumulates weight gradients (`dw = dy^T @ x`) directly into FP32 `gpu_grads` via BLAS
+/// mixed-precision output (`cType = R_32F`) and `beta = 0.0 / 1.0`. Opt-out via `CG_DIRECT_FP32_DW=0`.
+#[cfg(any(feature = "rocm", feature = "cuda"))]
+#[inline]
+fn native_blas_direct_f32_dw_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("CG_DIRECT_FP32_DW")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("0" | "false" | "FALSE" | "off" | "no")
+        )
+    })
+}
+
+/// Enables cached `cuBLASLt` heuristic matmul selection on `sm >= 8.0` (Ampere/Ada/Hopper/Blackwell).
+/// Opt-out via `CG_CUBLASLT=0`.
+#[cfg(feature = "cuda")]
+#[inline]
+fn cublaslt_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("CG_CUBLASLT")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("0" | "false" | "FALSE" | "off" | "no")
         )
     })
 }
@@ -367,6 +421,99 @@ mod hip_blas {
         }
     }
 
+    pub fn supports_direct_f32_dw(in_dt: DType) -> bool {
+        native_blas_direct_f32_dw_enabled()
+            && is_available()
+            && matches!(in_dt, DType::BF16 | DType::F16 | DType::F32)
+    }
+
+    #[inline]
+    fn ld_2d_or_1d(t: &CubeTensor, cols: usize) -> usize {
+        let strides = t.meta.strides();
+        if strides.len() >= 2 {
+            strides[strides.len() - 2].max(cols).max(1)
+        } else {
+            cols.max(1)
+        }
+    }
+
+    unsafe fn get_or_init_ctx<'a>(
+        api: &HipBlasApi,
+        guard: &'a mut HashMap<usize, DeviceCtx>,
+        dev_idx: usize,
+        cubecl_stream: *mut c_void,
+        use_zero_sync: bool,
+    ) -> Result<(&'a mut DeviceCtx, *mut c_void), String> {
+        unsafe { ensure_hip_device(api, dev_idx)? };
+        if !guard.contains_key(&dev_idx) {
+            let mut stream: *mut c_void = core::ptr::null_mut();
+            let st = unsafe { (api.hip_stream_create)(&mut stream, HIP_STREAM_NON_BLOCKING) };
+            if st != 0 {
+                return Err(format!("hipStreamCreateWithFlags failed: {st}"));
+            }
+            let mut handle: *mut c_void = core::ptr::null_mut();
+            let st = unsafe { (api.blas_create)(&mut handle) };
+            if st != 0 {
+                return Err(format!("hipblasCreate failed: {st}"));
+            }
+            let st = unsafe { (api.blas_set_stream)(handle, stream) };
+            if st != 0 {
+                return Err(format!("hipblasSetStream failed: {st}"));
+            }
+            let mut ws: *mut c_void = core::ptr::null_mut();
+            if let Some(set_ws) = api.blas_set_workspace {
+                if unsafe { (api.hip_malloc)(&mut ws, WORKSPACE_BYTES) } == 0 && !ws.is_null() {
+                    let _ = unsafe { set_ws(handle, ws, WORKSPACE_BYTES) };
+                }
+            }
+            guard.insert(
+                dev_idx,
+                DeviceCtx {
+                    handle,
+                    fallback_stream: stream,
+                    active_stream: stream,
+                    _workspace: ws,
+                },
+            );
+        }
+        let ctx = guard.get_mut(&dev_idx).unwrap();
+        let target_stream = if use_zero_sync {
+            cubecl_stream
+        } else {
+            ctx.fallback_stream
+        };
+        if ctx.active_stream != target_stream {
+            if !ctx.active_stream.is_null() {
+                let _ = unsafe { (api.hip_stream_sync)(ctx.active_stream) };
+            }
+            let st = unsafe { (api.blas_set_stream)(ctx.handle, target_stream) };
+            if st != 0 {
+                return Err(format!("hipblasSetStream failed: {st}"));
+            }
+            ctx.active_stream = target_stream;
+        }
+        Ok((ctx, target_stream))
+    }
+
+    macro_rules! run_hip_res {
+        ($client:expr, $handles:expr, $label:expr, $body:expr) => {{
+            let _async = native_blas_async_enabled();
+            if !_async && native_blas_force_sync() {
+                cubecl::future::block_on($client.sync())
+                    .map_err(|e| format!("hip sync: {e:?}"))?;
+            }
+            let _label = $label;
+            $client
+                .with_resources_result::<HipServer, String, _>(
+                    $handles,
+                    _async,
+                    $body,
+                    move |err| eprintln!("[native_blas] hip async {_label} error: {err}"),
+                )
+                .map_err(|e| format!("hip {_label} res: {e:?}"))?
+        }};
+    }
+
     pub fn exec_gemm(
         dev_idx: usize,
         a: CubeTensor,
@@ -389,151 +536,94 @@ mod hip_blas {
         let stride_c = if batch.is_some() { c_strides[0] as i64 } else { 0 };
 
         let client = a_t.client.clone();
-        let res = client
-            .get_resources::<HipServer>(vec![
-                a_t.handle.clone(),
-                b_t.handle.clone(),
-                out.handle.clone(),
-            ])
-            .map_err(|e| format!("hip gemm res: {e:?}"))?;
-        let [a_res, b_res, c_res]: [_; 3] =
-            res.try_into().map_err(|_| "hip gemm res len".to_string())?;
-
-        let a_ptr = a_res.resource().ptr as *const c_void;
-        let b_ptr = b_res.resource().ptr as *const c_void;
-        let c_ptr = c_res.resource().ptr as *mut c_void;
-        let cubecl_stream = c_res.resource().stream;
-        let use_zero_sync = !native_blas_force_sync() && !cubecl_stream.is_null();
-
-        if !use_zero_sync {
-            // Legacy fallback: ensure all prior CubeCL kernels producing A/B (or releasing C's slab) have finished.
-            cubecl::future::block_on(client.sync()).map_err(|e| format!("hip sync: {e:?}"))?;
-        }
-
-        // Column-major swap: C^T[N, M] = op(B)[N, K] @ op(A)[K, M]
+        let handles = vec![a_t.handle.clone(), b_t.handle.clone(), out.handle.clone()];
         let trans1 = if b_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N };
         let trans2 = if a_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N };
-        let alpha: f32 = 1.0;
-        let beta: f32 = 0.0;
 
-        let mut guard = api.devices.lock().unwrap();
-        unsafe {
-            ensure_hip_device(api, dev_idx)?;
-            if !guard.contains_key(&dev_idx) {
-                let mut stream: *mut c_void = core::ptr::null_mut();
-                let st = (api.hip_stream_create)(&mut stream, HIP_STREAM_NON_BLOCKING);
-                if st != 0 {
-                    return Err(format!("hipStreamCreateWithFlags failed: {st}"));
+        run_hip_res!(client, handles, "gemm", move |res: Vec<_>, async_mode: bool| {
+            let [a_res, b_res, c_res]: [_; 3] =
+                res.try_into().map_err(|_| "hip gemm res len".to_string())?;
+            let a_ptr = a_res.resource().ptr as *const c_void;
+            let b_ptr = b_res.resource().ptr as *const c_void;
+            let c_ptr = c_res.resource().ptr as *mut c_void;
+            let cubecl_stream = c_res.resource().stream;
+            let use_zero_sync = !native_blas_force_sync() && !cubecl_stream.is_null();
+
+            let alpha: f32 = 1.0;
+            let beta: f32 = 0.0;
+            let mut guard = api.devices.lock().unwrap();
+            unsafe {
+                let (ctx, target_stream) =
+                    get_or_init_ctx(api, &mut guard, dev_idx, cubecl_stream, use_zero_sync)?;
+                let status = match batch {
+                    None => (api.gemm_ex)(
+                        ctx.handle,
+                        trans1,
+                        trans2,
+                        n as c_int,
+                        m as c_int,
+                        k as c_int,
+                        (&alpha as *const f32).cast(),
+                        b_ptr,
+                        dt_code,
+                        ldb as c_int,
+                        a_ptr,
+                        dt_code,
+                        lda as c_int,
+                        (&beta as *const f32).cast(),
+                        c_ptr,
+                        dt_code,
+                        ldc as c_int,
+                        HIPBLAS_COMPUTE_32F,
+                        HIPBLAS_GEMM_DEFAULT,
+                    ),
+                    Some(bc) => (api.gemm_strided_batched_ex)(
+                        ctx.handle,
+                        trans1,
+                        trans2,
+                        n as c_int,
+                        m as c_int,
+                        k as c_int,
+                        (&alpha as *const f32).cast(),
+                        b_ptr,
+                        dt_code,
+                        ldb as c_int,
+                        stride_b,
+                        a_ptr,
+                        dt_code,
+                        lda as c_int,
+                        stride_a,
+                        (&beta as *const f32).cast(),
+                        c_ptr,
+                        dt_code,
+                        ldc as c_int,
+                        stride_c,
+                        bc as c_int,
+                        HIPBLAS_COMPUTE_32F,
+                        HIPBLAS_GEMM_DEFAULT,
+                    ),
+                };
+                if status != 0 {
+                    return Err(format!("hipblasGemmEx failed with status {status}"));
                 }
-                let mut handle: *mut c_void = core::ptr::null_mut();
-                let st = (api.blas_create)(&mut handle);
-                if st != 0 {
-                    return Err(format!("hipblasCreate failed: {st}"));
-                }
-                let st = (api.blas_set_stream)(handle, stream);
-                if st != 0 {
-                    return Err(format!("hipblasSetStream failed: {st}"));
-                }
-                let mut ws: *mut c_void = core::ptr::null_mut();
-                if let Some(set_ws) = api.blas_set_workspace {
-                    if (api.hip_malloc)(&mut ws, WORKSPACE_BYTES) == 0 && !ws.is_null() {
-                        let _ = set_ws(handle, ws, WORKSPACE_BYTES);
+                if !use_zero_sync {
+                    let st_sync = (api.hip_stream_sync)(target_stream);
+                    if st_sync != 0 && !async_mode {
+                        return Err(format!("hipStreamSynchronize failed: {st_sync}"));
                     }
                 }
-                guard.insert(
-                    dev_idx,
-                    DeviceCtx {
-                        handle,
-                        fallback_stream: stream,
-                        active_stream: stream,
-                        _workspace: ws,
-                    },
-                );
             }
-            let ctx = guard.get_mut(&dev_idx).unwrap();
-            let target_stream = if use_zero_sync {
-                cubecl_stream
-            } else {
-                ctx.fallback_stream
-            };
-            if ctx.active_stream != target_stream {
-                if !ctx.active_stream.is_null() {
-                    let _ = (api.hip_stream_sync)(ctx.active_stream);
-                }
-                let st = (api.blas_set_stream)(ctx.handle, target_stream);
-                if st != 0 {
-                    return Err(format!("hipblasSetStream failed: {st}"));
-                }
-                ctx.active_stream = target_stream;
-            }
-
-            let status = match batch {
-                None => (api.gemm_ex)(
-                    ctx.handle,
-                    trans1,
-                    trans2,
-                    n as c_int,
-                    m as c_int,
-                    k as c_int,
-                    (&alpha as *const f32).cast(),
-                    b_ptr,
-                    dt_code,
-                    ldb as c_int,
-                    a_ptr,
-                    dt_code,
-                    lda as c_int,
-                    (&beta as *const f32).cast(),
-                    c_ptr,
-                    dt_code,
-                    ldc as c_int,
-                    HIPBLAS_COMPUTE_32F,
-                    HIPBLAS_GEMM_DEFAULT,
-                ),
-                Some(bc) => (api.gemm_strided_batched_ex)(
-                    ctx.handle,
-                    trans1,
-                    trans2,
-                    n as c_int,
-                    m as c_int,
-                    k as c_int,
-                    (&alpha as *const f32).cast(),
-                    b_ptr,
-                    dt_code,
-                    ldb as c_int,
-                    stride_b,
-                    a_ptr,
-                    dt_code,
-                    lda as c_int,
-                    stride_a,
-                    (&beta as *const f32).cast(),
-                    c_ptr,
-                    dt_code,
-                    ldc as c_int,
-                    stride_c,
-                    bc as c_int,
-                    HIPBLAS_COMPUTE_32F,
-                    HIPBLAS_GEMM_DEFAULT,
-                ),
-            };
-            if status != 0 {
-                return Err(format!("hipblasGemmEx failed with status {status}"));
-            }
-            if !use_zero_sync {
-                let st_sync = (api.hip_stream_sync)(target_stream);
-                if st_sync != 0 {
-                    return Err(format!("hipStreamSynchronize failed: {st_sync}"));
-                }
-            }
-        }
-        drop(guard);
-        drop(c_res);
-        drop(b_res);
-        drop(a_res);
-        Ok(())
+            drop(guard);
+            drop(c_res);
+            drop(b_res);
+            drop(a_res);
+            Ok(())
+        })
     }
 
-    /// Batched linear backward: computes `dx = dy @ w` and `dw = dy^T @ x` back-to-back on the
-    /// same hipBLAS stream with ONE CubeCL sync and ONE HIP stream sync (2x lower sync overhead!).
+    /// Batched linear backward: computes `dx = dy @ w` and `dw = dw_alpha * (dy^T @ x) + dw_beta * dw`
+    /// back-to-back on CubeCL's active HIP stream with ZERO blocking actor roundtrips (supports
+    /// mixed-precision direct FP32 `dw` accumulation when `dw_out.dtype == DType::F32`!).
     #[allow(clippy::too_many_arguments)]
     pub fn exec_linear_bwd(
         dev_idx: usize,
@@ -545,166 +635,117 @@ mod hip_blas {
         n_rows: usize,
         in_d: usize,
         out_d: usize,
+        dw_alpha: f32,
+        dw_beta: f32,
     ) -> Result<(), String> {
         let api = get_api().ok_or_else(|| "hipBLAS unavailable".to_string())?;
         let dt_code = hip_dtype(dy.dtype).ok_or_else(|| format!("unsupported dtype {:?}", dy.dtype))?;
+        let dw_dt_code =
+            hip_dtype(dw_out.dtype).ok_or_else(|| format!("unsupported dw dtype {:?}", dw_out.dtype))?;
 
         let (dy_t, dy_trans, ldy) = prepare_blas_operand(dy, n_rows, out_d);
         let (x_t, x_trans, ldx_in) = prepare_blas_operand(x, n_rows, in_d);
         let (w_t, w_trans, ldw) = prepare_blas_operand(w, out_d, in_d);
-        let ldx_out = dx_out.meta.strides()[0].max(in_d).max(1);
-        let ldw_out = dw_out.meta.strides()[0].max(in_d).max(1);
+        let ldx_out = ld_2d_or_1d(&dx_out, in_d);
+        let ldw_out = ld_2d_or_1d(&dw_out, in_d);
 
         let client = dy_t.client.clone();
-        let res = client
-            .get_resources::<HipServer>(vec![
-                dy_t.handle.clone(),
-                x_t.handle.clone(),
-                w_t.handle.clone(),
-                dx_out.handle.clone(),
-                dw_out.handle.clone(),
-            ])
-            .map_err(|e| format!("hip lin_bwd res: {e:?}"))?;
-        let [dy_res, x_res, w_res, dx_res, dw_res]: [_; 5] =
-            res.try_into().map_err(|_| "hip lin_bwd res len".to_string())?;
+        let handles = vec![
+            dy_t.handle.clone(),
+            x_t.handle.clone(),
+            w_t.handle.clone(),
+            dx_out.handle.clone(),
+            dw_out.handle.clone(),
+        ];
 
-        let dy_ptr = dy_res.resource().ptr as *const c_void;
-        let x_ptr = x_res.resource().ptr as *const c_void;
-        let w_ptr = w_res.resource().ptr as *const c_void;
-        let dx_ptr = dx_res.resource().ptr as *mut c_void;
-        let dw_ptr = dw_res.resource().ptr as *mut c_void;
-        let cubecl_stream = dx_res.resource().stream;
-        let use_zero_sync = !native_blas_force_sync()
-            && !cubecl_stream.is_null()
-            && dw_res.resource().stream == cubecl_stream;
+        run_hip_res!(client, handles, "lin_bwd", move |res: Vec<_>, async_mode: bool| {
+            let [dy_res, x_res, w_res, dx_res, dw_res]: [_; 5] =
+                res.try_into().map_err(|_| "hip lin_bwd res len".to_string())?;
+            let dy_ptr = dy_res.resource().ptr as *const c_void;
+            let x_ptr = x_res.resource().ptr as *const c_void;
+            let w_ptr = w_res.resource().ptr as *const c_void;
+            let dx_ptr = dx_res.resource().ptr as *mut c_void;
+            let dw_ptr = dw_res.resource().ptr as *mut c_void;
+            let cubecl_stream = dx_res.resource().stream;
+            let use_zero_sync = !native_blas_force_sync()
+                && !cubecl_stream.is_null()
+                && dw_res.resource().stream == cubecl_stream;
 
-        if !use_zero_sync {
-            cubecl::future::block_on(client.sync()).map_err(|e| format!("hip sync: {e:?}"))?;
-        }
-
-        let alpha: f32 = 1.0;
-        let beta: f32 = 0.0;
-
-        let mut guard = api.devices.lock().unwrap();
-        unsafe {
-            ensure_hip_device(api, dev_idx)?;
-            if !guard.contains_key(&dev_idx) {
-                let mut stream: *mut c_void = core::ptr::null_mut();
-                let st = (api.hip_stream_create)(&mut stream, HIP_STREAM_NON_BLOCKING);
-                if st != 0 {
-                    return Err(format!("hipStreamCreateWithFlags failed: {st}"));
+            let alpha1: f32 = 1.0;
+            let beta0: f32 = 0.0;
+            let mut guard = api.devices.lock().unwrap();
+            unsafe {
+                let (ctx, target_stream) =
+                    get_or_init_ctx(api, &mut guard, dev_idx, cubecl_stream, use_zero_sync)?;
+                let st1 = (api.gemm_ex)(
+                    ctx.handle,
+                    if w_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N },
+                    if dy_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N },
+                    in_d as c_int,
+                    n_rows as c_int,
+                    out_d as c_int,
+                    (&alpha1 as *const f32).cast(),
+                    w_ptr,
+                    dt_code,
+                    ldw as c_int,
+                    dy_ptr,
+                    dt_code,
+                    ldy as c_int,
+                    (&beta0 as *const f32).cast(),
+                    dx_ptr,
+                    dt_code,
+                    ldx_out as c_int,
+                    HIPBLAS_COMPUTE_32F,
+                    HIPBLAS_GEMM_DEFAULT,
+                );
+                if st1 != 0 {
+                    return Err(format!("hipblasGemmEx(dx) failed: {st1}"));
                 }
-                let mut handle: *mut c_void = core::ptr::null_mut();
-                let st = (api.blas_create)(&mut handle);
-                if st != 0 {
-                    return Err(format!("hipblasCreate failed: {st}"));
+
+                let st2 = (api.gemm_ex)(
+                    ctx.handle,
+                    if x_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N },
+                    if !dy_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N },
+                    in_d as c_int,
+                    out_d as c_int,
+                    n_rows as c_int,
+                    (&dw_alpha as *const f32).cast(),
+                    x_ptr,
+                    dt_code,
+                    ldx_in as c_int,
+                    dy_ptr,
+                    dt_code,
+                    ldy as c_int,
+                    (&dw_beta as *const f32).cast(),
+                    dw_ptr,
+                    dw_dt_code,
+                    ldw_out as c_int,
+                    HIPBLAS_COMPUTE_32F,
+                    HIPBLAS_GEMM_DEFAULT,
+                );
+                if st2 != 0 {
+                    return Err(format!("hipblasGemmEx(dw) failed: {st2}"));
                 }
-                let st = (api.blas_set_stream)(handle, stream);
-                if st != 0 {
-                    return Err(format!("hipblasSetStream failed: {st}"));
-                }
-                let mut ws: *mut c_void = core::ptr::null_mut();
-                if let Some(set_ws) = api.blas_set_workspace {
-                    if (api.hip_malloc)(&mut ws, WORKSPACE_BYTES) == 0 && !ws.is_null() {
-                        let _ = set_ws(handle, ws, WORKSPACE_BYTES);
+
+                if !use_zero_sync {
+                    let st_sync = (api.hip_stream_sync)(target_stream);
+                    if st_sync != 0 && !async_mode {
+                        return Err(format!("hipStreamSynchronize failed: {st_sync}"));
                     }
                 }
-                guard.insert(
-                    dev_idx,
-                    DeviceCtx {
-                        handle,
-                        fallback_stream: stream,
-                        active_stream: stream,
-                        _workspace: ws,
-                    },
-                );
             }
-            let ctx = guard.get_mut(&dev_idx).unwrap();
-            let target_stream = if use_zero_sync {
-                cubecl_stream
-            } else {
-                ctx.fallback_stream
-            };
-            if ctx.active_stream != target_stream {
-                if !ctx.active_stream.is_null() {
-                    let _ = (api.hip_stream_sync)(ctx.active_stream);
-                }
-                let st = (api.blas_set_stream)(ctx.handle, target_stream);
-                if st != 0 {
-                    return Err(format!("hipblasSetStream failed: {st}"));
-                }
-                ctx.active_stream = target_stream;
-            }
-
-            let st1 = (api.gemm_ex)(
-                ctx.handle,
-                if w_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N },
-                if dy_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N },
-                in_d as c_int,
-                n_rows as c_int,
-                out_d as c_int,
-                (&alpha as *const f32).cast(),
-                w_ptr,
-                dt_code,
-                ldw as c_int,
-                dy_ptr,
-                dt_code,
-                ldy as c_int,
-                (&beta as *const f32).cast(),
-                dx_ptr,
-                dt_code,
-                ldx_out as c_int,
-                HIPBLAS_COMPUTE_32F,
-                HIPBLAS_GEMM_DEFAULT,
-            );
-            if st1 != 0 {
-                return Err(format!("hipblasGemmEx(dx) failed: {st1}"));
-            }
-
-            let st2 = (api.gemm_ex)(
-                ctx.handle,
-                if x_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N },
-                if !dy_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N },
-                in_d as c_int,
-                out_d as c_int,
-                n_rows as c_int,
-                (&alpha as *const f32).cast(),
-                x_ptr,
-                dt_code,
-                ldx_in as c_int,
-                dy_ptr,
-                dt_code,
-                ldy as c_int,
-                (&beta as *const f32).cast(),
-                dw_ptr,
-                dt_code,
-                ldw_out as c_int,
-                HIPBLAS_COMPUTE_32F,
-                HIPBLAS_GEMM_DEFAULT,
-            );
-            if st2 != 0 {
-                return Err(format!("hipblasGemmEx(dw) failed: {st2}"));
-            }
-
-            if !use_zero_sync {
-                let st_sync = (api.hip_stream_sync)(target_stream);
-                if st_sync != 0 {
-                    return Err(format!("hipStreamSynchronize failed: {st_sync}"));
-                }
-            }
-        }
-        drop(guard);
-        drop(dw_res);
-        drop(dx_res);
-        drop(w_res);
-        drop(x_res);
-        drop(dy_res);
-        Ok(())
+            drop(guard);
+            drop(dw_res);
+            drop(dx_res);
+            drop(w_res);
+            drop(x_res);
+            drop(dy_res);
+            Ok(())
+        })
     }
 
     /// Executes an ordered batch of 3D strided-batched GEMMs on CubeCL's active HIP stream
-    /// under ONE mutex lock, ONE device check, and ZERO host syncs (each shared input tensor
-    /// is resolved via `get_resource` ONCE across the entire batch).
+    /// with ZERO blocking actor roundtrips.
     pub fn exec_gemm_batch_3d(
         dev_idx: usize,
         inputs: &[CubeTensor],
@@ -719,7 +760,7 @@ mod hip_blas {
             hip_dtype(outputs[0].dtype).ok_or_else(|| format!("unsupported dtype {:?}", outputs[0].dtype))?;
         let client = outputs[0].client.clone();
 
-        let mut prep_tensors: Vec<CubeTensor> = Vec::with_capacity(inputs.len());
+        let n_in = inputs.len();
         let mut handles = Vec::with_capacity(inputs.len() + outputs.len());
         let mut meta: Vec<(bool, usize, i64)> = Vec::with_capacity(inputs.len() + outputs.len());
 
@@ -729,7 +770,6 @@ mod hip_blas {
             let stride = pt.meta.strides()[0] as i64;
             handles.push(pt.handle.clone());
             meta.push((mem_t, ld, stride));
-            prep_tensors.push(pt);
         }
         for t in outputs {
             let dims = t.meta.shape();
@@ -739,144 +779,89 @@ mod hip_blas {
             handles.push(t.handle.clone());
             meta.push((false, ld, stride));
         }
+        let jobs_owned: Vec<StridedGemmJob> = jobs.to_vec();
 
-        let res_guards = client
-            .get_resources::<HipServer>(handles)
-            .map_err(|e| format!("hip batch res: {e:?}"))?;
-
-        let mut bufs: Vec<(*mut c_void, bool, usize, i64)> = Vec::with_capacity(meta.len());
-        let mut cubecl_stream: *mut c_void = core::ptr::null_mut();
-        let mut all_same_stream = true;
-        let n_in = inputs.len();
-        for (i, (res, &(mem_t, ld, stride))) in res_guards.iter().zip(meta.iter()).enumerate() {
-            if i >= n_in {
-                let s = res.resource().stream;
-                if i == n_in {
-                    cubecl_stream = s;
-                } else if s != cubecl_stream {
-                    all_same_stream = false;
-                }
-            }
-            let ptr = res.resource().ptr as *mut c_void;
-            bufs.push((ptr, mem_t, ld, stride));
-        }
-
-        let use_zero_sync = !native_blas_force_sync() && !cubecl_stream.is_null() && all_same_stream;
-        if !use_zero_sync {
-            cubecl::future::block_on(client.sync()).map_err(|e| format!("hip sync: {e:?}"))?;
-        }
-
-        let mut guard = api.devices.lock().unwrap();
-        unsafe {
-            ensure_hip_device(api, dev_idx)?;
-            if !guard.contains_key(&dev_idx) {
-                let mut stream: *mut c_void = core::ptr::null_mut();
-                let st = (api.hip_stream_create)(&mut stream, HIP_STREAM_NON_BLOCKING);
-                if st != 0 {
-                    return Err(format!("hipStreamCreateWithFlags failed: {st}"));
-                }
-                let mut handle: *mut c_void = core::ptr::null_mut();
-                let st = (api.blas_create)(&mut handle);
-                if st != 0 {
-                    return Err(format!("hipblasCreate failed: {st}"));
-                }
-                let st = (api.blas_set_stream)(handle, stream);
-                if st != 0 {
-                    return Err(format!("hipblasSetStream failed: {st}"));
-                }
-                let mut ws: *mut c_void = core::ptr::null_mut();
-                if let Some(set_ws) = api.blas_set_workspace {
-                    if (api.hip_malloc)(&mut ws, WORKSPACE_BYTES) == 0 && !ws.is_null() {
-                        let _ = set_ws(handle, ws, WORKSPACE_BYTES);
+        run_hip_res!(client, handles, "batch3d", move |res_guards: Vec<_>, async_mode: bool| {
+            let mut bufs: Vec<(*mut c_void, bool, usize, i64)> = Vec::with_capacity(meta.len());
+            let mut cubecl_stream: *mut c_void = core::ptr::null_mut();
+            let mut all_same_stream = true;
+            for (i, (res, &(mem_t, ld, stride))) in res_guards.iter().zip(meta.iter()).enumerate() {
+                if i >= n_in {
+                    let s = res.resource().stream;
+                    if i == n_in {
+                        cubecl_stream = s;
+                    } else if s != cubecl_stream {
+                        all_same_stream = false;
                     }
                 }
-                guard.insert(
-                    dev_idx,
-                    DeviceCtx {
-                        handle,
-                        fallback_stream: stream,
-                        active_stream: stream,
-                        _workspace: ws,
-                    },
-                );
+                let ptr = res.resource().ptr as *mut c_void;
+                bufs.push((ptr, mem_t, ld, stride));
             }
-            let ctx = guard.get_mut(&dev_idx).unwrap();
-            let target_stream = if use_zero_sync {
-                cubecl_stream
-            } else {
-                ctx.fallback_stream
-            };
-            if ctx.active_stream != target_stream {
-                if !ctx.active_stream.is_null() {
-                    let _ = (api.hip_stream_sync)(ctx.active_stream);
-                }
-                let st = (api.blas_set_stream)(ctx.handle, target_stream);
-                if st != 0 {
-                    return Err(format!("hipblasSetStream failed: {st}"));
-                }
-                ctx.active_stream = target_stream;
-            }
+            let use_zero_sync = !native_blas_force_sync() && !cubecl_stream.is_null() && all_same_stream;
 
-            for job in jobs {
-                let (a_ptr, a_mem_t, lda, stride_a) = bufs[job.a_idx];
-                let (b_ptr, b_mem_t, ldb, stride_b) = bufs[job.b_idx];
-                let (c_ptr, _, ldc, stride_c) = bufs[job.c_idx];
-                let trans1 = if b_mem_t ^ job.trans_b {
-                    HIPBLAS_OP_T
-                } else {
-                    HIPBLAS_OP_N
-                };
-                let trans2 = if a_mem_t ^ job.trans_a {
-                    HIPBLAS_OP_T
-                } else {
-                    HIPBLAS_OP_N
-                };
-                let alpha = job.alpha;
-                let beta = job.beta;
-                let st = (api.gemm_strided_batched_ex)(
-                    ctx.handle,
-                    trans1,
-                    trans2,
-                    job.n as c_int,
-                    job.m as c_int,
-                    job.k as c_int,
-                    (&alpha as *const f32).cast(),
-                    b_ptr as *const c_void,
-                    dt_code,
-                    ldb as c_int,
-                    stride_b,
-                    a_ptr as *const c_void,
-                    dt_code,
-                    lda as c_int,
-                    stride_a,
-                    (&beta as *const f32).cast(),
-                    c_ptr,
-                    dt_code,
-                    ldc as c_int,
-                    stride_c,
-                    job.batch as c_int,
-                    HIPBLAS_COMPUTE_32F,
-                    HIPBLAS_GEMM_DEFAULT,
-                );
-                if st != 0 {
-                    return Err(format!("hipblasGemmStridedBatchedEx(batch) failed: {st}"));
+            let mut guard = api.devices.lock().unwrap();
+            unsafe {
+                let (ctx, target_stream) =
+                    get_or_init_ctx(api, &mut guard, dev_idx, cubecl_stream, use_zero_sync)?;
+                for job in &jobs_owned {
+                    let (a_ptr, a_mem_t, lda, stride_a) = bufs[job.a_idx];
+                    let (b_ptr, b_mem_t, ldb, stride_b) = bufs[job.b_idx];
+                    let (c_ptr, _, ldc, stride_c) = bufs[job.c_idx];
+                    let trans1 = if b_mem_t ^ job.trans_b {
+                        HIPBLAS_OP_T
+                    } else {
+                        HIPBLAS_OP_N
+                    };
+                    let trans2 = if a_mem_t ^ job.trans_a {
+                        HIPBLAS_OP_T
+                    } else {
+                        HIPBLAS_OP_N
+                    };
+                    let alpha = job.alpha;
+                    let beta = job.beta;
+                    let st = (api.gemm_strided_batched_ex)(
+                        ctx.handle,
+                        trans1,
+                        trans2,
+                        job.n as c_int,
+                        job.m as c_int,
+                        job.k as c_int,
+                        (&alpha as *const f32).cast(),
+                        b_ptr as *const c_void,
+                        dt_code,
+                        ldb as c_int,
+                        stride_b,
+                        a_ptr as *const c_void,
+                        dt_code,
+                        lda as c_int,
+                        stride_a,
+                        (&beta as *const f32).cast(),
+                        c_ptr,
+                        dt_code,
+                        ldc as c_int,
+                        stride_c,
+                        job.batch as c_int,
+                        HIPBLAS_COMPUTE_32F,
+                        HIPBLAS_GEMM_DEFAULT,
+                    );
+                    if st != 0 {
+                        return Err(format!("hipblasGemmStridedBatchedEx(batch) failed: {st}"));
+                    }
+                }
+                if !use_zero_sync {
+                    let st_sync = (api.hip_stream_sync)(target_stream);
+                    if st_sync != 0 && !async_mode {
+                        return Err(format!("hipStreamSynchronize failed: {st_sync}"));
+                    }
                 }
             }
-
-            if !use_zero_sync {
-                let st_sync = (api.hip_stream_sync)(target_stream);
-                if st_sync != 0 {
-                    return Err(format!("hipStreamSynchronize failed: {st_sync}"));
-                }
-            }
-        }
-        drop(guard);
-        drop(res_guards);
-        drop(prep_tensors);
-        Ok(())
+            drop(guard);
+            drop(res_guards);
+            Ok(())
+        })
     }
 
-    /// Paired 2D linear forward sharing `x`: `y0 = x @ w0^T`, `y1 = x @ w1^T` in ONE actor turn & ONE lock.
+    /// Paired 2D linear forward sharing `x`: `y0 = x @ w0^T`, `y1 = x @ w1^T` with ZERO blocking roundtrips.
     #[allow(clippy::too_many_arguments)]
     pub fn exec_linear_fwd_pair_shared_x(
         dev_idx: usize,
@@ -896,161 +881,109 @@ mod hip_blas {
         let (x_t, x_trans, ldx) = prepare_blas_operand(x, n_rows, in_d);
         let (w0_t, w0_trans, ldw0) = prepare_blas_operand(w0, out_d0, in_d);
         let (w1_t, w1_trans, ldw1) = prepare_blas_operand(w1, out_d1, in_d);
-        let ldy0 = y0_out.meta.strides()[0].max(out_d0).max(1);
-        let ldy1 = y1_out.meta.strides()[0].max(out_d1).max(1);
+        let ldy0 = ld_2d_or_1d(&y0_out, out_d0);
+        let ldy1 = ld_2d_or_1d(&y1_out, out_d1);
 
         let client = x_t.client.clone();
-        let res = client
-            .get_resources::<HipServer>(vec![
-                x_t.handle.clone(),
-                w0_t.handle.clone(),
-                w1_t.handle.clone(),
-                y0_out.handle.clone(),
-                y1_out.handle.clone(),
-            ])
-            .map_err(|e| format!("hip pair_fwd res: {e:?}"))?;
-        let [x_res, w0_res, w1_res, y0_res, y1_res]: [_; 5] =
-            res.try_into().map_err(|_| "hip pair_fwd res len".to_string())?;
-
-        let x_ptr = x_res.resource().ptr as *const c_void;
-        let w0_ptr = w0_res.resource().ptr as *const c_void;
-        let w1_ptr = w1_res.resource().ptr as *const c_void;
-        let y0_ptr = y0_res.resource().ptr as *mut c_void;
-        let y1_ptr = y1_res.resource().ptr as *mut c_void;
-        let cubecl_stream = y0_res.resource().stream;
-        let use_zero_sync = !native_blas_force_sync()
-            && !cubecl_stream.is_null()
-            && y1_res.resource().stream == cubecl_stream;
-
-        if !use_zero_sync {
-            cubecl::future::block_on(client.sync()).map_err(|e| format!("hip sync: {e:?}"))?;
-        }
-
-        let alpha: f32 = 1.0;
-        let beta: f32 = 0.0;
+        let handles = vec![
+            x_t.handle.clone(),
+            w0_t.handle.clone(),
+            w1_t.handle.clone(),
+            y0_out.handle.clone(),
+            y1_out.handle.clone(),
+        ];
         let trans_x = if x_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N };
         let trans_w0 = if !w0_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N };
         let trans_w1 = if !w1_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N };
 
-        let mut guard = api.devices.lock().unwrap();
-        unsafe {
-            ensure_hip_device(api, dev_idx)?;
-            if !guard.contains_key(&dev_idx) {
-                let mut stream: *mut c_void = core::ptr::null_mut();
-                let st = (api.hip_stream_create)(&mut stream, HIP_STREAM_NON_BLOCKING);
-                if st != 0 {
-                    return Err(format!("hipStreamCreateWithFlags failed: {st}"));
+        run_hip_res!(client, handles, "pair_fwd", move |res: Vec<_>, async_mode: bool| {
+            let [x_res, w0_res, w1_res, y0_res, y1_res]: [_; 5] =
+                res.try_into().map_err(|_| "hip pair_fwd res len".to_string())?;
+            let x_ptr = x_res.resource().ptr as *const c_void;
+            let w0_ptr = w0_res.resource().ptr as *const c_void;
+            let w1_ptr = w1_res.resource().ptr as *const c_void;
+            let y0_ptr = y0_res.resource().ptr as *mut c_void;
+            let y1_ptr = y1_res.resource().ptr as *mut c_void;
+            let cubecl_stream = y0_res.resource().stream;
+            let use_zero_sync = !native_blas_force_sync()
+                && !cubecl_stream.is_null()
+                && y1_res.resource().stream == cubecl_stream;
+
+            let alpha: f32 = 1.0;
+            let beta: f32 = 0.0;
+            let mut guard = api.devices.lock().unwrap();
+            unsafe {
+                let (ctx, target_stream) =
+                    get_or_init_ctx(api, &mut guard, dev_idx, cubecl_stream, use_zero_sync)?;
+                let st1 = (api.gemm_ex)(
+                    ctx.handle,
+                    trans_w0,
+                    trans_x,
+                    out_d0 as c_int,
+                    n_rows as c_int,
+                    in_d as c_int,
+                    (&alpha as *const f32).cast(),
+                    w0_ptr,
+                    dt_code,
+                    ldw0 as c_int,
+                    x_ptr,
+                    dt_code,
+                    ldx as c_int,
+                    (&beta as *const f32).cast(),
+                    y0_ptr,
+                    dt_code,
+                    ldy0 as c_int,
+                    HIPBLAS_COMPUTE_32F,
+                    HIPBLAS_GEMM_DEFAULT,
+                );
+                if st1 != 0 {
+                    return Err(format!("hipblasGemmEx(pair_y0) failed: {st1}"));
                 }
-                let mut handle: *mut c_void = core::ptr::null_mut();
-                let st = (api.blas_create)(&mut handle);
-                if st != 0 {
-                    return Err(format!("hipblasCreate failed: {st}"));
+
+                let st2 = (api.gemm_ex)(
+                    ctx.handle,
+                    trans_w1,
+                    trans_x,
+                    out_d1 as c_int,
+                    n_rows as c_int,
+                    in_d as c_int,
+                    (&alpha as *const f32).cast(),
+                    w1_ptr,
+                    dt_code,
+                    ldw1 as c_int,
+                    x_ptr,
+                    dt_code,
+                    ldx as c_int,
+                    (&beta as *const f32).cast(),
+                    y1_ptr,
+                    dt_code,
+                    ldy1 as c_int,
+                    HIPBLAS_COMPUTE_32F,
+                    HIPBLAS_GEMM_DEFAULT,
+                );
+                if st2 != 0 {
+                    return Err(format!("hipblasGemmEx(pair_y1) failed: {st2}"));
                 }
-                let st = (api.blas_set_stream)(handle, stream);
-                if st != 0 {
-                    return Err(format!("hipblasSetStream failed: {st}"));
-                }
-                let mut ws: *mut c_void = core::ptr::null_mut();
-                if let Some(set_ws) = api.blas_set_workspace {
-                    if (api.hip_malloc)(&mut ws, WORKSPACE_BYTES) == 0 && !ws.is_null() {
-                        let _ = set_ws(handle, ws, WORKSPACE_BYTES);
+
+                if !use_zero_sync {
+                    let st_sync = (api.hip_stream_sync)(target_stream);
+                    if st_sync != 0 && !async_mode {
+                        return Err(format!("hipStreamSynchronize failed: {st_sync}"));
                     }
                 }
-                guard.insert(
-                    dev_idx,
-                    DeviceCtx {
-                        handle,
-                        fallback_stream: stream,
-                        active_stream: stream,
-                        _workspace: ws,
-                    },
-                );
             }
-            let ctx = guard.get_mut(&dev_idx).unwrap();
-            let target_stream = if use_zero_sync {
-                cubecl_stream
-            } else {
-                ctx.fallback_stream
-            };
-            if ctx.active_stream != target_stream {
-                if !ctx.active_stream.is_null() {
-                    let _ = (api.hip_stream_sync)(ctx.active_stream);
-                }
-                let st = (api.blas_set_stream)(ctx.handle, target_stream);
-                if st != 0 {
-                    return Err(format!("hipblasSetStream failed: {st}"));
-                }
-                ctx.active_stream = target_stream;
-            }
-
-            let st1 = (api.gemm_ex)(
-                ctx.handle,
-                trans_w0,
-                trans_x,
-                out_d0 as c_int,
-                n_rows as c_int,
-                in_d as c_int,
-                (&alpha as *const f32).cast(),
-                w0_ptr,
-                dt_code,
-                ldw0 as c_int,
-                x_ptr,
-                dt_code,
-                ldx as c_int,
-                (&beta as *const f32).cast(),
-                y0_ptr,
-                dt_code,
-                ldy0 as c_int,
-                HIPBLAS_COMPUTE_32F,
-                HIPBLAS_GEMM_DEFAULT,
-            );
-            if st1 != 0 {
-                return Err(format!("hipblasGemmEx(pair_y0) failed: {st1}"));
-            }
-
-            let st2 = (api.gemm_ex)(
-                ctx.handle,
-                trans_w1,
-                trans_x,
-                out_d1 as c_int,
-                n_rows as c_int,
-                in_d as c_int,
-                (&alpha as *const f32).cast(),
-                w1_ptr,
-                dt_code,
-                ldw1 as c_int,
-                x_ptr,
-                dt_code,
-                ldx as c_int,
-                (&beta as *const f32).cast(),
-                y1_ptr,
-                dt_code,
-                ldy1 as c_int,
-                HIPBLAS_COMPUTE_32F,
-                HIPBLAS_GEMM_DEFAULT,
-            );
-            if st2 != 0 {
-                return Err(format!("hipblasGemmEx(pair_y1) failed: {st2}"));
-            }
-
-            if !use_zero_sync {
-                let st_sync = (api.hip_stream_sync)(target_stream);
-                if st_sync != 0 {
-                    return Err(format!("hipStreamSynchronize failed: {st_sync}"));
-                }
-            }
-        }
-        drop(guard);
-        drop(y1_res);
-        drop(y0_res);
-        drop(w1_res);
-        drop(w0_res);
-        drop(x_res);
-        Ok(())
+            drop(guard);
+            drop(y1_res);
+            drop(y0_res);
+            drop(w1_res);
+            drop(w0_res);
+            drop(x_res);
+            Ok(())
+        })
     }
 
-    /// Paired 2D linear backward sharing `x`: computes `dx = dy0 @ w0 + dy1 @ w1` (via `beta = 1.0`,
-    /// ZERO extra `dx1` buffer and ZERO `.add()` kernel!), `dw0 = dy0^T @ x`, `dw1 = dy1^T @ x`.
+    /// Paired 2D linear backward sharing `x`: computes `dx = dy0 @ w0 + dy1 @ w1` (via `beta = 1.0`),
+    /// `dw0 = dy0^T @ x + dw0_beta * dw0`, `dw1 = dy1^T @ x + dw1_beta * dw1` (supports direct FP32 `dw`!).
     #[allow(clippy::too_many_arguments)]
     pub fn exec_linear_bwd_pair_shared_x(
         dev_idx: usize,
@@ -1066,225 +999,179 @@ mod hip_blas {
         in_d: usize,
         out_d0: usize,
         out_d1: usize,
+        dw0_beta: f32,
+        dw1_beta: f32,
     ) -> Result<(), String> {
         let api = get_api().ok_or_else(|| "hipBLAS unavailable".to_string())?;
         let dt_code = hip_dtype(x.dtype).ok_or_else(|| format!("unsupported dtype {:?}", x.dtype))?;
+        let dw0_dt_code =
+            hip_dtype(dw0_out.dtype).ok_or_else(|| format!("unsupported dw0 dtype {:?}", dw0_out.dtype))?;
+        let dw1_dt_code =
+            hip_dtype(dw1_out.dtype).ok_or_else(|| format!("unsupported dw1 dtype {:?}", dw1_out.dtype))?;
 
         let (dy0_t, dy0_trans, ldy0) = prepare_blas_operand(dy0, n_rows, out_d0);
         let (dy1_t, dy1_trans, ldy1) = prepare_blas_operand(dy1, n_rows, out_d1);
         let (x_t, x_trans, ldx_in) = prepare_blas_operand(x, n_rows, in_d);
         let (w0_t, w0_trans, ldw0) = prepare_blas_operand(w0, out_d0, in_d);
         let (w1_t, w1_trans, ldw1) = prepare_blas_operand(w1, out_d1, in_d);
-        let ldx_out = dx_out.meta.strides()[0].max(in_d).max(1);
-        let ldw0_out = dw0_out.meta.strides()[0].max(in_d).max(1);
-        let ldw1_out = dw1_out.meta.strides()[0].max(in_d).max(1);
+        let ldx_out = ld_2d_or_1d(&dx_out, in_d);
+        let ldw0_out = ld_2d_or_1d(&dw0_out, in_d);
+        let ldw1_out = ld_2d_or_1d(&dw1_out, in_d);
 
         let client = x_t.client.clone();
-        let res = client
-            .get_resources::<HipServer>(vec![
-                dy0_t.handle.clone(),
-                dy1_t.handle.clone(),
-                x_t.handle.clone(),
-                w0_t.handle.clone(),
-                w1_t.handle.clone(),
-                dx_out.handle.clone(),
-                dw0_out.handle.clone(),
-                dw1_out.handle.clone(),
-            ])
-            .map_err(|e| format!("hip pair_bwd res: {e:?}"))?;
-        let [dy0_res, dy1_res, x_res, w0_res, w1_res, dx_res, dw0_res, dw1_res]: [_; 8] =
-            res.try_into().map_err(|_| "hip pair_bwd res len".to_string())?;
+        let handles = vec![
+            dy0_t.handle.clone(),
+            dy1_t.handle.clone(),
+            x_t.handle.clone(),
+            w0_t.handle.clone(),
+            w1_t.handle.clone(),
+            dx_out.handle.clone(),
+            dw0_out.handle.clone(),
+            dw1_out.handle.clone(),
+        ];
 
-        let dy0_ptr = dy0_res.resource().ptr as *const c_void;
-        let dy1_ptr = dy1_res.resource().ptr as *const c_void;
-        let x_ptr = x_res.resource().ptr as *const c_void;
-        let w0_ptr = w0_res.resource().ptr as *const c_void;
-        let w1_ptr = w1_res.resource().ptr as *const c_void;
-        let dx_ptr = dx_res.resource().ptr as *mut c_void;
-        let dw0_ptr = dw0_res.resource().ptr as *mut c_void;
-        let dw1_ptr = dw1_res.resource().ptr as *mut c_void;
-        let cubecl_stream = dx_res.resource().stream;
-        let use_zero_sync = !native_blas_force_sync()
-            && !cubecl_stream.is_null()
-            && dw0_res.resource().stream == cubecl_stream
-            && dw1_res.resource().stream == cubecl_stream;
+        run_hip_res!(client, handles, "pair_bwd", move |res: Vec<_>, async_mode: bool| {
+            let [dy0_res, dy1_res, x_res, w0_res, w1_res, dx_res, dw0_res, dw1_res]: [_; 8] =
+                res.try_into().map_err(|_| "hip pair_bwd res len".to_string())?;
+            let dy0_ptr = dy0_res.resource().ptr as *const c_void;
+            let dy1_ptr = dy1_res.resource().ptr as *const c_void;
+            let x_ptr = x_res.resource().ptr as *const c_void;
+            let w0_ptr = w0_res.resource().ptr as *const c_void;
+            let w1_ptr = w1_res.resource().ptr as *const c_void;
+            let dx_ptr = dx_res.resource().ptr as *mut c_void;
+            let dw0_ptr = dw0_res.resource().ptr as *mut c_void;
+            let dw1_ptr = dw1_res.resource().ptr as *mut c_void;
+            let cubecl_stream = dx_res.resource().stream;
+            let use_zero_sync = !native_blas_force_sync()
+                && !cubecl_stream.is_null()
+                && dw0_res.resource().stream == cubecl_stream
+                && dw1_res.resource().stream == cubecl_stream;
 
-        if !use_zero_sync {
-            cubecl::future::block_on(client.sync()).map_err(|e| format!("hip sync: {e:?}"))?;
-        }
-
-        let alpha: f32 = 1.0;
-        let beta0: f32 = 0.0;
-        let beta1: f32 = 1.0;
-
-        let mut guard = api.devices.lock().unwrap();
-        unsafe {
-            ensure_hip_device(api, dev_idx)?;
-            if !guard.contains_key(&dev_idx) {
-                let mut stream: *mut c_void = core::ptr::null_mut();
-                let st = (api.hip_stream_create)(&mut stream, HIP_STREAM_NON_BLOCKING);
-                if st != 0 {
-                    return Err(format!("hipStreamCreateWithFlags failed: {st}"));
+            let alpha: f32 = 1.0;
+            let beta0: f32 = 0.0;
+            let beta1: f32 = 1.0;
+            let mut guard = api.devices.lock().unwrap();
+            unsafe {
+                let (ctx, target_stream) =
+                    get_or_init_ctx(api, &mut guard, dev_idx, cubecl_stream, use_zero_sync)?;
+                let st1 = (api.gemm_ex)(
+                    ctx.handle,
+                    if w0_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N },
+                    if dy0_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N },
+                    in_d as c_int,
+                    n_rows as c_int,
+                    out_d0 as c_int,
+                    (&alpha as *const f32).cast(),
+                    w0_ptr,
+                    dt_code,
+                    ldw0 as c_int,
+                    dy0_ptr,
+                    dt_code,
+                    ldy0 as c_int,
+                    (&beta0 as *const f32).cast(),
+                    dx_ptr,
+                    dt_code,
+                    ldx_out as c_int,
+                    HIPBLAS_COMPUTE_32F,
+                    HIPBLAS_GEMM_DEFAULT,
+                );
+                if st1 != 0 {
+                    return Err(format!("hipblasGemmEx(pair_dx0) failed: {st1}"));
                 }
-                let mut handle: *mut c_void = core::ptr::null_mut();
-                let st = (api.blas_create)(&mut handle);
-                if st != 0 {
-                    return Err(format!("hipblasCreate failed: {st}"));
+
+                let st2 = (api.gemm_ex)(
+                    ctx.handle,
+                    if w1_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N },
+                    if dy1_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N },
+                    in_d as c_int,
+                    n_rows as c_int,
+                    out_d1 as c_int,
+                    (&alpha as *const f32).cast(),
+                    w1_ptr,
+                    dt_code,
+                    ldw1 as c_int,
+                    dy1_ptr,
+                    dt_code,
+                    ldy1 as c_int,
+                    (&beta1 as *const f32).cast(),
+                    dx_ptr,
+                    dt_code,
+                    ldx_out as c_int,
+                    HIPBLAS_COMPUTE_32F,
+                    HIPBLAS_GEMM_DEFAULT,
+                );
+                if st2 != 0 {
+                    return Err(format!("hipblasGemmEx(pair_dx1) failed: {st2}"));
                 }
-                let st = (api.blas_set_stream)(handle, stream);
-                if st != 0 {
-                    return Err(format!("hipblasSetStream failed: {st}"));
+
+                let st3 = (api.gemm_ex)(
+                    ctx.handle,
+                    if x_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N },
+                    if !dy0_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N },
+                    in_d as c_int,
+                    out_d0 as c_int,
+                    n_rows as c_int,
+                    (&alpha as *const f32).cast(),
+                    x_ptr,
+                    dt_code,
+                    ldx_in as c_int,
+                    dy0_ptr,
+                    dt_code,
+                    ldy0 as c_int,
+                    (&dw0_beta as *const f32).cast(),
+                    dw0_ptr,
+                    dw0_dt_code,
+                    ldw0_out as c_int,
+                    HIPBLAS_COMPUTE_32F,
+                    HIPBLAS_GEMM_DEFAULT,
+                );
+                if st3 != 0 {
+                    return Err(format!("hipblasGemmEx(pair_dw0) failed: {st3}"));
                 }
-                let mut ws: *mut c_void = core::ptr::null_mut();
-                if let Some(set_ws) = api.blas_set_workspace {
-                    if (api.hip_malloc)(&mut ws, WORKSPACE_BYTES) == 0 && !ws.is_null() {
-                        let _ = set_ws(handle, ws, WORKSPACE_BYTES);
+
+                let st4 = (api.gemm_ex)(
+                    ctx.handle,
+                    if x_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N },
+                    if !dy1_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N },
+                    in_d as c_int,
+                    out_d1 as c_int,
+                    n_rows as c_int,
+                    (&alpha as *const f32).cast(),
+                    x_ptr,
+                    dt_code,
+                    ldx_in as c_int,
+                    dy1_ptr,
+                    dt_code,
+                    ldy1 as c_int,
+                    (&dw1_beta as *const f32).cast(),
+                    dw1_ptr,
+                    dw1_dt_code,
+                    ldw1_out as c_int,
+                    HIPBLAS_COMPUTE_32F,
+                    HIPBLAS_GEMM_DEFAULT,
+                );
+                if st4 != 0 {
+                    return Err(format!("hipblasGemmEx(pair_dw1) failed: {st4}"));
+                }
+
+                if !use_zero_sync {
+                    let st_sync = (api.hip_stream_sync)(target_stream);
+                    if st_sync != 0 && !async_mode {
+                        return Err(format!("hipStreamSynchronize failed: {st_sync}"));
                     }
                 }
-                guard.insert(
-                    dev_idx,
-                    DeviceCtx {
-                        handle,
-                        fallback_stream: stream,
-                        active_stream: stream,
-                        _workspace: ws,
-                    },
-                );
             }
-            let ctx = guard.get_mut(&dev_idx).unwrap();
-            let target_stream = if use_zero_sync {
-                cubecl_stream
-            } else {
-                ctx.fallback_stream
-            };
-            if ctx.active_stream != target_stream {
-                if !ctx.active_stream.is_null() {
-                    let _ = (api.hip_stream_sync)(ctx.active_stream);
-                }
-                let st = (api.blas_set_stream)(ctx.handle, target_stream);
-                if st != 0 {
-                    return Err(format!("hipblasSetStream failed: {st}"));
-                }
-                ctx.active_stream = target_stream;
-            }
-
-            let st1 = (api.gemm_ex)(
-                ctx.handle,
-                if w0_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N },
-                if dy0_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N },
-                in_d as c_int,
-                n_rows as c_int,
-                out_d0 as c_int,
-                (&alpha as *const f32).cast(),
-                w0_ptr,
-                dt_code,
-                ldw0 as c_int,
-                dy0_ptr,
-                dt_code,
-                ldy0 as c_int,
-                (&beta0 as *const f32).cast(),
-                dx_ptr,
-                dt_code,
-                ldx_out as c_int,
-                HIPBLAS_COMPUTE_32F,
-                HIPBLAS_GEMM_DEFAULT,
-            );
-            if st1 != 0 {
-                return Err(format!("hipblasGemmEx(pair_dx0) failed: {st1}"));
-            }
-
-            let st2 = (api.gemm_ex)(
-                ctx.handle,
-                if w1_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N },
-                if dy1_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N },
-                in_d as c_int,
-                n_rows as c_int,
-                out_d1 as c_int,
-                (&alpha as *const f32).cast(),
-                w1_ptr,
-                dt_code,
-                ldw1 as c_int,
-                dy1_ptr,
-                dt_code,
-                ldy1 as c_int,
-                (&beta1 as *const f32).cast(),
-                dx_ptr,
-                dt_code,
-                ldx_out as c_int,
-                HIPBLAS_COMPUTE_32F,
-                HIPBLAS_GEMM_DEFAULT,
-            );
-            if st2 != 0 {
-                return Err(format!("hipblasGemmEx(pair_dx1) failed: {st2}"));
-            }
-
-            let st3 = (api.gemm_ex)(
-                ctx.handle,
-                if x_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N },
-                if !dy0_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N },
-                in_d as c_int,
-                out_d0 as c_int,
-                n_rows as c_int,
-                (&alpha as *const f32).cast(),
-                x_ptr,
-                dt_code,
-                ldx_in as c_int,
-                dy0_ptr,
-                dt_code,
-                ldy0 as c_int,
-                (&beta0 as *const f32).cast(),
-                dw0_ptr,
-                dt_code,
-                ldw0_out as c_int,
-                HIPBLAS_COMPUTE_32F,
-                HIPBLAS_GEMM_DEFAULT,
-            );
-            if st3 != 0 {
-                return Err(format!("hipblasGemmEx(pair_dw0) failed: {st3}"));
-            }
-
-            let st4 = (api.gemm_ex)(
-                ctx.handle,
-                if x_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N },
-                if !dy1_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N },
-                in_d as c_int,
-                out_d1 as c_int,
-                n_rows as c_int,
-                (&alpha as *const f32).cast(),
-                x_ptr,
-                dt_code,
-                ldx_in as c_int,
-                dy1_ptr,
-                dt_code,
-                ldy1 as c_int,
-                (&beta0 as *const f32).cast(),
-                dw1_ptr,
-                dt_code,
-                ldw1_out as c_int,
-                HIPBLAS_COMPUTE_32F,
-                HIPBLAS_GEMM_DEFAULT,
-            );
-            if st4 != 0 {
-                return Err(format!("hipblasGemmEx(pair_dw1) failed: {st4}"));
-            }
-
-            if !use_zero_sync {
-                let st_sync = (api.hip_stream_sync)(target_stream);
-                if st_sync != 0 {
-                    return Err(format!("hipStreamSynchronize failed: {st_sync}"));
-                }
-            }
-        }
-        drop(guard);
-        drop(dw1_res);
-        drop(dw0_res);
-        drop(dx_res);
-        drop(w1_res);
-        drop(w0_res);
-        drop(x_res);
-        drop(dy1_res);
-        drop(dy0_res);
-        Ok(())
+            drop(guard);
+            drop(dw1_res);
+            drop(dw0_res);
+            drop(dx_res);
+            drop(w1_res);
+            drop(w0_res);
+            drop(x_res);
+            drop(dy1_res);
+            drop(dy0_res);
+            Ok(())
+        })
     }
 }
 
@@ -1370,12 +1257,129 @@ mod cuda_blas {
         c_int,
     ) -> c_int;
 
+    // Verified against cudarc-0.19.10 / NVIDIA CUDA 12 & 13 `cublasLt.h`.
+    const CUBLASLT_MATMUL_DESC_TRANSA: u32 = 3;
+    const CUBLASLT_MATMUL_DESC_TRANSB: u32 = 4;
+    const CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT: u32 = 5;
+    const CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET: u32 = 6;
+    const CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES: u32 = 1;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CublasLtMatmulAlgo {
+        data: [u64; 8],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CublasLtMatmulHeuristicResult {
+        algo: CublasLtMatmulAlgo,
+        workspace_size: usize,
+        state: c_int,
+        waves_count: f32,
+        reserved: [c_int; 4],
+    }
+
+    type CublasLtCreateFn = unsafe extern "C" fn(*mut *mut c_void) -> c_int;
+    type CublasLtMatmulDescCreateFn = unsafe extern "C" fn(*mut *mut c_void, c_int, c_int) -> c_int;
+    type CublasLtMatmulDescDestroyFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type CublasLtMatmulDescSetAttrFn =
+        unsafe extern "C" fn(*mut c_void, u32, *const c_void, usize) -> c_int;
+    type CublasLtMatrixLayoutCreateFn =
+        unsafe extern "C" fn(*mut *mut c_void, c_int, u64, u64, i64) -> c_int;
+    type CublasLtMatrixLayoutDestroyFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type CublasLtMatrixLayoutSetAttrFn =
+        unsafe extern "C" fn(*mut c_void, u32, *const c_void, usize) -> c_int;
+    type CublasLtPrefCreateFn = unsafe extern "C" fn(*mut *mut c_void) -> c_int;
+    type CublasLtPrefSetAttrFn =
+        unsafe extern "C" fn(*mut c_void, u32, *const c_void, usize) -> c_int;
+    type CublasLtGetHeuristicFn = unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        c_int,
+        *mut CublasLtMatmulHeuristicResult,
+        *mut c_int,
+    ) -> c_int;
+    type CublasLtMatmulFn = unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        *const c_void,
+        *const c_void,
+        *mut c_void,
+        *const c_void,
+        *mut c_void,
+        *const c_void,
+        *const c_void,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *const CublasLtMatmulAlgo,
+        *mut c_void,
+        usize,
+        *mut c_void,
+    ) -> c_int;
+
+    struct CublasLtApi {
+        _lt_lib: Library,
+        create: CublasLtCreateFn,
+        desc_create: CublasLtMatmulDescCreateFn,
+        desc_destroy: CublasLtMatmulDescDestroyFn,
+        desc_set_attr: CublasLtMatmulDescSetAttrFn,
+        layout_create: CublasLtMatrixLayoutCreateFn,
+        layout_destroy: CublasLtMatrixLayoutDestroyFn,
+        layout_set_attr: CublasLtMatrixLayoutSetAttrFn,
+        pref_create: CublasLtPrefCreateFn,
+        pref_set_attr: CublasLtPrefSetAttrFn,
+        get_heuristic: CublasLtGetHeuristicFn,
+        matmul: CublasLtMatmulFn,
+    }
+    unsafe impl Send for CublasLtApi {}
+    unsafe impl Sync for CublasLtApi {}
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    struct LtPlanKey {
+        trans_a: c_int,
+        trans_b: c_int,
+        m: u64,
+        n: u64,
+        k: u64,
+        lda: i64,
+        ldb: i64,
+        ldc: i64,
+        a_dt: c_int,
+        b_dt: c_int,
+        c_dt: c_int,
+        compute_type: c_int,
+        batch: c_int,
+        stride_a: i64,
+        stride_b: i64,
+        stride_c: i64,
+    }
+
+    struct LtCachedPlan {
+        op_desc: *mut c_void,
+        a_desc: *mut c_void,
+        b_desc: *mut c_void,
+        c_desc: *mut c_void,
+        algo: CublasLtMatmulAlgo,
+    }
+    unsafe impl Send for LtCachedPlan {}
+
     struct DeviceCtx {
         cu_ctx: *mut c_void,
         handle: *mut c_void,
         fallback_stream: *mut c_void,
         active_stream: *mut c_void,
-        _workspace: u64,
+        workspace: u64,
+        use_lt: bool,
+        lt_handle: *mut c_void,
+        lt_pref: *mut c_void,
+        lt_cache: HashMap<LtPlanKey, Option<LtCachedPlan>>,
     }
     unsafe impl Send for DeviceCtx {}
 
@@ -1413,6 +1417,7 @@ mod cuda_blas {
         blas_set_workspace: Option<CublasSetWorkspaceFn>,
         gemm_ex: CublasGemmExFn,
         gemm_strided_batched_ex: CublasGemmStridedBatchedExFn,
+        lt: Option<CublasLtApi>,
         allow_tf32: bool,
         devices: Mutex<HashMap<usize, DeviceCtx>>,
     }
@@ -1428,8 +1433,69 @@ mod cuda_blas {
         None
     }
 
+    unsafe fn try_load_cublaslt() -> Option<CublasLtApi> {
+        if !cublaslt_enabled() {
+            return None;
+        }
+        #[cfg(windows)]
+        let lt_candidates = &["cublasLt64_13.dll", "cublasLt64_12.dll"][..];
+        #[cfg(not(windows))]
+        let lt_candidates = &["libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"][..];
+
+        let lt_lib = load_lib(lt_candidates)?;
+        unsafe {
+            let create = *lt_lib.get::<CublasLtCreateFn>(b"cublasLtCreate\0").ok()?;
+            let desc_create = *lt_lib
+                .get::<CublasLtMatmulDescCreateFn>(b"cublasLtMatmulDescCreate\0")
+                .ok()?;
+            let desc_destroy = *lt_lib
+                .get::<CublasLtMatmulDescDestroyFn>(b"cublasLtMatmulDescDestroy\0")
+                .ok()?;
+            let desc_set_attr = *lt_lib
+                .get::<CublasLtMatmulDescSetAttrFn>(b"cublasLtMatmulDescSetAttribute\0")
+                .ok()?;
+            let layout_create = *lt_lib
+                .get::<CublasLtMatrixLayoutCreateFn>(b"cublasLtMatrixLayoutCreate\0")
+                .ok()?;
+            let layout_destroy = *lt_lib
+                .get::<CublasLtMatrixLayoutDestroyFn>(b"cublasLtMatrixLayoutDestroy\0")
+                .ok()?;
+            let layout_set_attr = *lt_lib
+                .get::<CublasLtMatrixLayoutSetAttrFn>(b"cublasLtMatrixLayoutSetAttribute\0")
+                .ok()?;
+            let pref_create = *lt_lib
+                .get::<CublasLtPrefCreateFn>(b"cublasLtMatmulPreferenceCreate\0")
+                .ok()?;
+            let pref_set_attr = *lt_lib
+                .get::<CublasLtPrefSetAttrFn>(b"cublasLtMatmulPreferenceSetAttribute\0")
+                .ok()?;
+            let get_heuristic = *lt_lib
+                .get::<CublasLtGetHeuristicFn>(b"cublasLtMatmulAlgoGetHeuristic\0")
+                .ok()?;
+            let matmul = *lt_lib.get::<CublasLtMatmulFn>(b"cublasLtMatmul\0").ok()?;
+            Some(CublasLtApi {
+                _lt_lib: lt_lib,
+                create,
+                desc_create,
+                desc_destroy,
+                desc_set_attr,
+                layout_create,
+                layout_destroy,
+                layout_set_attr,
+                pref_create,
+                pref_set_attr,
+                get_heuristic,
+                matmul,
+            })
+        }
+    }
+
     pub fn is_available() -> bool {
         get_api().is_some()
+    }
+
+    pub fn is_lt_available() -> bool {
+        get_api().is_some_and(|a| a.lt.is_some())
     }
 
     /// Queries the NVIDIA SM compute capability `(major, minor)` (e.g. `(6, 1)` GTX 10xx,
@@ -1447,6 +1513,18 @@ mod cuda_blas {
                 return None;
             }
             Some((maj as i32, min as i32))
+        }
+    }
+
+    pub fn supports_direct_f32_dw(dev_idx: usize, in_dt: DType) -> bool {
+        if !native_blas_direct_f32_dw_enabled() || !is_available() {
+            return false;
+        }
+        match in_dt {
+            DType::F32 => true,
+            DType::F16 => compute_capability(dev_idx).is_some_and(|(maj, _)| maj >= 7),
+            DType::BF16 => compute_capability(dev_idx).is_some_and(|(maj, _)| maj >= 8),
+            _ => false,
         }
     }
 
@@ -1510,6 +1588,8 @@ mod cuda_blas {
                 .get::<CublasGemmStridedBatchedExFn>(b"cublasGemmStridedBatchedEx\0")
                 .ok()?;
 
+            let lt = try_load_cublaslt();
+
             let allow_tf32 = matches!(
                 std::env::var("CG_ALLOW_TF32").ok().as_deref().map(str::trim),
                 Some("1" | "true" | "TRUE" | "yes" | "on")
@@ -1529,6 +1609,7 @@ mod cuda_blas {
                 blas_set_workspace,
                 gemm_ex,
                 gemm_strided_batched_ex,
+                lt,
                 allow_tf32,
                 devices: Mutex::new(HashMap::new()),
             })
@@ -1543,6 +1624,402 @@ mod cuda_blas {
             DType::BF16 => Some(CUDA_R_16BF),
             _ => None,
         }
+    }
+
+    #[inline]
+    fn ld_2d_or_1d(t: &CubeTensor, cols: usize) -> usize {
+        let strides = t.meta.strides();
+        if strides.len() >= 2 {
+            strides[strides.len() - 2].max(cols).max(1)
+        } else {
+            cols.max(1)
+        }
+    }
+
+    unsafe fn get_or_init_ctx<'a>(
+        api: &CudaBlasApi,
+        guard: &'a mut HashMap<usize, DeviceCtx>,
+        dev_idx: usize,
+        cubecl_stream: *mut c_void,
+        use_zero_sync: bool,
+    ) -> Result<(&'a mut DeviceCtx, *mut c_void), String> {
+        if !guard.contains_key(&dev_idx) {
+            let mut cu_ctx: *mut c_void = core::ptr::null_mut();
+            let st = unsafe { (api.cu_primary_ctx_retain)(&mut cu_ctx, dev_idx as c_int) };
+            if st != 0 {
+                return Err(format!("cuDevicePrimaryCtxRetain({dev_idx}) failed: {st}"));
+            }
+            unsafe { ensure_cuda_ctx(api, dev_idx, cu_ctx)? };
+            let mut stream: *mut c_void = core::ptr::null_mut();
+            let st = unsafe { (api.cu_stream_create)(&mut stream, CU_STREAM_NON_BLOCKING) };
+            if st != 0 {
+                return Err(format!("cuStreamCreate failed: {st}"));
+            }
+            let mut handle: *mut c_void = core::ptr::null_mut();
+            let st = unsafe { (api.blas_create)(&mut handle) };
+            if st != 0 {
+                return Err(format!("cublasCreate_v2 failed: {st}"));
+            }
+            let st = unsafe { (api.blas_set_stream)(handle, stream) };
+            if st != 0 {
+                return Err(format!("cublasSetStream_v2 failed: {st}"));
+            }
+            let mut ws: u64 = 0;
+            if unsafe { (api.cu_mem_alloc)(&mut ws, WORKSPACE_BYTES) } == 0 && ws != 0 {
+                if let Some(set_ws) = api.blas_set_workspace {
+                    let _ = unsafe { set_ws(handle, ws as usize as *mut c_void, WORKSPACE_BYTES) };
+                }
+            }
+
+            // Initialize cached cuBLASLt handle & 32 MiB preference on Ampere/Ada/Hopper/Blackwell (sm >= 8.0)
+            let mut use_lt = false;
+            let mut lt_handle: *mut c_void = core::ptr::null_mut();
+            let mut lt_pref: *mut c_void = core::ptr::null_mut();
+            let sm_ge_80 = api.cu_device_get_attr.is_some_and(|get_attr| {
+                let mut maj: c_int = 0;
+                unsafe { get_attr(&mut maj, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev_idx as c_int) == 0 && maj >= 8 }
+            });
+            if sm_ge_80 {
+                if let Some(lt) = &api.lt {
+                    let ok_h = unsafe { (lt.create)(&mut lt_handle) == 0 && !lt_handle.is_null() };
+                    let ok_p = ok_h && unsafe { (lt.pref_create)(&mut lt_pref) == 0 && !lt_pref.is_null() };
+                    if ok_p {
+                        let max_ws: u64 = if ws != 0 { WORKSPACE_BYTES as u64 } else { 0 };
+                        let st_ws = unsafe {
+                            (lt.pref_set_attr)(
+                                lt_pref,
+                                CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                (&max_ws as *const u64).cast(),
+                                core::mem::size_of::<u64>(),
+                            )
+                        };
+                        if st_ws == 0 {
+                            use_lt = true;
+                        }
+                    }
+                }
+            }
+
+            guard.insert(
+                dev_idx,
+                DeviceCtx {
+                    cu_ctx,
+                    handle,
+                    fallback_stream: stream,
+                    active_stream: stream,
+                    workspace: ws,
+                    use_lt,
+                    lt_handle,
+                    lt_pref,
+                    lt_cache: HashMap::new(),
+                },
+            );
+        }
+        let ctx = guard.get_mut(&dev_idx).unwrap();
+        unsafe { ensure_cuda_ctx(api, dev_idx, ctx.cu_ctx)? };
+        let target_stream = if use_zero_sync {
+            cubecl_stream
+        } else {
+            ctx.fallback_stream
+        };
+        if ctx.active_stream != target_stream {
+            if !ctx.active_stream.is_null() {
+                let _ = unsafe { (api.cu_stream_sync)(ctx.active_stream) };
+            }
+            let st = unsafe { (api.blas_set_stream)(ctx.handle, target_stream) };
+            if st != 0 {
+                return Err(format!("cublasSetStream_v2 failed: {st}"));
+            }
+            ctx.active_stream = target_stream;
+        }
+        Ok((ctx, target_stream))
+    }
+
+    unsafe fn build_lt_plan(
+        lt: &CublasLtApi,
+        ctx: &DeviceCtx,
+        key: &LtPlanKey,
+    ) -> Option<LtCachedPlan> {
+        let mut op_desc: *mut c_void = core::ptr::null_mut();
+        let mut a_desc: *mut c_void = core::ptr::null_mut();
+        let mut b_desc: *mut c_void = core::ptr::null_mut();
+        let mut c_desc: *mut c_void = core::ptr::null_mut();
+
+        let cleanup = |op: *mut c_void, a: *mut c_void, b: *mut c_void, c: *mut c_void| unsafe {
+            if !c.is_null() {
+                let _ = (lt.layout_destroy)(c);
+            }
+            if !b.is_null() {
+                let _ = (lt.layout_destroy)(b);
+            }
+            if !a.is_null() {
+                let _ = (lt.layout_destroy)(a);
+            }
+            if !op.is_null() {
+                let _ = (lt.desc_destroy)(op);
+            }
+        };
+
+        unsafe {
+            if (lt.desc_create)(&mut op_desc, key.compute_type, CUDA_R_32F) != 0 {
+                cleanup(op_desc, a_desc, b_desc, c_desc);
+                return None;
+            }
+            let ta = key.trans_a;
+            let tb = key.trans_b;
+            if (lt.desc_set_attr)(
+                op_desc,
+                CUBLASLT_MATMUL_DESC_TRANSA,
+                (&ta as *const c_int).cast(),
+                core::mem::size_of::<c_int>(),
+            ) != 0
+                || (lt.desc_set_attr)(
+                    op_desc,
+                    CUBLASLT_MATMUL_DESC_TRANSB,
+                    (&tb as *const c_int).cast(),
+                    core::mem::size_of::<c_int>(),
+                ) != 0
+            {
+                cleanup(op_desc, a_desc, b_desc, c_desc);
+                return None;
+            }
+
+            let (a_rows, a_cols) = if key.trans_a == CUBLAS_OP_T {
+                (key.k, key.m)
+            } else {
+                (key.m, key.k)
+            };
+            let (b_rows, b_cols) = if key.trans_b == CUBLAS_OP_T {
+                (key.n, key.k)
+            } else {
+                (key.k, key.n)
+            };
+            if (lt.layout_create)(&mut a_desc, key.a_dt, a_rows, a_cols, key.lda) != 0
+                || (lt.layout_create)(&mut b_desc, key.b_dt, b_rows, b_cols, key.ldb) != 0
+                || (lt.layout_create)(&mut c_desc, key.c_dt, key.m, key.n, key.ldc) != 0
+            {
+                cleanup(op_desc, a_desc, b_desc, c_desc);
+                return None;
+            }
+
+            if key.batch > 1 {
+                let bc = key.batch;
+                let sa = key.stride_a;
+                let sb = key.stride_b;
+                let sc = key.stride_c;
+                for &(desc, stride) in &[(a_desc, sa), (b_desc, sb), (c_desc, sc)] {
+                    if (lt.layout_set_attr)(
+                        desc,
+                        CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT,
+                        (&bc as *const c_int).cast(),
+                        core::mem::size_of::<c_int>(),
+                    ) != 0
+                        || (lt.layout_set_attr)(
+                            desc,
+                            CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
+                            (&stride as *const i64).cast(),
+                            core::mem::size_of::<i64>(),
+                        ) != 0
+                    {
+                        cleanup(op_desc, a_desc, b_desc, c_desc);
+                        return None;
+                    }
+                }
+            }
+
+            let mut heur = CublasLtMatmulHeuristicResult {
+                algo: CublasLtMatmulAlgo { data: [0u64; 8] },
+                workspace_size: 0,
+                state: -1,
+                waves_count: 0.0,
+                reserved: [0; 4],
+            };
+            let mut returned: c_int = 0;
+            let st = (lt.get_heuristic)(
+                ctx.lt_handle,
+                op_desc,
+                a_desc,
+                b_desc,
+                c_desc,
+                c_desc,
+                ctx.lt_pref,
+                1,
+                &mut heur,
+                &mut returned,
+            );
+            let max_ws = if ctx.workspace != 0 { WORKSPACE_BYTES } else { 0 };
+            if st != 0 || returned <= 0 || heur.state != 0 || heur.workspace_size > max_ws {
+                cleanup(op_desc, a_desc, b_desc, c_desc);
+                return None;
+            }
+            Some(LtCachedPlan {
+                op_desc,
+                a_desc,
+                b_desc,
+                c_desc,
+                algo: heur.algo,
+            })
+        }
+    }
+
+    /// Executes a col-major GEMM `C = alpha * op(A) @ op(B) + beta * C` using cached `cuBLASLt`
+    /// heuristics on `sm >= 8.0` (Ampere/Ada/Hopper/Blackwell), seamlessly falling back to
+    /// `cublasGemmEx` / `cublasGemmStridedBatchedEx` if unavailable or unaligned.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn dispatch_gemm(
+        api: &CudaBlasApi,
+        ctx: &mut DeviceCtx,
+        target_stream: *mut c_void,
+        trans_a: c_int,
+        trans_b: c_int,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a_ptr: *const c_void,
+        a_dt: c_int,
+        lda: usize,
+        stride_a: i64,
+        b_ptr: *const c_void,
+        b_dt: c_int,
+        ldb: usize,
+        stride_b: i64,
+        beta: f32,
+        c_ptr: *mut c_void,
+        c_dt: c_int,
+        ldc: usize,
+        stride_c: i64,
+        batch: Option<usize>,
+        compute_type: c_int,
+    ) -> c_int {
+        let aligned16 = (((a_ptr as usize) | (b_ptr as usize) | (c_ptr as usize)) & 15) == 0;
+        if ctx.use_lt && aligned16 {
+            if let Some(lt) = &api.lt {
+                let bc = batch.unwrap_or(1) as c_int;
+                let key = LtPlanKey {
+                    trans_a,
+                    trans_b,
+                    m: m as u64,
+                    n: n as u64,
+                    k: k as u64,
+                    lda: lda as i64,
+                    ldb: ldb as i64,
+                    ldc: ldc as i64,
+                    a_dt,
+                    b_dt,
+                    c_dt,
+                    compute_type,
+                    batch: bc,
+                    stride_a: if bc > 1 { stride_a } else { 0 },
+                    stride_b: if bc > 1 { stride_b } else { 0 },
+                    stride_c: if bc > 1 { stride_c } else { 0 },
+                };
+                if !ctx.lt_cache.contains_key(&key) {
+                    let plan = unsafe { build_lt_plan(lt, ctx, &key) };
+                    ctx.lt_cache.insert(key, plan);
+                }
+                if let Some(Some(plan)) = ctx.lt_cache.get(&key) {
+                    let (ws_ptr, ws_bytes) = if ctx.workspace != 0 {
+                        (ctx.workspace as usize as *mut c_void, WORKSPACE_BYTES)
+                    } else {
+                        (core::ptr::null_mut(), 0)
+                    };
+                    let st = unsafe {
+                        (lt.matmul)(
+                            ctx.lt_handle,
+                            plan.op_desc,
+                            (&alpha as *const f32).cast(),
+                            a_ptr,
+                            plan.a_desc,
+                            b_ptr,
+                            plan.b_desc,
+                            (&beta as *const f32).cast(),
+                            c_ptr as *const c_void,
+                            plan.c_desc,
+                            c_ptr,
+                            plan.c_desc,
+                            &plan.algo,
+                            ws_ptr,
+                            ws_bytes,
+                            target_stream,
+                        )
+                    };
+                    if st == 0 {
+                        return 0;
+                    }
+                }
+            }
+        }
+
+        unsafe {
+            match batch {
+                None => (api.gemm_ex)(
+                    ctx.handle,
+                    trans_a,
+                    trans_b,
+                    m as c_int,
+                    n as c_int,
+                    k as c_int,
+                    (&alpha as *const f32).cast(),
+                    a_ptr,
+                    a_dt,
+                    lda as c_int,
+                    b_ptr,
+                    b_dt,
+                    ldb as c_int,
+                    (&beta as *const f32).cast(),
+                    c_ptr,
+                    c_dt,
+                    ldc as c_int,
+                    compute_type,
+                    CUBLAS_GEMM_DEFAULT,
+                ),
+                Some(bc) => (api.gemm_strided_batched_ex)(
+                    ctx.handle,
+                    trans_a,
+                    trans_b,
+                    m as c_int,
+                    n as c_int,
+                    k as c_int,
+                    (&alpha as *const f32).cast(),
+                    a_ptr,
+                    a_dt,
+                    lda as c_int,
+                    stride_a,
+                    b_ptr,
+                    b_dt,
+                    ldb as c_int,
+                    stride_b,
+                    (&beta as *const f32).cast(),
+                    c_ptr,
+                    c_dt,
+                    ldc as c_int,
+                    stride_c,
+                    bc as c_int,
+                    compute_type,
+                    CUBLAS_GEMM_DEFAULT,
+                ),
+            }
+        }
+    }
+
+    macro_rules! run_cuda_res {
+        ($client:expr, $handles:expr, $label:expr, $body:expr) => {{
+            let _async = native_blas_async_enabled();
+            if !_async && native_blas_force_sync() {
+                cubecl::future::block_on($client.sync())
+                    .map_err(|e| format!("cuda sync: {e:?}"))?;
+            }
+            let _label = $label;
+            $client
+                .with_resources_result::<CudaServer, String, _>(
+                    $handles,
+                    _async,
+                    $body,
+                    move |err| eprintln!("[native_blas] cuda async {_label} error: {err}"),
+                )
+                .map_err(|e| format!("cuda {_label} res: {e:?}"))?
+        }};
     }
 
     pub fn exec_gemm(
@@ -1573,159 +2050,69 @@ mod cuda_blas {
         let stride_c = if batch.is_some() { c_strides[0] as i64 } else { 0 };
 
         let client = a_t.client.clone();
-        let res = client
-            .get_resources::<CudaServer>(vec![
-                a_t.handle.clone(),
-                b_t.handle.clone(),
-                out.handle.clone(),
-            ])
-            .map_err(|e| format!("cuda gemm res: {e:?}"))?;
-        let [a_res, b_res, c_res]: [_; 3] =
-            res.try_into().map_err(|_| "cuda gemm res len".to_string())?;
-
-        let a_ptr = a_res.resource().ptr as usize as *const c_void;
-        let b_ptr = b_res.resource().ptr as usize as *const c_void;
-        let c_ptr = c_res.resource().ptr as usize as *mut c_void;
-        let cubecl_stream = c_res.resource().stream;
-        let use_zero_sync = !native_blas_force_sync() && !cubecl_stream.is_null();
-
-        if !use_zero_sync {
-            cubecl::future::block_on(client.sync()).map_err(|e| format!("cuda sync: {e:?}"))?;
-        }
-
+        let handles = vec![a_t.handle.clone(), b_t.handle.clone(), out.handle.clone()];
         let trans1 = if b_trans { CUBLAS_OP_T } else { CUBLAS_OP_N };
         let trans2 = if a_trans { CUBLAS_OP_T } else { CUBLAS_OP_N };
-        let alpha: f32 = 1.0;
-        let beta: f32 = 0.0;
 
-        let mut guard = api.devices.lock().unwrap();
-        unsafe {
-            if !guard.contains_key(&dev_idx) {
-                let mut cu_ctx: *mut c_void = core::ptr::null_mut();
-                let st = (api.cu_primary_ctx_retain)(&mut cu_ctx, dev_idx as c_int);
-                if st != 0 {
-                    return Err(format!("cuDevicePrimaryCtxRetain({dev_idx}) failed: {st}"));
-                }
-                let st = (api.cu_ctx_set_current)(cu_ctx);
-                if st != 0 {
-                    return Err(format!("cuCtxSetCurrent({dev_idx}) failed: {st}"));
-                }
-                let mut stream: *mut c_void = core::ptr::null_mut();
-                let st = (api.cu_stream_create)(&mut stream, CU_STREAM_NON_BLOCKING);
-                if st != 0 {
-                    return Err(format!("cuStreamCreate failed: {st}"));
-                }
-                let mut handle: *mut c_void = core::ptr::null_mut();
-                let st = (api.blas_create)(&mut handle);
-                if st != 0 {
-                    return Err(format!("cublasCreate_v2 failed: {st}"));
-                }
-                let st = (api.blas_set_stream)(handle, stream);
-                if st != 0 {
-                    return Err(format!("cublasSetStream_v2 failed: {st}"));
-                }
-                let mut ws: u64 = 0;
-                if let Some(set_ws) = api.blas_set_workspace {
-                    if (api.cu_mem_alloc)(&mut ws, WORKSPACE_BYTES) == 0 && ws != 0 {
-                        let _ = set_ws(handle, ws as usize as *mut c_void, WORKSPACE_BYTES);
-                    }
-                }
-                guard.insert(
-                    dev_idx,
-                    DeviceCtx {
-                        cu_ctx,
-                        handle,
-                        fallback_stream: stream,
-                        active_stream: stream,
-                        _workspace: ws,
-                    },
-                );
-            }
-            let ctx = guard.get_mut(&dev_idx).unwrap();
-            ensure_cuda_ctx(api, dev_idx, ctx.cu_ctx)?;
-            let target_stream = if use_zero_sync {
-                cubecl_stream
-            } else {
-                ctx.fallback_stream
-            };
-            if ctx.active_stream != target_stream {
-                if !ctx.active_stream.is_null() {
-                    let _ = (api.cu_stream_sync)(ctx.active_stream);
-                }
-                let st = (api.blas_set_stream)(ctx.handle, target_stream);
-                if st != 0 {
-                    return Err(format!("cublasSetStream_v2 failed: {st}"));
-                }
-                ctx.active_stream = target_stream;
-            }
+        run_cuda_res!(client, handles, "gemm", move |res: Vec<_>, async_mode: bool| {
+            let [a_res, b_res, c_res]: [_; 3] =
+                res.try_into().map_err(|_| "cuda gemm res len".to_string())?;
+            let a_ptr = a_res.resource().ptr as usize as *const c_void;
+            let b_ptr = b_res.resource().ptr as usize as *const c_void;
+            let c_ptr = c_res.resource().ptr as usize as *mut c_void;
+            let cubecl_stream = c_res.resource().stream;
+            let use_zero_sync = !native_blas_force_sync() && !cubecl_stream.is_null();
 
-            let status = match batch {
-                None => (api.gemm_ex)(
-                    ctx.handle,
+            let mut guard = api.devices.lock().unwrap();
+            unsafe {
+                let (ctx, target_stream) =
+                    get_or_init_ctx(api, &mut guard, dev_idx, cubecl_stream, use_zero_sync)?;
+                let status = dispatch_gemm(
+                    api,
+                    ctx,
+                    target_stream,
                     trans1,
                     trans2,
-                    n as c_int,
-                    m as c_int,
-                    k as c_int,
-                    (&alpha as *const f32).cast(),
+                    n,
+                    m,
+                    k,
+                    1.0,
                     b_ptr,
                     dt_code,
-                    ldb as c_int,
-                    a_ptr,
-                    dt_code,
-                    lda as c_int,
-                    (&beta as *const f32).cast(),
-                    c_ptr,
-                    dt_code,
-                    ldc as c_int,
-                    compute_type,
-                    CUBLAS_GEMM_DEFAULT,
-                ),
-                Some(bc) => (api.gemm_strided_batched_ex)(
-                    ctx.handle,
-                    trans1,
-                    trans2,
-                    n as c_int,
-                    m as c_int,
-                    k as c_int,
-                    (&alpha as *const f32).cast(),
-                    b_ptr,
-                    dt_code,
-                    ldb as c_int,
+                    ldb,
                     stride_b,
                     a_ptr,
                     dt_code,
-                    lda as c_int,
+                    lda,
                     stride_a,
-                    (&beta as *const f32).cast(),
+                    0.0,
                     c_ptr,
                     dt_code,
-                    ldc as c_int,
+                    ldc,
                     stride_c,
-                    bc as c_int,
+                    batch,
                     compute_type,
-                    CUBLAS_GEMM_DEFAULT,
-                ),
-            };
-            if status != 0 {
-                return Err(format!("cublasGemmEx failed with status {status}"));
-            }
-            if !use_zero_sync {
-                let st_sync = (api.cu_stream_sync)(target_stream);
-                if st_sync != 0 {
-                    return Err(format!("cuStreamSynchronize failed: {st_sync}"));
+                );
+                if status != 0 {
+                    return Err(format!("cublasGemmEx failed with status {status}"));
+                }
+                if !use_zero_sync {
+                    let st_sync = (api.cu_stream_sync)(target_stream);
+                    if st_sync != 0 && !async_mode {
+                        return Err(format!("cuStreamSynchronize failed: {st_sync}"));
+                    }
                 }
             }
-        }
-        drop(guard);
-        drop(c_res);
-        drop(b_res);
-        drop(a_res);
-        Ok(())
+            drop(guard);
+            drop(c_res);
+            drop(b_res);
+            drop(a_res);
+            Ok(())
+        })
     }
 
-    /// Batched CUDA linear backward: computes `dx = dy @ w` and `dw = dy^T @ x` back-to-back on
-    /// the same cuBLAS stream with ONE CubeCL sync and ONE CUDA stream sync (Blackwell/Ampere/Ada/Turing/Pascal).
+    /// Batched CUDA linear backward: computes `dx = dy @ w` and `dw = dw_alpha * (dy^T @ x) + dw_beta * dw`
+    /// with ZERO blocking actor roundtrips, cached `cuBLASLt` heuristics, and direct FP32 `dw` accumulation.
     #[allow(clippy::too_many_arguments)]
     pub fn exec_linear_bwd(
         dev_idx: usize,
@@ -1737,9 +2124,13 @@ mod cuda_blas {
         n_rows: usize,
         in_d: usize,
         out_d: usize,
+        dw_alpha: f32,
+        dw_beta: f32,
     ) -> Result<(), String> {
         let api = get_api().ok_or_else(|| "cuBLAS unavailable".to_string())?;
         let dt_code = cuda_dtype(dy.dtype).ok_or_else(|| format!("unsupported dtype {:?}", dy.dtype))?;
+        let dw_dt_code =
+            cuda_dtype(dw_out.dtype).ok_or_else(|| format!("unsupported dw dtype {:?}", dw_out.dtype))?;
         let compute_type = if dy.dtype == DType::F32 && api.allow_tf32 {
             CUBLAS_COMPUTE_32F_FAST_TF32
         } else {
@@ -1749,169 +2140,114 @@ mod cuda_blas {
         let (dy_t, dy_trans, ldy) = prepare_blas_operand(dy, n_rows, out_d);
         let (x_t, x_trans, ldx_in) = prepare_blas_operand(x, n_rows, in_d);
         let (w_t, w_trans, ldw) = prepare_blas_operand(w, out_d, in_d);
-        let ldx_out = dx_out.meta.strides()[0].max(in_d).max(1);
-        let ldw_out = dw_out.meta.strides()[0].max(in_d).max(1);
+        let ldx_out = ld_2d_or_1d(&dx_out, in_d);
+        let ldw_out = ld_2d_or_1d(&dw_out, in_d);
 
         let client = dy_t.client.clone();
-        let res = client
-            .get_resources::<CudaServer>(vec![
-                dy_t.handle.clone(),
-                x_t.handle.clone(),
-                w_t.handle.clone(),
-                dx_out.handle.clone(),
-                dw_out.handle.clone(),
-            ])
-            .map_err(|e| format!("cuda lin_bwd res: {e:?}"))?;
-        let [dy_res, x_res, w_res, dx_res, dw_res]: [_; 5] =
-            res.try_into().map_err(|_| "cuda lin_bwd res len".to_string())?;
+        let handles = vec![
+            dy_t.handle.clone(),
+            x_t.handle.clone(),
+            w_t.handle.clone(),
+            dx_out.handle.clone(),
+            dw_out.handle.clone(),
+        ];
 
-        let dy_ptr = dy_res.resource().ptr as usize as *const c_void;
-        let x_ptr = x_res.resource().ptr as usize as *const c_void;
-        let w_ptr = w_res.resource().ptr as usize as *const c_void;
-        let dx_ptr = dx_res.resource().ptr as usize as *mut c_void;
-        let dw_ptr = dw_res.resource().ptr as usize as *mut c_void;
-        let cubecl_stream = dx_res.resource().stream;
-        let use_zero_sync = !native_blas_force_sync()
-            && !cubecl_stream.is_null()
-            && dw_res.resource().stream == cubecl_stream;
+        run_cuda_res!(client, handles, "lin_bwd", move |res: Vec<_>, async_mode: bool| {
+            let [dy_res, x_res, w_res, dx_res, dw_res]: [_; 5] =
+                res.try_into().map_err(|_| "cuda lin_bwd res len".to_string())?;
+            let dy_ptr = dy_res.resource().ptr as usize as *const c_void;
+            let x_ptr = x_res.resource().ptr as usize as *const c_void;
+            let w_ptr = w_res.resource().ptr as usize as *const c_void;
+            let dx_ptr = dx_res.resource().ptr as usize as *mut c_void;
+            let dw_ptr = dw_res.resource().ptr as usize as *mut c_void;
+            let cubecl_stream = dx_res.resource().stream;
+            let use_zero_sync = !native_blas_force_sync()
+                && !cubecl_stream.is_null()
+                && dw_res.resource().stream == cubecl_stream;
 
-        if !use_zero_sync {
-            cubecl::future::block_on(client.sync()).map_err(|e| format!("cuda sync: {e:?}"))?;
-        }
+            let mut guard = api.devices.lock().unwrap();
+            unsafe {
+                let (ctx, target_stream) =
+                    get_or_init_ctx(api, &mut guard, dev_idx, cubecl_stream, use_zero_sync)?;
+                let st1 = dispatch_gemm(
+                    api,
+                    ctx,
+                    target_stream,
+                    if w_trans { CUBLAS_OP_T } else { CUBLAS_OP_N },
+                    if dy_trans { CUBLAS_OP_T } else { CUBLAS_OP_N },
+                    in_d,
+                    n_rows,
+                    out_d,
+                    1.0,
+                    w_ptr,
+                    dt_code,
+                    ldw,
+                    0,
+                    dy_ptr,
+                    dt_code,
+                    ldy,
+                    0,
+                    0.0,
+                    dx_ptr,
+                    dt_code,
+                    ldx_out,
+                    0,
+                    None,
+                    compute_type,
+                );
+                if st1 != 0 {
+                    return Err(format!("cublasGemmEx(dx) failed: {st1}"));
+                }
 
-        let alpha: f32 = 1.0;
-        let beta: f32 = 0.0;
+                let st2 = dispatch_gemm(
+                    api,
+                    ctx,
+                    target_stream,
+                    if x_trans { CUBLAS_OP_T } else { CUBLAS_OP_N },
+                    if !dy_trans { CUBLAS_OP_T } else { CUBLAS_OP_N },
+                    in_d,
+                    out_d,
+                    n_rows,
+                    dw_alpha,
+                    x_ptr,
+                    dt_code,
+                    ldx_in,
+                    0,
+                    dy_ptr,
+                    dt_code,
+                    ldy,
+                    0,
+                    dw_beta,
+                    dw_ptr,
+                    dw_dt_code,
+                    ldw_out,
+                    0,
+                    None,
+                    compute_type,
+                );
+                if st2 != 0 {
+                    return Err(format!("cublasGemmEx(dw) failed: {st2}"));
+                }
 
-        let mut guard = api.devices.lock().unwrap();
-        unsafe {
-            if !guard.contains_key(&dev_idx) {
-                let mut cu_ctx: *mut c_void = core::ptr::null_mut();
-                let st = (api.cu_primary_ctx_retain)(&mut cu_ctx, dev_idx as c_int);
-                if st != 0 {
-                    return Err(format!("cuDevicePrimaryCtxRetain({dev_idx}) failed: {st}"));
-                }
-                let st = (api.cu_ctx_set_current)(cu_ctx);
-                if st != 0 {
-                    return Err(format!("cuCtxSetCurrent({dev_idx}) failed: {st}"));
-                }
-                let mut stream: *mut c_void = core::ptr::null_mut();
-                let st = (api.cu_stream_create)(&mut stream, CU_STREAM_NON_BLOCKING);
-                if st != 0 {
-                    return Err(format!("cuStreamCreate failed: {st}"));
-                }
-                let mut handle: *mut c_void = core::ptr::null_mut();
-                let st = (api.blas_create)(&mut handle);
-                if st != 0 {
-                    return Err(format!("cublasCreate_v2 failed: {st}"));
-                }
-                let st = (api.blas_set_stream)(handle, stream);
-                if st != 0 {
-                    return Err(format!("cublasSetStream_v2 failed: {st}"));
-                }
-                let mut ws: u64 = 0;
-                if let Some(set_ws) = api.blas_set_workspace {
-                    if (api.cu_mem_alloc)(&mut ws, WORKSPACE_BYTES) == 0 && ws != 0 {
-                        let _ = set_ws(handle, ws as usize as *mut c_void, WORKSPACE_BYTES);
+                if !use_zero_sync {
+                    let st_sync = (api.cu_stream_sync)(target_stream);
+                    if st_sync != 0 && !async_mode {
+                        return Err(format!("cuStreamSynchronize failed: {st_sync}"));
                     }
                 }
-                guard.insert(
-                    dev_idx,
-                    DeviceCtx {
-                        cu_ctx,
-                        handle,
-                        fallback_stream: stream,
-                        active_stream: stream,
-                        _workspace: ws,
-                    },
-                );
             }
-            let ctx = guard.get_mut(&dev_idx).unwrap();
-            ensure_cuda_ctx(api, dev_idx, ctx.cu_ctx)?;
-            let target_stream = if use_zero_sync {
-                cubecl_stream
-            } else {
-                ctx.fallback_stream
-            };
-            if ctx.active_stream != target_stream {
-                if !ctx.active_stream.is_null() {
-                    let _ = (api.cu_stream_sync)(ctx.active_stream);
-                }
-                let st = (api.blas_set_stream)(ctx.handle, target_stream);
-                if st != 0 {
-                    return Err(format!("cublasSetStream_v2 failed: {st}"));
-                }
-                ctx.active_stream = target_stream;
-            }
-
-            let st1 = (api.gemm_ex)(
-                ctx.handle,
-                if w_trans { CUBLAS_OP_T } else { CUBLAS_OP_N },
-                if dy_trans { CUBLAS_OP_T } else { CUBLAS_OP_N },
-                in_d as c_int,
-                n_rows as c_int,
-                out_d as c_int,
-                (&alpha as *const f32).cast(),
-                w_ptr,
-                dt_code,
-                ldw as c_int,
-                dy_ptr,
-                dt_code,
-                ldy as c_int,
-                (&beta as *const f32).cast(),
-                dx_ptr,
-                dt_code,
-                ldx_out as c_int,
-                compute_type,
-                CUBLAS_GEMM_DEFAULT,
-            );
-            if st1 != 0 {
-                return Err(format!("cublasGemmEx(dx) failed: {st1}"));
-            }
-
-            let st2 = (api.gemm_ex)(
-                ctx.handle,
-                if x_trans { CUBLAS_OP_T } else { CUBLAS_OP_N },
-                if !dy_trans { CUBLAS_OP_T } else { CUBLAS_OP_N },
-                in_d as c_int,
-                out_d as c_int,
-                n_rows as c_int,
-                (&alpha as *const f32).cast(),
-                x_ptr,
-                dt_code,
-                ldx_in as c_int,
-                dy_ptr,
-                dt_code,
-                ldy as c_int,
-                (&beta as *const f32).cast(),
-                dw_ptr,
-                dt_code,
-                ldw_out as c_int,
-                compute_type,
-                CUBLAS_GEMM_DEFAULT,
-            );
-            if st2 != 0 {
-                return Err(format!("cublasGemmEx(dw) failed: {st2}"));
-            }
-
-            if !use_zero_sync {
-                let st_sync = (api.cu_stream_sync)(target_stream);
-                if st_sync != 0 {
-                    return Err(format!("cuStreamSynchronize failed: {st_sync}"));
-                }
-            }
-        }
-        drop(guard);
-        drop(dw_res);
-        drop(dx_res);
-        drop(w_res);
-        drop(x_res);
-        drop(dy_res);
-        Ok(())
+            drop(guard);
+            drop(dw_res);
+            drop(dx_res);
+            drop(w_res);
+            drop(x_res);
+            drop(dy_res);
+            Ok(())
+        })
     }
 
     /// Executes an ordered batch of 3D strided-batched GEMMs on CubeCL's active CUDA stream
-    /// under ONE mutex lock, cached TLS context, and ZERO host syncs (each shared input tensor
-    /// is resolved via `get_resource` ONCE across the entire batch).
+    /// with ZERO blocking actor roundtrips and cached `cuBLASLt` heuristics.
     pub fn exec_gemm_batch_3d(
         dev_idx: usize,
         inputs: &[CubeTensor],
@@ -1931,7 +2267,7 @@ mod cuda_blas {
         };
         let client = outputs[0].client.clone();
 
-        let mut prep_tensors: Vec<CubeTensor> = Vec::with_capacity(inputs.len());
+        let n_in = inputs.len();
         let mut handles = Vec::with_capacity(inputs.len() + outputs.len());
         let mut meta: Vec<(bool, usize, i64)> = Vec::with_capacity(inputs.len() + outputs.len());
 
@@ -1941,7 +2277,6 @@ mod cuda_blas {
             let stride = pt.meta.strides()[0] as i64;
             handles.push(pt.handle.clone());
             meta.push((mem_t, ld, stride));
-            prep_tensors.push(pt);
         }
         for t in outputs {
             let dims = t.meta.shape();
@@ -1951,151 +2286,88 @@ mod cuda_blas {
             handles.push(t.handle.clone());
             meta.push((false, ld, stride));
         }
+        let jobs_owned: Vec<StridedGemmJob> = jobs.to_vec();
 
-        let res_guards = client
-            .get_resources::<CudaServer>(handles)
-            .map_err(|e| format!("cuda batch res: {e:?}"))?;
-
-        let mut bufs: Vec<(*mut c_void, bool, usize, i64)> = Vec::with_capacity(meta.len());
-        let mut cubecl_stream: *mut c_void = core::ptr::null_mut();
-        let mut all_same_stream = true;
-        let n_in = inputs.len();
-        for (i, (res, &(mem_t, ld, stride))) in res_guards.iter().zip(meta.iter()).enumerate() {
-            if i >= n_in {
-                let s = res.resource().stream;
-                if i == n_in {
-                    cubecl_stream = s;
-                } else if s != cubecl_stream {
-                    all_same_stream = false;
-                }
-            }
-            let ptr = res.resource().ptr as usize as *mut c_void;
-            bufs.push((ptr, mem_t, ld, stride));
-        }
-
-        let use_zero_sync = !native_blas_force_sync() && !cubecl_stream.is_null() && all_same_stream;
-        if !use_zero_sync {
-            cubecl::future::block_on(client.sync()).map_err(|e| format!("cuda sync: {e:?}"))?;
-        }
-
-        let mut guard = api.devices.lock().unwrap();
-        unsafe {
-            if !guard.contains_key(&dev_idx) {
-                let mut cu_ctx: *mut c_void = core::ptr::null_mut();
-                let st = (api.cu_primary_ctx_retain)(&mut cu_ctx, dev_idx as c_int);
-                if st != 0 {
-                    return Err(format!("cuDevicePrimaryCtxRetain({dev_idx}) failed: {st}"));
-                }
-                ensure_cuda_ctx(api, dev_idx, cu_ctx)?;
-                let mut stream: *mut c_void = core::ptr::null_mut();
-                let st = (api.cu_stream_create)(&mut stream, CU_STREAM_NON_BLOCKING);
-                if st != 0 {
-                    return Err(format!("cuStreamCreate failed: {st}"));
-                }
-                let mut handle: *mut c_void = core::ptr::null_mut();
-                let st = (api.blas_create)(&mut handle);
-                if st != 0 {
-                    return Err(format!("cublasCreate_v2 failed: {st}"));
-                }
-                let st = (api.blas_set_stream)(handle, stream);
-                if st != 0 {
-                    return Err(format!("cublasSetStream_v2 failed: {st}"));
-                }
-                let mut ws: u64 = 0;
-                if let Some(set_ws) = api.blas_set_workspace {
-                    if (api.cu_mem_alloc)(&mut ws, WORKSPACE_BYTES) == 0 && ws != 0 {
-                        let _ = set_ws(handle, ws as usize as *mut c_void, WORKSPACE_BYTES);
+        run_cuda_res!(client, handles, "batch3d", move |res_guards: Vec<_>, async_mode: bool| {
+            let mut bufs: Vec<(*mut c_void, bool, usize, i64)> = Vec::with_capacity(meta.len());
+            let mut cubecl_stream: *mut c_void = core::ptr::null_mut();
+            let mut all_same_stream = true;
+            for (i, (res, &(mem_t, ld, stride))) in res_guards.iter().zip(meta.iter()).enumerate() {
+                if i >= n_in {
+                    let s = res.resource().stream;
+                    if i == n_in {
+                        cubecl_stream = s;
+                    } else if s != cubecl_stream {
+                        all_same_stream = false;
                     }
                 }
-                guard.insert(
-                    dev_idx,
-                    DeviceCtx {
-                        cu_ctx,
-                        handle,
-                        fallback_stream: stream,
-                        active_stream: stream,
-                        _workspace: ws,
-                    },
-                );
+                let ptr = res.resource().ptr as usize as *mut c_void;
+                bufs.push((ptr, mem_t, ld, stride));
             }
-            let ctx = guard.get_mut(&dev_idx).unwrap();
-            ensure_cuda_ctx(api, dev_idx, ctx.cu_ctx)?;
-            let target_stream = if use_zero_sync {
-                cubecl_stream
-            } else {
-                ctx.fallback_stream
-            };
-            if ctx.active_stream != target_stream {
-                if !ctx.active_stream.is_null() {
-                    let _ = (api.cu_stream_sync)(ctx.active_stream);
-                }
-                let st = (api.blas_set_stream)(ctx.handle, target_stream);
-                if st != 0 {
-                    return Err(format!("cublasSetStream_v2 failed: {st}"));
-                }
-                ctx.active_stream = target_stream;
-            }
+            let use_zero_sync = !native_blas_force_sync() && !cubecl_stream.is_null() && all_same_stream;
 
-            for job in jobs {
-                let (a_ptr, a_mem_t, lda, stride_a) = bufs[job.a_idx];
-                let (b_ptr, b_mem_t, ldb, stride_b) = bufs[job.b_idx];
-                let (c_ptr, _, ldc, stride_c) = bufs[job.c_idx];
-                let trans1 = if b_mem_t ^ job.trans_b {
-                    CUBLAS_OP_T
-                } else {
-                    CUBLAS_OP_N
-                };
-                let trans2 = if a_mem_t ^ job.trans_a {
-                    CUBLAS_OP_T
-                } else {
-                    CUBLAS_OP_N
-                };
-                let alpha = job.alpha;
-                let beta = job.beta;
-                let st = (api.gemm_strided_batched_ex)(
-                    ctx.handle,
-                    trans1,
-                    trans2,
-                    job.n as c_int,
-                    job.m as c_int,
-                    job.k as c_int,
-                    (&alpha as *const f32).cast(),
-                    b_ptr as *const c_void,
-                    dt_code,
-                    ldb as c_int,
-                    stride_b,
-                    a_ptr as *const c_void,
-                    dt_code,
-                    lda as c_int,
-                    stride_a,
-                    (&beta as *const f32).cast(),
-                    c_ptr,
-                    dt_code,
-                    ldc as c_int,
-                    stride_c,
-                    job.batch as c_int,
-                    compute_type,
-                    CUBLAS_GEMM_DEFAULT,
-                );
-                if st != 0 {
-                    return Err(format!("cublasGemmStridedBatchedEx(batch) failed: {st}"));
+            let mut guard = api.devices.lock().unwrap();
+            unsafe {
+                let (ctx, target_stream) =
+                    get_or_init_ctx(api, &mut guard, dev_idx, cubecl_stream, use_zero_sync)?;
+                for job in &jobs_owned {
+                    let (a_ptr, a_mem_t, lda, stride_a) = bufs[job.a_idx];
+                    let (b_ptr, b_mem_t, ldb, stride_b) = bufs[job.b_idx];
+                    let (c_ptr, _, ldc, stride_c) = bufs[job.c_idx];
+                    let trans1 = if b_mem_t ^ job.trans_b {
+                        CUBLAS_OP_T
+                    } else {
+                        CUBLAS_OP_N
+                    };
+                    let trans2 = if a_mem_t ^ job.trans_a {
+                        CUBLAS_OP_T
+                    } else {
+                        CUBLAS_OP_N
+                    };
+                    let st = dispatch_gemm(
+                        api,
+                        ctx,
+                        target_stream,
+                        trans1,
+                        trans2,
+                        job.n,
+                        job.m,
+                        job.k,
+                        job.alpha,
+                        b_ptr as *const c_void,
+                        dt_code,
+                        ldb,
+                        stride_b,
+                        a_ptr as *const c_void,
+                        dt_code,
+                        lda,
+                        stride_a,
+                        job.beta,
+                        c_ptr,
+                        dt_code,
+                        ldc,
+                        stride_c,
+                        Some(job.batch),
+                        compute_type,
+                    );
+                    if st != 0 {
+                        return Err(format!("cublasGemmStridedBatchedEx(batch) failed: {st}"));
+                    }
+                }
+                if !use_zero_sync {
+                    let st_sync = (api.cu_stream_sync)(target_stream);
+                    if st_sync != 0 && !async_mode {
+                        return Err(format!("cuStreamSynchronize failed: {st_sync}"));
+                    }
                 }
             }
-
-            if !use_zero_sync {
-                let st_sync = (api.cu_stream_sync)(target_stream);
-                if st_sync != 0 {
-                    return Err(format!("cuStreamSynchronize failed: {st_sync}"));
-                }
-            }
-        }
-        drop(guard);
-        drop(res_guards);
-        drop(prep_tensors);
-        Ok(())
+            drop(guard);
+            drop(res_guards);
+            Ok(())
+        })
     }
 
-    /// Paired CUDA 2D linear forward sharing `x`: `y0 = x @ w0^T`, `y1 = x @ w1^T` in ONE actor turn & ONE lock.
+    /// Paired CUDA 2D linear forward sharing `x`: `y0 = x @ w0^T`, `y1 = x @ w1^T` with ZERO blocking roundtrips.
     #[allow(clippy::too_many_arguments)]
     pub fn exec_linear_fwd_pair_shared_x(
         dev_idx: usize,
@@ -2120,168 +2392,117 @@ mod cuda_blas {
         let (x_t, x_trans, ldx) = prepare_blas_operand(x, n_rows, in_d);
         let (w0_t, w0_trans, ldw0) = prepare_blas_operand(w0, out_d0, in_d);
         let (w1_t, w1_trans, ldw1) = prepare_blas_operand(w1, out_d1, in_d);
-        let ldy0 = y0_out.meta.strides()[0].max(out_d0).max(1);
-        let ldy1 = y1_out.meta.strides()[0].max(out_d1).max(1);
+        let ldy0 = ld_2d_or_1d(&y0_out, out_d0);
+        let ldy1 = ld_2d_or_1d(&y1_out, out_d1);
 
         let client = x_t.client.clone();
-        let res = client
-            .get_resources::<CudaServer>(vec![
-                x_t.handle.clone(),
-                w0_t.handle.clone(),
-                w1_t.handle.clone(),
-                y0_out.handle.clone(),
-                y1_out.handle.clone(),
-            ])
-            .map_err(|e| format!("cuda pair_fwd res: {e:?}"))?;
-        let [x_res, w0_res, w1_res, y0_res, y1_res]: [_; 5] =
-            res.try_into().map_err(|_| "cuda pair_fwd res len".to_string())?;
-
-        let x_ptr = x_res.resource().ptr as usize as *const c_void;
-        let w0_ptr = w0_res.resource().ptr as usize as *const c_void;
-        let w1_ptr = w1_res.resource().ptr as usize as *const c_void;
-        let y0_ptr = y0_res.resource().ptr as usize as *mut c_void;
-        let y1_ptr = y1_res.resource().ptr as usize as *mut c_void;
-        let cubecl_stream = y0_res.resource().stream;
-        let use_zero_sync = !native_blas_force_sync()
-            && !cubecl_stream.is_null()
-            && y1_res.resource().stream == cubecl_stream;
-
-        if !use_zero_sync {
-            cubecl::future::block_on(client.sync()).map_err(|e| format!("cuda sync: {e:?}"))?;
-        }
-
-        let alpha: f32 = 1.0;
-        let beta: f32 = 0.0;
+        let handles = vec![
+            x_t.handle.clone(),
+            w0_t.handle.clone(),
+            w1_t.handle.clone(),
+            y0_out.handle.clone(),
+            y1_out.handle.clone(),
+        ];
         let trans_x = if x_trans { CUBLAS_OP_T } else { CUBLAS_OP_N };
         let trans_w0 = if !w0_trans { CUBLAS_OP_T } else { CUBLAS_OP_N };
         let trans_w1 = if !w1_trans { CUBLAS_OP_T } else { CUBLAS_OP_N };
 
-        let mut guard = api.devices.lock().unwrap();
-        unsafe {
-            if !guard.contains_key(&dev_idx) {
-                let mut cu_ctx: *mut c_void = core::ptr::null_mut();
-                let st = (api.cu_primary_ctx_retain)(&mut cu_ctx, dev_idx as c_int);
-                if st != 0 {
-                    return Err(format!("cuDevicePrimaryCtxRetain({dev_idx}) failed: {st}"));
+        run_cuda_res!(client, handles, "pair_fwd", move |res: Vec<_>, async_mode: bool| {
+            let [x_res, w0_res, w1_res, y0_res, y1_res]: [_; 5] =
+                res.try_into().map_err(|_| "cuda pair_fwd res len".to_string())?;
+            let x_ptr = x_res.resource().ptr as usize as *const c_void;
+            let w0_ptr = w0_res.resource().ptr as usize as *const c_void;
+            let w1_ptr = w1_res.resource().ptr as usize as *const c_void;
+            let y0_ptr = y0_res.resource().ptr as usize as *mut c_void;
+            let y1_ptr = y1_res.resource().ptr as usize as *mut c_void;
+            let cubecl_stream = y0_res.resource().stream;
+            let use_zero_sync = !native_blas_force_sync()
+                && !cubecl_stream.is_null()
+                && y1_res.resource().stream == cubecl_stream;
+
+            let mut guard = api.devices.lock().unwrap();
+            unsafe {
+                let (ctx, target_stream) =
+                    get_or_init_ctx(api, &mut guard, dev_idx, cubecl_stream, use_zero_sync)?;
+                let st1 = dispatch_gemm(
+                    api,
+                    ctx,
+                    target_stream,
+                    trans_w0,
+                    trans_x,
+                    out_d0,
+                    n_rows,
+                    in_d,
+                    1.0,
+                    w0_ptr,
+                    dt_code,
+                    ldw0,
+                    0,
+                    x_ptr,
+                    dt_code,
+                    ldx,
+                    0,
+                    0.0,
+                    y0_ptr,
+                    dt_code,
+                    ldy0,
+                    0,
+                    None,
+                    compute_type,
+                );
+                if st1 != 0 {
+                    return Err(format!("cublasGemmEx(pair_y0) failed: {st1}"));
                 }
-                ensure_cuda_ctx(api, dev_idx, cu_ctx)?;
-                let mut stream: *mut c_void = core::ptr::null_mut();
-                let st = (api.cu_stream_create)(&mut stream, CU_STREAM_NON_BLOCKING);
-                if st != 0 {
-                    return Err(format!("cuStreamCreate failed: {st}"));
+
+                let st2 = dispatch_gemm(
+                    api,
+                    ctx,
+                    target_stream,
+                    trans_w1,
+                    trans_x,
+                    out_d1,
+                    n_rows,
+                    in_d,
+                    1.0,
+                    w1_ptr,
+                    dt_code,
+                    ldw1,
+                    0,
+                    x_ptr,
+                    dt_code,
+                    ldx,
+                    0,
+                    0.0,
+                    y1_ptr,
+                    dt_code,
+                    ldy1,
+                    0,
+                    None,
+                    compute_type,
+                );
+                if st2 != 0 {
+                    return Err(format!("cublasGemmEx(pair_y1) failed: {st2}"));
                 }
-                let mut handle: *mut c_void = core::ptr::null_mut();
-                let st = (api.blas_create)(&mut handle);
-                if st != 0 {
-                    return Err(format!("cublasCreate_v2 failed: {st}"));
-                }
-                let st = (api.blas_set_stream)(handle, stream);
-                if st != 0 {
-                    return Err(format!("cublasSetStream_v2 failed: {st}"));
-                }
-                let mut ws: u64 = 0;
-                if let Some(set_ws) = api.blas_set_workspace {
-                    if (api.cu_mem_alloc)(&mut ws, WORKSPACE_BYTES) == 0 && ws != 0 {
-                        let _ = set_ws(handle, ws as usize as *mut c_void, WORKSPACE_BYTES);
+
+                if !use_zero_sync {
+                    let st_sync = (api.cu_stream_sync)(target_stream);
+                    if st_sync != 0 && !async_mode {
+                        return Err(format!("cuStreamSynchronize failed: {st_sync}"));
                     }
                 }
-                guard.insert(
-                    dev_idx,
-                    DeviceCtx {
-                        cu_ctx,
-                        handle,
-                        fallback_stream: stream,
-                        active_stream: stream,
-                        _workspace: ws,
-                    },
-                );
             }
-            let ctx = guard.get_mut(&dev_idx).unwrap();
-            ensure_cuda_ctx(api, dev_idx, ctx.cu_ctx)?;
-            let target_stream = if use_zero_sync {
-                cubecl_stream
-            } else {
-                ctx.fallback_stream
-            };
-            if ctx.active_stream != target_stream {
-                if !ctx.active_stream.is_null() {
-                    let _ = (api.cu_stream_sync)(ctx.active_stream);
-                }
-                let st = (api.blas_set_stream)(ctx.handle, target_stream);
-                if st != 0 {
-                    return Err(format!("cublasSetStream_v2 failed: {st}"));
-                }
-                ctx.active_stream = target_stream;
-            }
-
-            let st1 = (api.gemm_ex)(
-                ctx.handle,
-                trans_w0,
-                trans_x,
-                out_d0 as c_int,
-                n_rows as c_int,
-                in_d as c_int,
-                (&alpha as *const f32).cast(),
-                w0_ptr,
-                dt_code,
-                ldw0 as c_int,
-                x_ptr,
-                dt_code,
-                ldx as c_int,
-                (&beta as *const f32).cast(),
-                y0_ptr,
-                dt_code,
-                ldy0 as c_int,
-                compute_type,
-                CUBLAS_GEMM_DEFAULT,
-            );
-            if st1 != 0 {
-                return Err(format!("cublasGemmEx(pair_y0) failed: {st1}"));
-            }
-
-            let st2 = (api.gemm_ex)(
-                ctx.handle,
-                trans_w1,
-                trans_x,
-                out_d1 as c_int,
-                n_rows as c_int,
-                in_d as c_int,
-                (&alpha as *const f32).cast(),
-                w1_ptr,
-                dt_code,
-                ldw1 as c_int,
-                x_ptr,
-                dt_code,
-                ldx as c_int,
-                (&beta as *const f32).cast(),
-                y1_ptr,
-                dt_code,
-                ldy1 as c_int,
-                compute_type,
-                CUBLAS_GEMM_DEFAULT,
-            );
-            if st2 != 0 {
-                return Err(format!("cublasGemmEx(pair_y1) failed: {st2}"));
-            }
-
-            if !use_zero_sync {
-                let st_sync = (api.cu_stream_sync)(target_stream);
-                if st_sync != 0 {
-                    return Err(format!("cuStreamSynchronize failed: {st_sync}"));
-                }
-            }
-        }
-        drop(guard);
-        drop(y1_res);
-        drop(y0_res);
-        drop(w1_res);
-        drop(w0_res);
-        drop(x_res);
-        Ok(())
+            drop(guard);
+            drop(y1_res);
+            drop(y0_res);
+            drop(w1_res);
+            drop(w0_res);
+            drop(x_res);
+            Ok(())
+        })
     }
 
-    /// Paired CUDA 2D linear backward sharing `x`: computes `dx = dy0 @ w0 + dy1 @ w1` (via `beta = 1.0`,
-    /// ZERO extra `dx1` buffer and ZERO `.add()` kernel!), `dw0 = dy0^T @ x`, `dw1 = dy1^T @ x`.
+    /// Paired CUDA 2D linear backward sharing `x`: computes `dx = dy0 @ w0 + dy1 @ w1` (via `beta = 1.0`),
+    /// `dw0 = dy0^T @ x + dw0_beta * dw0`, `dw1 = dy1^T @ x + dw1_beta * dw1` (supports direct FP32 `dw`!).
     #[allow(clippy::too_many_arguments)]
     pub fn exec_linear_bwd_pair_shared_x(
         dev_idx: usize,
@@ -2297,9 +2518,15 @@ mod cuda_blas {
         in_d: usize,
         out_d0: usize,
         out_d1: usize,
+        dw0_beta: f32,
+        dw1_beta: f32,
     ) -> Result<(), String> {
         let api = get_api().ok_or_else(|| "cuBLAS unavailable".to_string())?;
         let dt_code = cuda_dtype(x.dtype).ok_or_else(|| format!("unsupported dtype {:?}", x.dtype))?;
+        let dw0_dt_code =
+            cuda_dtype(dw0_out.dtype).ok_or_else(|| format!("unsupported dw0 dtype {:?}", dw0_out.dtype))?;
+        let dw1_dt_code =
+            cuda_dtype(dw1_out.dtype).ok_or_else(|| format!("unsupported dw1 dtype {:?}", dw1_out.dtype))?;
         let compute_type = if x.dtype == DType::F32 && api.allow_tf32 {
             CUBLAS_COMPUTE_32F_FAST_TF32
         } else {
@@ -2311,223 +2538,181 @@ mod cuda_blas {
         let (x_t, x_trans, ldx_in) = prepare_blas_operand(x, n_rows, in_d);
         let (w0_t, w0_trans, ldw0) = prepare_blas_operand(w0, out_d0, in_d);
         let (w1_t, w1_trans, ldw1) = prepare_blas_operand(w1, out_d1, in_d);
-        let ldx_out = dx_out.meta.strides()[0].max(in_d).max(1);
-        let ldw0_out = dw0_out.meta.strides()[0].max(in_d).max(1);
-        let ldw1_out = dw1_out.meta.strides()[0].max(in_d).max(1);
+        let ldx_out = ld_2d_or_1d(&dx_out, in_d);
+        let ldw0_out = ld_2d_or_1d(&dw0_out, in_d);
+        let ldw1_out = ld_2d_or_1d(&dw1_out, in_d);
 
         let client = x_t.client.clone();
-        let res = client
-            .get_resources::<CudaServer>(vec![
-                dy0_t.handle.clone(),
-                dy1_t.handle.clone(),
-                x_t.handle.clone(),
-                w0_t.handle.clone(),
-                w1_t.handle.clone(),
-                dx_out.handle.clone(),
-                dw0_out.handle.clone(),
-                dw1_out.handle.clone(),
-            ])
-            .map_err(|e| format!("cuda pair_bwd res: {e:?}"))?;
-        let [dy0_res, dy1_res, x_res, w0_res, w1_res, dx_res, dw0_res, dw1_res]: [_; 8] =
-            res.try_into().map_err(|_| "cuda pair_bwd res len".to_string())?;
+        let handles = vec![
+            dy0_t.handle.clone(),
+            dy1_t.handle.clone(),
+            x_t.handle.clone(),
+            w0_t.handle.clone(),
+            w1_t.handle.clone(),
+            dx_out.handle.clone(),
+            dw0_out.handle.clone(),
+            dw1_out.handle.clone(),
+        ];
 
-        let dy0_ptr = dy0_res.resource().ptr as usize as *const c_void;
-        let dy1_ptr = dy1_res.resource().ptr as usize as *const c_void;
-        let x_ptr = x_res.resource().ptr as usize as *const c_void;
-        let w0_ptr = w0_res.resource().ptr as usize as *const c_void;
-        let w1_ptr = w1_res.resource().ptr as usize as *const c_void;
-        let dx_ptr = dx_res.resource().ptr as usize as *mut c_void;
-        let dw0_ptr = dw0_res.resource().ptr as usize as *mut c_void;
-        let dw1_ptr = dw1_res.resource().ptr as usize as *mut c_void;
-        let cubecl_stream = dx_res.resource().stream;
-        let use_zero_sync = !native_blas_force_sync()
-            && !cubecl_stream.is_null()
-            && dw0_res.resource().stream == cubecl_stream
-            && dw1_res.resource().stream == cubecl_stream;
+        run_cuda_res!(client, handles, "pair_bwd", move |res: Vec<_>, async_mode: bool| {
+            let [dy0_res, dy1_res, x_res, w0_res, w1_res, dx_res, dw0_res, dw1_res]: [_; 8] =
+                res.try_into().map_err(|_| "cuda pair_bwd res len".to_string())?;
+            let dy0_ptr = dy0_res.resource().ptr as usize as *const c_void;
+            let dy1_ptr = dy1_res.resource().ptr as usize as *const c_void;
+            let x_ptr = x_res.resource().ptr as usize as *const c_void;
+            let w0_ptr = w0_res.resource().ptr as usize as *const c_void;
+            let w1_ptr = w1_res.resource().ptr as usize as *const c_void;
+            let dx_ptr = dx_res.resource().ptr as usize as *mut c_void;
+            let dw0_ptr = dw0_res.resource().ptr as usize as *mut c_void;
+            let dw1_ptr = dw1_res.resource().ptr as usize as *mut c_void;
+            let cubecl_stream = dx_res.resource().stream;
+            let use_zero_sync = !native_blas_force_sync()
+                && !cubecl_stream.is_null()
+                && dw0_res.resource().stream == cubecl_stream
+                && dw1_res.resource().stream == cubecl_stream;
 
-        if !use_zero_sync {
-            cubecl::future::block_on(client.sync()).map_err(|e| format!("cuda sync: {e:?}"))?;
-        }
+            let mut guard = api.devices.lock().unwrap();
+            unsafe {
+                let (ctx, target_stream) =
+                    get_or_init_ctx(api, &mut guard, dev_idx, cubecl_stream, use_zero_sync)?;
+                let st1 = dispatch_gemm(
+                    api,
+                    ctx,
+                    target_stream,
+                    if w0_trans { CUBLAS_OP_T } else { CUBLAS_OP_N },
+                    if dy0_trans { CUBLAS_OP_T } else { CUBLAS_OP_N },
+                    in_d,
+                    n_rows,
+                    out_d0,
+                    1.0,
+                    w0_ptr,
+                    dt_code,
+                    ldw0,
+                    0,
+                    dy0_ptr,
+                    dt_code,
+                    ldy0,
+                    0,
+                    0.0,
+                    dx_ptr,
+                    dt_code,
+                    ldx_out,
+                    0,
+                    None,
+                    compute_type,
+                );
+                if st1 != 0 {
+                    return Err(format!("cublasGemmEx(pair_dx0) failed: {st1}"));
+                }
 
-        let alpha: f32 = 1.0;
-        let beta0: f32 = 0.0;
-        let beta1: f32 = 1.0;
+                let st2 = dispatch_gemm(
+                    api,
+                    ctx,
+                    target_stream,
+                    if w1_trans { CUBLAS_OP_T } else { CUBLAS_OP_N },
+                    if dy1_trans { CUBLAS_OP_T } else { CUBLAS_OP_N },
+                    in_d,
+                    n_rows,
+                    out_d1,
+                    1.0,
+                    w1_ptr,
+                    dt_code,
+                    ldw1,
+                    0,
+                    dy1_ptr,
+                    dt_code,
+                    ldy1,
+                    0,
+                    1.0,
+                    dx_ptr,
+                    dt_code,
+                    ldx_out,
+                    0,
+                    None,
+                    compute_type,
+                );
+                if st2 != 0 {
+                    return Err(format!("cublasGemmEx(pair_dx1) failed: {st2}"));
+                }
 
-        let mut guard = api.devices.lock().unwrap();
-        unsafe {
-            if !guard.contains_key(&dev_idx) {
-                let mut cu_ctx: *mut c_void = core::ptr::null_mut();
-                let st = (api.cu_primary_ctx_retain)(&mut cu_ctx, dev_idx as c_int);
-                if st != 0 {
-                    return Err(format!("cuDevicePrimaryCtxRetain({dev_idx}) failed: {st}"));
+                let st3 = dispatch_gemm(
+                    api,
+                    ctx,
+                    target_stream,
+                    if x_trans { CUBLAS_OP_T } else { CUBLAS_OP_N },
+                    if !dy0_trans { CUBLAS_OP_T } else { CUBLAS_OP_N },
+                    in_d,
+                    out_d0,
+                    n_rows,
+                    1.0,
+                    x_ptr,
+                    dt_code,
+                    ldx_in,
+                    0,
+                    dy0_ptr,
+                    dt_code,
+                    ldy0,
+                    0,
+                    dw0_beta,
+                    dw0_ptr,
+                    dw0_dt_code,
+                    ldw0_out,
+                    0,
+                    None,
+                    compute_type,
+                );
+                if st3 != 0 {
+                    return Err(format!("cublasGemmEx(pair_dw0) failed: {st3}"));
                 }
-                ensure_cuda_ctx(api, dev_idx, cu_ctx)?;
-                let mut stream: *mut c_void = core::ptr::null_mut();
-                let st = (api.cu_stream_create)(&mut stream, CU_STREAM_NON_BLOCKING);
-                if st != 0 {
-                    return Err(format!("cuStreamCreate failed: {st}"));
+
+                let st4 = dispatch_gemm(
+                    api,
+                    ctx,
+                    target_stream,
+                    if x_trans { CUBLAS_OP_T } else { CUBLAS_OP_N },
+                    if !dy1_trans { CUBLAS_OP_T } else { CUBLAS_OP_N },
+                    in_d,
+                    out_d1,
+                    n_rows,
+                    1.0,
+                    x_ptr,
+                    dt_code,
+                    ldx_in,
+                    0,
+                    dy1_ptr,
+                    dt_code,
+                    ldy1,
+                    0,
+                    dw1_beta,
+                    dw1_ptr,
+                    dw1_dt_code,
+                    ldw1_out,
+                    0,
+                    None,
+                    compute_type,
+                );
+                if st4 != 0 {
+                    return Err(format!("cublasGemmEx(pair_dw1) failed: {st4}"));
                 }
-                let mut handle: *mut c_void = core::ptr::null_mut();
-                let st = (api.blas_create)(&mut handle);
-                if st != 0 {
-                    return Err(format!("cublasCreate_v2 failed: {st}"));
-                }
-                let st = (api.blas_set_stream)(handle, stream);
-                if st != 0 {
-                    return Err(format!("cublasSetStream_v2 failed: {st}"));
-                }
-                let mut ws: u64 = 0;
-                if let Some(set_ws) = api.blas_set_workspace {
-                    if (api.cu_mem_alloc)(&mut ws, WORKSPACE_BYTES) == 0 && ws != 0 {
-                        let _ = set_ws(handle, ws as usize as *mut c_void, WORKSPACE_BYTES);
+
+                if !use_zero_sync {
+                    let st_sync = (api.cu_stream_sync)(target_stream);
+                    if st_sync != 0 && !async_mode {
+                        return Err(format!("cuStreamSynchronize failed: {st_sync}"));
                     }
                 }
-                guard.insert(
-                    dev_idx,
-                    DeviceCtx {
-                        cu_ctx,
-                        handle,
-                        fallback_stream: stream,
-                        active_stream: stream,
-                        _workspace: ws,
-                    },
-                );
             }
-            let ctx = guard.get_mut(&dev_idx).unwrap();
-            ensure_cuda_ctx(api, dev_idx, ctx.cu_ctx)?;
-            let target_stream = if use_zero_sync {
-                cubecl_stream
-            } else {
-                ctx.fallback_stream
-            };
-            if ctx.active_stream != target_stream {
-                if !ctx.active_stream.is_null() {
-                    let _ = (api.cu_stream_sync)(ctx.active_stream);
-                }
-                let st = (api.blas_set_stream)(ctx.handle, target_stream);
-                if st != 0 {
-                    return Err(format!("cublasSetStream_v2 failed: {st}"));
-                }
-                ctx.active_stream = target_stream;
-            }
-
-            let st1 = (api.gemm_ex)(
-                ctx.handle,
-                if w0_trans { CUBLAS_OP_T } else { CUBLAS_OP_N },
-                if dy0_trans { CUBLAS_OP_T } else { CUBLAS_OP_N },
-                in_d as c_int,
-                n_rows as c_int,
-                out_d0 as c_int,
-                (&alpha as *const f32).cast(),
-                w0_ptr,
-                dt_code,
-                ldw0 as c_int,
-                dy0_ptr,
-                dt_code,
-                ldy0 as c_int,
-                (&beta0 as *const f32).cast(),
-                dx_ptr,
-                dt_code,
-                ldx_out as c_int,
-                compute_type,
-                CUBLAS_GEMM_DEFAULT,
-            );
-            if st1 != 0 {
-                return Err(format!("cublasGemmEx(pair_dx0) failed: {st1}"));
-            }
-
-            let st2 = (api.gemm_ex)(
-                ctx.handle,
-                if w1_trans { CUBLAS_OP_T } else { CUBLAS_OP_N },
-                if dy1_trans { CUBLAS_OP_T } else { CUBLAS_OP_N },
-                in_d as c_int,
-                n_rows as c_int,
-                out_d1 as c_int,
-                (&alpha as *const f32).cast(),
-                w1_ptr,
-                dt_code,
-                ldw1 as c_int,
-                dy1_ptr,
-                dt_code,
-                ldy1 as c_int,
-                (&beta1 as *const f32).cast(),
-                dx_ptr,
-                dt_code,
-                ldx_out as c_int,
-                compute_type,
-                CUBLAS_GEMM_DEFAULT,
-            );
-            if st2 != 0 {
-                return Err(format!("cublasGemmEx(pair_dx1) failed: {st2}"));
-            }
-
-            let st3 = (api.gemm_ex)(
-                ctx.handle,
-                if x_trans { CUBLAS_OP_T } else { CUBLAS_OP_N },
-                if !dy0_trans { CUBLAS_OP_T } else { CUBLAS_OP_N },
-                in_d as c_int,
-                out_d0 as c_int,
-                n_rows as c_int,
-                (&alpha as *const f32).cast(),
-                x_ptr,
-                dt_code,
-                ldx_in as c_int,
-                dy0_ptr,
-                dt_code,
-                ldy0 as c_int,
-                (&beta0 as *const f32).cast(),
-                dw0_ptr,
-                dt_code,
-                ldw0_out as c_int,
-                compute_type,
-                CUBLAS_GEMM_DEFAULT,
-            );
-            if st3 != 0 {
-                return Err(format!("cublasGemmEx(pair_dw0) failed: {st3}"));
-            }
-
-            let st4 = (api.gemm_ex)(
-                ctx.handle,
-                if x_trans { CUBLAS_OP_T } else { CUBLAS_OP_N },
-                if !dy1_trans { CUBLAS_OP_T } else { CUBLAS_OP_N },
-                in_d as c_int,
-                out_d1 as c_int,
-                n_rows as c_int,
-                (&alpha as *const f32).cast(),
-                x_ptr,
-                dt_code,
-                ldx_in as c_int,
-                dy1_ptr,
-                dt_code,
-                ldy1 as c_int,
-                (&beta0 as *const f32).cast(),
-                dw1_ptr,
-                dt_code,
-                ldw1_out as c_int,
-                compute_type,
-                CUBLAS_GEMM_DEFAULT,
-            );
-            if st4 != 0 {
-                return Err(format!("cublasGemmEx(pair_dw1) failed: {st4}"));
-            }
-
-            if !use_zero_sync {
-                let st_sync = (api.cu_stream_sync)(target_stream);
-                if st_sync != 0 {
-                    return Err(format!("cuStreamSynchronize failed: {st_sync}"));
-                }
-            }
-        }
-        drop(guard);
-        drop(dw1_res);
-        drop(dw0_res);
-        drop(dx_res);
-        drop(w1_res);
-        drop(w0_res);
-        drop(x_res);
-        drop(dy1_res);
-        drop(dy0_res);
-        Ok(())
+            drop(guard);
+            drop(dw1_res);
+            drop(dw0_res);
+            drop(dx_res);
+            drop(w1_res);
+            drop(w0_res);
+            drop(x_res);
+            drop(dy1_res);
+            drop(dy0_res);
+            Ok(())
+        })
     }
 }
 
@@ -2664,13 +2849,17 @@ pub fn native_blas_diag_summary(backend: &str) -> String {
         let mode = native_blas_mode();
         let sync_mode = if native_blas_force_sync() {
             "legacy-sync"
+        } else if native_blas_async_enabled() {
+            "zero-host-sync-async"
         } else {
             "zero-host-sync"
         };
         let (lib, avail) = if backend.contains("cuda") {
             #[cfg(feature = "cuda")]
             {
-                ("cuBLAS", cuda_blas::is_available())
+                let lt = cuda_blas::is_lt_available();
+                let name = if lt { "cuBLAS+cuBLASLt" } else { "cuBLAS" };
+                (name, cuda_blas::is_available())
             }
             #[cfg(not(feature = "cuda"))]
             {
@@ -2688,7 +2877,8 @@ pub fn native_blas_diag_summary(backend: &str) -> String {
         } else {
             ("none", false)
         };
-        format!("lib={lib} loaded={avail} mode={mode:?} stream={sync_mode}")
+        let direct_dw = native_blas_direct_f32_dw_enabled();
+        format!("lib={lib} loaded={avail} mode={mode:?} stream={sync_mode} direct_fp32_dw={direct_dw}")
     }
     #[cfg(not(any(feature = "rocm", feature = "cuda")))]
     {
@@ -2965,6 +3155,8 @@ pub fn fast_linear_bwd_2d(
                                     n_rows,
                                     in_d,
                                     out_d,
+                                    1.0,
+                                    0.0,
                                 ),
                                 #[cfg(feature = "cuda")]
                                 cubecl::Device::Cuda(cu) => cuda_blas::exec_linear_bwd(
@@ -2977,6 +3169,8 @@ pub fn fast_linear_bwd_2d(
                                     n_rows,
                                     in_d,
                                     out_d,
+                                    1.0,
+                                    0.0,
                                 ),
                                 _ => Err("not a native BLAS device".to_string()),
                             };
@@ -3293,6 +3487,8 @@ pub fn fast_linear_bwd_pair_shared_x(
                                     in_d,
                                     out_d0,
                                     out_d1,
+                                    0.0,
+                                    0.0,
                                 ),
                                 #[cfg(feature = "cuda")]
                                 cubecl::Device::Cuda(cu) => {
@@ -3310,6 +3506,8 @@ pub fn fast_linear_bwd_pair_shared_x(
                                         in_d,
                                         out_d0,
                                         out_d1,
+                                        0.0,
+                                        0.0,
                                     )
                                 }
                                 _ => Err("not a native BLAS device".to_string()),
@@ -3375,6 +3573,462 @@ pub fn fast_linear_bwd_pair_shared_x(
     let (dx0, dw0) = fast_linear_bwd_2d(dy0, x.clone(), w0);
     let (dx1, dw1) = fast_linear_bwd_2d(dy1, x, w1);
     (dx0.add(dx1), dw0, dw1)
+}
+
+#[cfg(any(feature = "rocm", feature = "cuda"))]
+#[inline]
+fn device_supports_dw_dtype(dev: &cubecl::Device, in_dt: DType, dw_dt: DType) -> bool {
+    match dev {
+        #[cfg(feature = "rocm")]
+        cubecl::Device::Hip(_) => {
+            if !hip_blas::is_available() {
+                return false;
+            }
+            dw_dt == in_dt || (dw_dt == DType::F32 && hip_blas::supports_direct_f32_dw(in_dt))
+        }
+        #[cfg(feature = "cuda")]
+        cubecl::Device::Cuda(cu) => {
+            if !cuda_blas::is_available() {
+                return false;
+            }
+            dw_dt == in_dt
+                || (dw_dt == DType::F32 && cuda_blas::supports_direct_f32_dw(cu.index, in_dt))
+        }
+        _ => false,
+    }
+}
+
+/// Direct BLAS 2D Linear Backward + in-place weight-gradient accumulation (`beta = 0.0` on first
+/// touch, `beta = 1.0` when `prev_dw` is `Some`). Supports direct FP32 `dw` accumulation from
+/// `BF16`/`F16` activations (`cType = R_32F`), eliminating temporary `dw` buffers and separate
+/// `add_gpu_grad*` kernels. Returns `Err(prev_dw)` cleanly on Vulkan/Metal/CPU or unsupported shapes.
+#[inline]
+pub fn fast_linear_bwd_2d_accum(
+    dy: BurnTensor<2>,
+    x: BurnTensor<2>,
+    w: BurnTensor<2>,
+    prev_dw: Option<BurnTensor<1>>,
+    dw_dtype: DType,
+    dw_alpha: f32,
+) -> Result<(BurnTensor<2>, BurnTensor<1>), Option<BurnTensor<1>>> {
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
+    {
+        if native_blas_mode() != NativeBlasMode::Off && any_native_blas_loaded() {
+            let [n_rows, out_d] = dy.dims();
+            let [xn, in_d] = x.dims();
+            let [wo, wi] = w.dims();
+            let dt = dy.dtype();
+            let w_numel = out_d * in_d;
+            let min_flops = native_blas_min_flops();
+            let total_flops = 4u64
+                .saturating_mul(n_rows as u64)
+                .saturating_mul(out_d as u64)
+                .saturating_mul(in_d as u64);
+            let prev_ok = prev_dw
+                .as_ref()
+                .is_none_or(|p| p.dims() == [w_numel] && p.dtype() == dw_dtype);
+            if n_rows == xn
+                && out_d == wo
+                && in_d == wi
+                && x.dtype() == dt
+                && w.dtype() == dt
+                && matches!(dt, DType::BF16 | DType::F16 | DType::F32)
+                && matches!(dw_dtype, DType::BF16 | DType::F16 | DType::F32)
+                && prev_ok
+                && n_rows > 0
+                && out_d > 0
+                && in_d > 0
+                && total_flops >= min_flops
+            {
+                let prev_is_cube = prev_dw
+                    .as_ref()
+                    .is_none_or(|p| p.clone().try_into_primitive::<Cube>().is_ok());
+                if prev_is_cube {
+                    if let (Ok(dy_ft), Ok(x_ft), Ok(w_ft)) = (
+                        dy.clone().try_into_primitive::<Cube>(),
+                        x.clone().try_into_primitive::<Cube>(),
+                        w.clone().try_into_primitive::<Cube>(),
+                    ) {
+                        let client = dy_ft.client.clone();
+                        if device_supports_dw_dtype(client.device(), dt, dw_dtype) {
+                            let stream = StreamId::current();
+                            let dy_ir = dy_ft.into_ir();
+                            let x_ir = x_ft.into_ir();
+                            let w_ir = w_ft.into_ir();
+                            let prev_ir = prev_dw.map(|p| {
+                                p.try_into_primitive::<Cube>()
+                                    .expect("verified cube prev_dw")
+                                    .into_ir()
+                            });
+
+                            let dx_ir = TensorIr::uninit(
+                                client.create_empty_handle(),
+                                Shape::new([n_rows, in_d]),
+                                dt,
+                            );
+                            let dw_ir = TensorIr::uninit(
+                                client.create_empty_handle(),
+                                Shape::new([w_numel]),
+                                dw_dtype,
+                            );
+                            let (dx_id, dw_id) = (dx_ir.id, dw_ir.id);
+
+                            let mut in_irs = vec![dy_ir.clone(), x_ir.clone(), w_ir.clone()];
+                            if let Some(ref p_ir) = prev_ir {
+                                in_irs.push(p_ir.clone());
+                            }
+                            let op_ir = OperationIr::Custom(CustomOpIr::new(
+                                if prev_ir.is_some() {
+                                    "cg_native_linear_bwd_2d_accum_add"
+                                } else {
+                                    "cg_native_linear_bwd_2d_accum_new"
+                                },
+                                &in_irs,
+                                &[dx_ir, dw_ir],
+                            ));
+
+                            let mut outputs = client.register(
+                                stream,
+                                op_ir,
+                                OperationFn(move |handles: &mut CubeHandleContainer| {
+                                    let dy_c = handles.get_float_tensor::<CubeBackend>(&dy_ir);
+                                    let x_c = handles.get_float_tensor::<CubeBackend>(&x_ir);
+                                    let w_c = handles.get_float_tensor::<CubeBackend>(&w_ir);
+                                    let c_client = dy_c.client.clone();
+                                    let c_dev = dy_c.device.clone();
+
+                                    let dx_c = empty_device_dtype(
+                                        c_client.clone(),
+                                        c_dev.clone(),
+                                        Shape::new([n_rows, in_d]),
+                                        dt,
+                                    );
+                                    let (dw_c, dw_beta) = match &prev_ir {
+                                        Some(p_ir) => {
+                                            let mut acc = into_contiguous(
+                                                handles.get_float_tensor::<CubeBackend>(p_ir),
+                                            );
+                                            if !acc.can_mut() {
+                                                acc = acc.copy();
+                                            }
+                                            (acc, 1.0_f32)
+                                        }
+                                        None => (
+                                            empty_device_dtype(
+                                                c_client,
+                                                c_dev.clone(),
+                                                Shape::new([w_numel]),
+                                                dw_dtype,
+                                            ),
+                                            0.0_f32,
+                                        ),
+                                    };
+
+                                    let res = match &c_dev {
+                                        #[cfg(feature = "rocm")]
+                                        cubecl::Device::Hip(amd) => hip_blas::exec_linear_bwd(
+                                            amd.index,
+                                            dy_c.clone(),
+                                            x_c.clone(),
+                                            w_c.clone(),
+                                            dx_c.clone(),
+                                            dw_c.clone(),
+                                            n_rows,
+                                            in_d,
+                                            out_d,
+                                            dw_alpha,
+                                            dw_beta,
+                                        ),
+                                        #[cfg(feature = "cuda")]
+                                        cubecl::Device::Cuda(cu) => cuda_blas::exec_linear_bwd(
+                                            cu.index,
+                                            dy_c.clone(),
+                                            x_c.clone(),
+                                            w_c.clone(),
+                                            dx_c.clone(),
+                                            dw_c.clone(),
+                                            n_rows,
+                                            in_d,
+                                            out_d,
+                                            dw_alpha,
+                                            dw_beta,
+                                        ),
+                                        _ => Err("not a native BLAS device".to_string()),
+                                    };
+                                    if let Err(err) = res {
+                                        panic!("direct BLAS linear_bwd_2d_accum failed: {err}");
+                                    }
+                                    handles.register_float_tensor::<CubeBackend>(&dx_id, dx_c);
+                                    handles.register_float_tensor::<CubeBackend>(&dw_id, dw_c);
+                                    Ok(())
+                                }),
+                            );
+                            let dw_t = BurnTensor::<1>::from_primitive::<Cube>(outputs.pop().unwrap());
+                            let dx_t = BurnTensor::<2>::from_primitive::<Cube>(outputs.pop().unwrap());
+                            return Ok((dx_t, dw_t));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(any(feature = "rocm", feature = "cuda")))]
+    let _ = (dy, x, w, dw_dtype, dw_alpha);
+    Err(prev_dw)
+}
+
+/// Direct BLAS Paired 2D Linear Backward sharing `x` + in-place weight-gradient accumulation!
+/// Computes `dx = dy0@w0 + dy1@w1`, `dw0 += dy0^T@x` (in `dw_dtype`), `dw1 += dy1^T@x` (in `dw_dtype`)
+/// in ONE async `CustomOpIr` with ZERO temporary `dw0`/`dw1` buffers and ZERO `add_gpu_grad*` kernels.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[inline]
+pub fn fast_linear_bwd_pair_shared_x_accum(
+    dy0: BurnTensor<2>,
+    dy1: BurnTensor<2>,
+    x: BurnTensor<2>,
+    w0: BurnTensor<2>,
+    w1: BurnTensor<2>,
+    prev_dw0: Option<BurnTensor<1>>,
+    prev_dw1: Option<BurnTensor<1>>,
+    dw_dtype: DType,
+) -> Result<
+    (BurnTensor<2>, BurnTensor<1>, BurnTensor<1>),
+    (Option<BurnTensor<1>>, Option<BurnTensor<1>>),
+> {
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
+    {
+        if native_blas_mode() != NativeBlasMode::Off && any_native_blas_loaded() {
+            let [n_rows, out_d0] = dy0.dims();
+            let [n1, out_d1] = dy1.dims();
+            let [xn, in_d] = x.dims();
+            let [wo0, wi0] = w0.dims();
+            let [wo1, wi1] = w1.dims();
+            let dt = x.dtype();
+            let w0_numel = out_d0 * in_d;
+            let w1_numel = out_d1 * in_d;
+            let p0_ok = prev_dw0
+                .as_ref()
+                .is_none_or(|p| p.dims() == [w0_numel] && p.dtype() == dw_dtype);
+            let p1_ok = prev_dw1
+                .as_ref()
+                .is_none_or(|p| p.dims() == [w1_numel] && p.dtype() == dw_dtype);
+            if n_rows == n1
+                && n_rows == xn
+                && out_d0 == wo0
+                && out_d1 == wo1
+                && in_d == wi0
+                && in_d == wi1
+                && dy0.dtype() == dt
+                && dy1.dtype() == dt
+                && w0.dtype() == dt
+                && w1.dtype() == dt
+                && matches!(dt, DType::BF16 | DType::F16 | DType::F32)
+                && matches!(dw_dtype, DType::BF16 | DType::F16 | DType::F32)
+                && p0_ok
+                && p1_ok
+                && n_rows > 0
+                && in_d > 0
+                && out_d0 > 0
+                && out_d1 > 0
+            {
+                let prevs_cube = prev_dw0
+                    .as_ref()
+                    .is_none_or(|p| p.clone().try_into_primitive::<Cube>().is_ok())
+                    && prev_dw1
+                        .as_ref()
+                        .is_none_or(|p| p.clone().try_into_primitive::<Cube>().is_ok());
+                if prevs_cube {
+                    if let (Ok(dy0_ft), Ok(dy1_ft), Ok(x_ft), Ok(w0_ft), Ok(w1_ft)) = (
+                        dy0.clone().try_into_primitive::<Cube>(),
+                        dy1.clone().try_into_primitive::<Cube>(),
+                        x.clone().try_into_primitive::<Cube>(),
+                        w0.clone().try_into_primitive::<Cube>(),
+                        w1.clone().try_into_primitive::<Cube>(),
+                    ) {
+                        let client = x_ft.client.clone();
+                        if device_supports_dw_dtype(client.device(), dt, dw_dtype) {
+                            let stream = StreamId::current();
+                            let (dy0_ir, dy1_ir, x_ir, w0_ir, w1_ir) = (
+                                dy0_ft.into_ir(),
+                                dy1_ft.into_ir(),
+                                x_ft.into_ir(),
+                                w0_ft.into_ir(),
+                                w1_ft.into_ir(),
+                            );
+                            let prev0_ir = prev_dw0.map(|p| {
+                                p.try_into_primitive::<Cube>()
+                                    .expect("verified cube prev_dw0")
+                                    .into_ir()
+                            });
+                            let prev1_ir = prev_dw1.map(|p| {
+                                p.try_into_primitive::<Cube>()
+                                    .expect("verified cube prev_dw1")
+                                    .into_ir()
+                            });
+
+                            let dx_ir = TensorIr::uninit(
+                                client.create_empty_handle(),
+                                Shape::new([n_rows, in_d]),
+                                dt,
+                            );
+                            let dw0_ir = TensorIr::uninit(
+                                client.create_empty_handle(),
+                                Shape::new([w0_numel]),
+                                dw_dtype,
+                            );
+                            let dw1_ir = TensorIr::uninit(
+                                client.create_empty_handle(),
+                                Shape::new([w1_numel]),
+                                dw_dtype,
+                            );
+                            let (dx_id, dw0_id, dw1_id) = (dx_ir.id, dw0_ir.id, dw1_ir.id);
+
+                            let mut in_irs = vec![
+                                dy0_ir.clone(),
+                                dy1_ir.clone(),
+                                x_ir.clone(),
+                                w0_ir.clone(),
+                                w1_ir.clone(),
+                            ];
+                            if let Some(ref p0) = prev0_ir {
+                                in_irs.push(p0.clone());
+                            }
+                            if let Some(ref p1) = prev1_ir {
+                                in_irs.push(p1.clone());
+                            }
+                            let op_ir = OperationIr::Custom(CustomOpIr::new(
+                                "cg_native_linear_bwd_pair_accum",
+                                &in_irs,
+                                &[dx_ir, dw0_ir, dw1_ir],
+                            ));
+
+                            let mut outputs = client.register(
+                                stream,
+                                op_ir,
+                                OperationFn(move |handles: &mut CubeHandleContainer| {
+                                    let dy0_c = handles.get_float_tensor::<CubeBackend>(&dy0_ir);
+                                    let dy1_c = handles.get_float_tensor::<CubeBackend>(&dy1_ir);
+                                    let x_c = handles.get_float_tensor::<CubeBackend>(&x_ir);
+                                    let w0_c = handles.get_float_tensor::<CubeBackend>(&w0_ir);
+                                    let w1_c = handles.get_float_tensor::<CubeBackend>(&w1_ir);
+                                    let c_client = x_c.client.clone();
+                                    let c_dev = x_c.device.clone();
+
+                                    let dx_c = empty_device_dtype(
+                                        c_client.clone(),
+                                        c_dev.clone(),
+                                        Shape::new([n_rows, in_d]),
+                                        dt,
+                                    );
+                                    let (dw0_c, dw0_beta) = match &prev0_ir {
+                                        Some(p0) => {
+                                            let mut acc = into_contiguous(
+                                                handles.get_float_tensor::<CubeBackend>(p0),
+                                            );
+                                            if !acc.can_mut() {
+                                                acc = acc.copy();
+                                            }
+                                            (acc, 1.0_f32)
+                                        }
+                                        None => (
+                                            empty_device_dtype(
+                                                c_client.clone(),
+                                                c_dev.clone(),
+                                                Shape::new([w0_numel]),
+                                                dw_dtype,
+                                            ),
+                                            0.0_f32,
+                                        ),
+                                    };
+                                    let (dw1_c, dw1_beta) = match &prev1_ir {
+                                        Some(p1) => {
+                                            let mut acc = into_contiguous(
+                                                handles.get_float_tensor::<CubeBackend>(p1),
+                                            );
+                                            if !acc.can_mut() {
+                                                acc = acc.copy();
+                                            }
+                                            (acc, 1.0_f32)
+                                        }
+                                        None => (
+                                            empty_device_dtype(
+                                                c_client,
+                                                c_dev.clone(),
+                                                Shape::new([w1_numel]),
+                                                dw_dtype,
+                                            ),
+                                            0.0_f32,
+                                        ),
+                                    };
+
+                                    let res = match &c_dev {
+                                        #[cfg(feature = "rocm")]
+                                        cubecl::Device::Hip(amd) => {
+                                            hip_blas::exec_linear_bwd_pair_shared_x(
+                                                amd.index,
+                                                dy0_c.clone(),
+                                                dy1_c.clone(),
+                                                x_c.clone(),
+                                                w0_c.clone(),
+                                                w1_c.clone(),
+                                                dx_c.clone(),
+                                                dw0_c.clone(),
+                                                dw1_c.clone(),
+                                                n_rows,
+                                                in_d,
+                                                out_d0,
+                                                out_d1,
+                                                dw0_beta,
+                                                dw1_beta,
+                                            )
+                                        }
+                                        #[cfg(feature = "cuda")]
+                                        cubecl::Device::Cuda(cu) => {
+                                            cuda_blas::exec_linear_bwd_pair_shared_x(
+                                                cu.index,
+                                                dy0_c.clone(),
+                                                dy1_c.clone(),
+                                                x_c.clone(),
+                                                w0_c.clone(),
+                                                w1_c.clone(),
+                                                dx_c.clone(),
+                                                dw0_c.clone(),
+                                                dw1_c.clone(),
+                                                n_rows,
+                                                in_d,
+                                                out_d0,
+                                                out_d1,
+                                                dw0_beta,
+                                                dw1_beta,
+                                            )
+                                        }
+                                        _ => Err("not a native BLAS device".to_string()),
+                                    };
+                                    if let Err(err) = res {
+                                        panic!("direct BLAS linear_bwd_pair_accum failed: {err}");
+                                    }
+                                    handles.register_float_tensor::<CubeBackend>(&dx_id, dx_c);
+                                    handles.register_float_tensor::<CubeBackend>(&dw0_id, dw0_c);
+                                    handles.register_float_tensor::<CubeBackend>(&dw1_id, dw1_c);
+                                    Ok(())
+                                }),
+                            );
+                            let dw1_t =
+                                BurnTensor::<1>::from_primitive::<Cube>(outputs.pop().unwrap());
+                            let dw0_t =
+                                BurnTensor::<1>::from_primitive::<Cube>(outputs.pop().unwrap());
+                            let dx_t =
+                                BurnTensor::<2>::from_primitive::<Cube>(outputs.pop().unwrap());
+                            return Ok((dx_t, dw0_t, dw1_t));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(any(feature = "rocm", feature = "cuda")))]
+    let _ = (dy0, dy1, x, w0, w1, dw_dtype);
+    Err((prev_dw0, prev_dw1))
 }
 
 #[cfg(any(feature = "rocm", feature = "cuda"))]
