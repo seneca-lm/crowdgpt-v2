@@ -15,6 +15,7 @@
 //! 4. `wy_prep_bwd_kernel`: 1-launch fused decay/clamp derivative + reverse cumsum for
 //!    `(d_kk_raw, d_qk_raw, d_lab, d_btb)`.
 
+use crate::kernels::fused_block_ops::empty_packed_dtype;
 use crate::kernels::native_blas::{
     fast_matmul_3d_dn_final_bwd, fast_matmul_3d_dn_out_bwd, fast_matmul_3d_dn_rec_bwd,
     fast_matmul_3d_dn_wy_bwd, fast_matmul_3d_pair_shared_a, fast_matmul_3d_pair_shared_b,
@@ -22,9 +23,7 @@ use crate::kernels::native_blas::{
 };
 use burn::tensor::{DType, Shape, Tensor as BurnTensor};
 use burn_backend::cubecl::dtype_to_storage_type;
-use burn_cubecl::{
-    Cube, CubeBackend, kernel::into_contiguous, ops::numeric::empty_device_dtype,
-};
+use burn_cubecl::{Cube, CubeBackend, kernel::into_contiguous};
 use burn_fusion::{
     FusionBackend, FusionRuntime,
     custom::{HandleContainer, OperationFn},
@@ -146,17 +145,9 @@ fn wy_prep_fwd_kernel<E: Float>(
         meta_out[meta_b + 2usize * meta_s1 + tid] = de_diff.exp();
     }
 
-    // Initialize s_inv = Identity
-    for r in 0..cs {
-        if tid < cs {
-            let val = if r == tid { one } else { zero };
-            s_inv[r * cs + tid] = val;
-        }
-    }
-    sync_cube();
-
     // Forward substitution for inv = (I + L)^{-1} + causal QK decay
-    // Guard exp() strictly to lower triangle (row >= tid) — cuts transcendental exp() calls by 50%!
+    // Guard exp() strictly to lower triangle (row >= tid), 4x-unroll inner k-loop, and write
+    // inv_out directly from registers (drops both initial identity fill and trailing 64-row copy!).
     for row in 0..cs {
         let c_row = s_cum[row];
         let b_row = s_btb[row];
@@ -180,20 +171,34 @@ fn wy_prep_fwd_kernel<E: Float>(
         }
         sync_cube();
 
-        if tid < row {
-            let mut acc = zero - s_lrow[tid];
-            for k in (tid + 1)..row {
-                acc = acc - s_lrow[k] * s_inv[k * cs + tid];
-            }
-            s_inv[row * cs + tid] = acc;
+        if tid < cs {
+            let inv_val = if tid < row {
+                let mut acc = zero - s_lrow[tid];
+                if row > 1usize {
+                    let mut k = tid + 1usize;
+                    while k + 3usize < row {
+                        acc = acc
+                            - s_lrow[k] * s_inv[k * cs + tid]
+                            - s_lrow[k + 1usize] * s_inv[(k + 1usize) * cs + tid]
+                            - s_lrow[k + 2usize] * s_inv[(k + 2usize) * cs + tid]
+                            - s_lrow[k + 3usize] * s_inv[(k + 3usize) * cs + tid];
+                        k += 4usize;
+                    }
+                    while k < row {
+                        acc = acc - s_lrow[k] * s_inv[k * cs + tid];
+                        k += 1usize;
+                    }
+                }
+                s_inv[row * cs + tid] = acc;
+                acc
+            } else if tid == row {
+                one
+            } else {
+                zero
+            };
+            inv_out[inv_b + row * inv_s1 + tid] = E::cast_from(inv_val);
         }
         sync_cube();
-    }
-
-    for wr in 0..cs {
-        if tid < cs {
-            inv_out[inv_b + wr * inv_s1 + tid] = E::cast_from(s_inv[wr * cs + tid]);
-        }
     }
 }
 
@@ -299,35 +304,66 @@ fn dn_scan_fwd_kernel<E: Float>(
 
         for rt in 0..r_tiles {
             let r_base = rt * 32usize;
+            let full_tile = r_base + 32usize <= hd;
             let mut idx = tid;
-            while idx < total_mat {
-                let rr = idx / 32usize;
-                let cc = idx % 32usize;
-                let gr = r_base + cc;
-                let val = if gr < hd {
-                    f32::cast_from(w_all[w_base + rr * w_s2 + gr])
-                } else {
-                    zero
-                };
-                s_mat[idx] = val;
-                idx += 128usize;
+            if full_tile {
+                while idx < total_mat {
+                    let rr = idx / 32usize;
+                    let cc = idx % 32usize;
+                    s_mat[idx] = f32::cast_from(w_all[w_base + rr * w_s2 + r_base + cc]);
+                    idx += 128usize;
+                }
+            } else {
+                while idx < total_mat {
+                    let rr = idx / 32usize;
+                    let cc = idx % 32usize;
+                    let gr = r_base + cc;
+                    let val = if gr < hd {
+                        f32::cast_from(w_all[w_base + rr * w_s2 + gr])
+                    } else {
+                        zero
+                    };
+                    s_mat[idx] = val;
+                    idx += 128usize;
+                }
             }
             sync_cube();
 
             if t_row < cs {
-                for dr in 0..32usize {
-                    let gr = r_base + dr;
-                    if gr < hd {
-                        let wv = s_mat[t_row * 32usize + dr];
-                        let ho = gr * 16usize + c_off;
-                        acc0 = acc0 - wv * s_h[ho + 0];
-                        acc1 = acc1 - wv * s_h[ho + 1];
-                        acc2 = acc2 - wv * s_h[ho + 2];
-                        acc3 = acc3 - wv * s_h[ho + 3];
-                        acc4 = acc4 - wv * s_h[ho + 4];
-                        acc5 = acc5 - wv * s_h[ho + 5];
-                        acc6 = acc6 - wv * s_h[ho + 6];
-                        acc7 = acc7 - wv * s_h[ho + 7];
+                let m_base = t_row * 32usize;
+                if full_tile {
+                    let mut dr = 0usize;
+                    while dr < 32usize {
+                        #[unroll]
+                        for u in 0..4usize {
+                            let wv = s_mat[m_base + dr + u];
+                            let ho = (r_base + dr + u) * 16usize + c_off;
+                            acc0 = acc0 - wv * s_h[ho + 0];
+                            acc1 = acc1 - wv * s_h[ho + 1];
+                            acc2 = acc2 - wv * s_h[ho + 2];
+                            acc3 = acc3 - wv * s_h[ho + 3];
+                            acc4 = acc4 - wv * s_h[ho + 4];
+                            acc5 = acc5 - wv * s_h[ho + 5];
+                            acc6 = acc6 - wv * s_h[ho + 6];
+                            acc7 = acc7 - wv * s_h[ho + 7];
+                        }
+                        dr += 4usize;
+                    }
+                } else {
+                    for dr in 0..32usize {
+                        let gr = r_base + dr;
+                        if gr < hd {
+                            let wv = s_mat[m_base + dr];
+                            let ho = gr * 16usize + c_off;
+                            acc0 = acc0 - wv * s_h[ho + 0];
+                            acc1 = acc1 - wv * s_h[ho + 1];
+                            acc2 = acc2 - wv * s_h[ho + 2];
+                            acc3 = acc3 - wv * s_h[ho + 3];
+                            acc4 = acc4 - wv * s_h[ho + 4];
+                            acc5 = acc5 - wv * s_h[ho + 5];
+                            acc6 = acc6 - wv * s_h[ho + 6];
+                            acc7 = acc7 - wv * s_h[ho + 7];
+                        }
                     }
                 }
             }
@@ -378,7 +414,35 @@ fn dn_scan_fwd_kernel<E: Float>(
             let mut h14 = cd * s_h[so + 14];
             let mut h15 = cd * s_h[so + 15];
 
-            for t in 0..cs {
+            let mut t = 0usize;
+            while t + 3usize < cs {
+                let kv0 = f32::cast_from(kde[kde_base + t * kde_s2 + tid]);
+                let kv1 = f32::cast_from(kde[kde_base + (t + 1usize) * kde_s2 + tid]);
+                let kv2 = f32::cast_from(kde[kde_base + (t + 2usize) * kde_s2 + tid]);
+                let kv3 = f32::cast_from(kde[kde_base + (t + 3usize) * kde_s2 + tid]);
+                let u0 = t * 16usize;
+                let u1 = (t + 1usize) * 16usize;
+                let u2 = (t + 2usize) * 16usize;
+                let u3 = (t + 3usize) * 16usize;
+                h0 = h0 + kv0 * s_uadj[u0 + 0] + kv1 * s_uadj[u1 + 0] + kv2 * s_uadj[u2 + 0] + kv3 * s_uadj[u3 + 0];
+                h1 = h1 + kv0 * s_uadj[u0 + 1] + kv1 * s_uadj[u1 + 1] + kv2 * s_uadj[u2 + 1] + kv3 * s_uadj[u3 + 1];
+                h2 = h2 + kv0 * s_uadj[u0 + 2] + kv1 * s_uadj[u1 + 2] + kv2 * s_uadj[u2 + 2] + kv3 * s_uadj[u3 + 2];
+                h3 = h3 + kv0 * s_uadj[u0 + 3] + kv1 * s_uadj[u1 + 3] + kv2 * s_uadj[u2 + 3] + kv3 * s_uadj[u3 + 3];
+                h4 = h4 + kv0 * s_uadj[u0 + 4] + kv1 * s_uadj[u1 + 4] + kv2 * s_uadj[u2 + 4] + kv3 * s_uadj[u3 + 4];
+                h5 = h5 + kv0 * s_uadj[u0 + 5] + kv1 * s_uadj[u1 + 5] + kv2 * s_uadj[u2 + 5] + kv3 * s_uadj[u3 + 5];
+                h6 = h6 + kv0 * s_uadj[u0 + 6] + kv1 * s_uadj[u1 + 6] + kv2 * s_uadj[u2 + 6] + kv3 * s_uadj[u3 + 6];
+                h7 = h7 + kv0 * s_uadj[u0 + 7] + kv1 * s_uadj[u1 + 7] + kv2 * s_uadj[u2 + 7] + kv3 * s_uadj[u3 + 7];
+                h8 = h8 + kv0 * s_uadj[u0 + 8] + kv1 * s_uadj[u1 + 8] + kv2 * s_uadj[u2 + 8] + kv3 * s_uadj[u3 + 8];
+                h9 = h9 + kv0 * s_uadj[u0 + 9] + kv1 * s_uadj[u1 + 9] + kv2 * s_uadj[u2 + 9] + kv3 * s_uadj[u3 + 9];
+                h10 = h10 + kv0 * s_uadj[u0 + 10] + kv1 * s_uadj[u1 + 10] + kv2 * s_uadj[u2 + 10] + kv3 * s_uadj[u3 + 10];
+                h11 = h11 + kv0 * s_uadj[u0 + 11] + kv1 * s_uadj[u1 + 11] + kv2 * s_uadj[u2 + 11] + kv3 * s_uadj[u3 + 11];
+                h12 = h12 + kv0 * s_uadj[u0 + 12] + kv1 * s_uadj[u1 + 12] + kv2 * s_uadj[u2 + 12] + kv3 * s_uadj[u3 + 12];
+                h13 = h13 + kv0 * s_uadj[u0 + 13] + kv1 * s_uadj[u1 + 13] + kv2 * s_uadj[u2 + 13] + kv3 * s_uadj[u3 + 13];
+                h14 = h14 + kv0 * s_uadj[u0 + 14] + kv1 * s_uadj[u1 + 14] + kv2 * s_uadj[u2 + 14] + kv3 * s_uadj[u3 + 14];
+                h15 = h15 + kv0 * s_uadj[u0 + 15] + kv1 * s_uadj[u1 + 15] + kv2 * s_uadj[u2 + 15] + kv3 * s_uadj[u3 + 15];
+                t += 4usize;
+            }
+            while t < cs {
                 let kv = f32::cast_from(kde[kde_base + t * kde_s2 + tid]);
                 let uo = t * 16usize;
                 h0 = h0 + kv * s_uadj[uo + 0];
@@ -397,6 +461,7 @@ fn dn_scan_fwd_kernel<E: Float>(
                 h13 = h13 + kv * s_uadj[uo + 13];
                 h14 = h14 + kv * s_uadj[uo + 14];
                 h15 = h15 + kv * s_uadj[uo + 15];
+                t += 1usize;
             }
 
             s_h[so + 0] = h0;
@@ -526,35 +591,66 @@ fn dn_scan_bwd_kernel<E: Float>(
 
         for rt in 0..r_tiles {
             let r_base = rt * 32usize;
+            let full_tile = r_base + 32usize <= hd;
             let mut idx = tid;
-            while idx < total_mat {
-                let rr = idx / 32usize;
-                let cc = idx % 32usize;
-                let gr = r_base + cc;
-                let val = if gr < hd {
-                    f32::cast_from(kde[kde_base + rr * kde_s2 + gr])
-                } else {
-                    zero
-                };
-                s_mat[idx] = val;
-                idx += 128usize;
+            if full_tile {
+                while idx < total_mat {
+                    let rr = idx / 32usize;
+                    let cc = idx % 32usize;
+                    s_mat[idx] = f32::cast_from(kde[kde_base + rr * kde_s2 + r_base + cc]);
+                    idx += 128usize;
+                }
+            } else {
+                while idx < total_mat {
+                    let rr = idx / 32usize;
+                    let cc = idx % 32usize;
+                    let gr = r_base + cc;
+                    let val = if gr < hd {
+                        f32::cast_from(kde[kde_base + rr * kde_s2 + gr])
+                    } else {
+                        zero
+                    };
+                    s_mat[idx] = val;
+                    idx += 128usize;
+                }
             }
             sync_cube();
 
             if t_row < cs {
-                for dr in 0..32usize {
-                    let gr = r_base + dr;
-                    if gr < hd {
-                        let kv = s_mat[t_row * 32usize + dr];
-                        let ho = gr * 16usize + c_off;
-                        acc0 = acc0 + kv * s_dh[ho + 0];
-                        acc1 = acc1 + kv * s_dh[ho + 1];
-                        acc2 = acc2 + kv * s_dh[ho + 2];
-                        acc3 = acc3 + kv * s_dh[ho + 3];
-                        acc4 = acc4 + kv * s_dh[ho + 4];
-                        acc5 = acc5 + kv * s_dh[ho + 5];
-                        acc6 = acc6 + kv * s_dh[ho + 6];
-                        acc7 = acc7 + kv * s_dh[ho + 7];
+                let m_base = t_row * 32usize;
+                if full_tile {
+                    let mut dr = 0usize;
+                    while dr < 32usize {
+                        #[unroll]
+                        for u in 0..4usize {
+                            let kv = s_mat[m_base + dr + u];
+                            let ho = (r_base + dr + u) * 16usize + c_off;
+                            acc0 = acc0 + kv * s_dh[ho + 0];
+                            acc1 = acc1 + kv * s_dh[ho + 1];
+                            acc2 = acc2 + kv * s_dh[ho + 2];
+                            acc3 = acc3 + kv * s_dh[ho + 3];
+                            acc4 = acc4 + kv * s_dh[ho + 4];
+                            acc5 = acc5 + kv * s_dh[ho + 5];
+                            acc6 = acc6 + kv * s_dh[ho + 6];
+                            acc7 = acc7 + kv * s_dh[ho + 7];
+                        }
+                        dr += 4usize;
+                    }
+                } else {
+                    for dr in 0..32usize {
+                        let gr = r_base + dr;
+                        if gr < hd {
+                            let kv = s_mat[m_base + dr];
+                            let ho = gr * 16usize + c_off;
+                            acc0 = acc0 + kv * s_dh[ho + 0];
+                            acc1 = acc1 + kv * s_dh[ho + 1];
+                            acc2 = acc2 + kv * s_dh[ho + 2];
+                            acc3 = acc3 + kv * s_dh[ho + 3];
+                            acc4 = acc4 + kv * s_dh[ho + 4];
+                            acc5 = acc5 + kv * s_dh[ho + 5];
+                            acc6 = acc6 + kv * s_dh[ho + 6];
+                            acc7 = acc7 + kv * s_dh[ho + 7];
+                        }
                     }
                 }
             }
@@ -623,7 +719,35 @@ fn dn_scan_bwd_kernel<E: Float>(
             if j0 + 14 < hd { h14 = h14 + f32::cast_from(d_h_from_o[ho + 14]); }
             if j0 + 15 < hd { h15 = h15 + f32::cast_from(d_h_from_o[ho + 15]); }
 
-            for t in 0..cs {
+            let mut t = 0usize;
+            while t + 3usize < cs {
+                let wv0 = f32::cast_from(w_all[w_base + t * w_s2 + tid]);
+                let wv1 = f32::cast_from(w_all[w_base + (t + 1usize) * w_s2 + tid]);
+                let wv2 = f32::cast_from(w_all[w_base + (t + 2usize) * w_s2 + tid]);
+                let wv3 = f32::cast_from(w_all[w_base + (t + 3usize) * w_s2 + tid]);
+                let u0 = t * 16usize;
+                let u1 = (t + 1usize) * 16usize;
+                let u2 = (t + 2usize) * 16usize;
+                let u3 = (t + 3usize) * 16usize;
+                h0 = h0 - wv0 * s_duadj[u0 + 0] - wv1 * s_duadj[u1 + 0] - wv2 * s_duadj[u2 + 0] - wv3 * s_duadj[u3 + 0];
+                h1 = h1 - wv0 * s_duadj[u0 + 1] - wv1 * s_duadj[u1 + 1] - wv2 * s_duadj[u2 + 1] - wv3 * s_duadj[u3 + 1];
+                h2 = h2 - wv0 * s_duadj[u0 + 2] - wv1 * s_duadj[u1 + 2] - wv2 * s_duadj[u2 + 2] - wv3 * s_duadj[u3 + 2];
+                h3 = h3 - wv0 * s_duadj[u0 + 3] - wv1 * s_duadj[u1 + 3] - wv2 * s_duadj[u2 + 3] - wv3 * s_duadj[u3 + 3];
+                h4 = h4 - wv0 * s_duadj[u0 + 4] - wv1 * s_duadj[u1 + 4] - wv2 * s_duadj[u2 + 4] - wv3 * s_duadj[u3 + 4];
+                h5 = h5 - wv0 * s_duadj[u0 + 5] - wv1 * s_duadj[u1 + 5] - wv2 * s_duadj[u2 + 5] - wv3 * s_duadj[u3 + 5];
+                h6 = h6 - wv0 * s_duadj[u0 + 6] - wv1 * s_duadj[u1 + 6] - wv2 * s_duadj[u2 + 6] - wv3 * s_duadj[u3 + 6];
+                h7 = h7 - wv0 * s_duadj[u0 + 7] - wv1 * s_duadj[u1 + 7] - wv2 * s_duadj[u2 + 7] - wv3 * s_duadj[u3 + 7];
+                h8 = h8 - wv0 * s_duadj[u0 + 8] - wv1 * s_duadj[u1 + 8] - wv2 * s_duadj[u2 + 8] - wv3 * s_duadj[u3 + 8];
+                h9 = h9 - wv0 * s_duadj[u0 + 9] - wv1 * s_duadj[u1 + 9] - wv2 * s_duadj[u2 + 9] - wv3 * s_duadj[u3 + 9];
+                h10 = h10 - wv0 * s_duadj[u0 + 10] - wv1 * s_duadj[u1 + 10] - wv2 * s_duadj[u2 + 10] - wv3 * s_duadj[u3 + 10];
+                h11 = h11 - wv0 * s_duadj[u0 + 11] - wv1 * s_duadj[u1 + 11] - wv2 * s_duadj[u2 + 11] - wv3 * s_duadj[u3 + 11];
+                h12 = h12 - wv0 * s_duadj[u0 + 12] - wv1 * s_duadj[u1 + 12] - wv2 * s_duadj[u2 + 12] - wv3 * s_duadj[u3 + 12];
+                h13 = h13 - wv0 * s_duadj[u0 + 13] - wv1 * s_duadj[u1 + 13] - wv2 * s_duadj[u2 + 13] - wv3 * s_duadj[u3 + 13];
+                h14 = h14 - wv0 * s_duadj[u0 + 14] - wv1 * s_duadj[u1 + 14] - wv2 * s_duadj[u2 + 14] - wv3 * s_duadj[u3 + 14];
+                h15 = h15 - wv0 * s_duadj[u0 + 15] - wv1 * s_duadj[u1 + 15] - wv2 * s_duadj[u2 + 15] - wv3 * s_duadj[u3 + 15];
+                t += 4usize;
+            }
+            while t < cs {
                 let wv = f32::cast_from(w_all[w_base + t * w_s2 + tid]);
                 let uo = t * 16usize;
                 h0 = h0 - wv * s_duadj[uo + 0];
@@ -642,6 +766,7 @@ fn dn_scan_bwd_kernel<E: Float>(
                 h13 = h13 - wv * s_duadj[uo + 13];
                 h14 = h14 - wv * s_duadj[uo + 14];
                 h15 = h15 - wv * s_duadj[uo + 15];
+                t += 1usize;
             }
 
             s_dh[so + 0] = h0;
@@ -681,6 +806,7 @@ fn wy_prep_bwd_kernel<E: Float>(
     d_kk_raw: &mut Tensor<E>,    // [bnc, cs, cs]
     d_qk_raw: &mut Tensor<E>,    // [bnc, cs, cs]
     d_vecs_out: &mut Tensor<f32>,// [bnc, 2, cs]
+    inv_scale: f32,
     #[define(E)] _dtype: ElemType,
 ) {
     let b = CUBE_POS_X as usize;
@@ -786,7 +912,7 @@ fn wy_prep_bwd_kernel<E: Float>(
         let dqs = vecs_in[v_b + 6usize * v_s1 + tid];
         let dkde = vecs_in[v_b + 7usize * v_s1 + tid];
 
-        d_vecs_out[o_b + o_s1 + tid] = db_l + dkbs * ae + dvbs;
+        d_vecs_out[o_b + o_s1 + tid] = (db_l + dkbs * ae + dvbs) * inv_scale;
 
         let de_diff = s_cum[cs - 1] - c_row;
         let de_in = if de_diff > c_lo && de_diff < c_hi {
@@ -819,7 +945,7 @@ fn wy_prep_bwd_kernel<E: Float>(
     sync_cube();
 
     if tid < cs {
-        d_vecs_out[o_b + tid] = s_dcum[tid];
+        d_vecs_out[o_b + tid] = s_dcum[tid] * inv_scale;
     }
 }
 
@@ -1193,9 +1319,9 @@ fn dispatch_wy_prep_fwd(
             let c_dev = kk_c.device.clone();
             let dt = kk_c.dtype;
 
-            let inv_c = empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new([bnc, cs, cs]), dt);
-            let qko_c = empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new([bnc, cs, cs]), dt);
-            let meta_c = empty_device_dtype(c_client.clone(), c_dev, Shape::new([bnc, 3, cs]), DType::F32);
+            let inv_c = empty_packed_dtype(c_client.clone(), c_dev.clone(), Shape::new([bnc, cs, cs]), dt);
+            let qko_c = empty_packed_dtype(c_client.clone(), c_dev.clone(), Shape::new([bnc, cs, cs]), dt);
+            let meta_c = empty_packed_dtype(c_client.clone(), c_dev, Shape::new([bnc, 3, cs]), DType::F32);
 
             wy_prep_fwd_kernel::launch(
                 &c_client,
@@ -1282,13 +1408,13 @@ fn dispatch_dn_scan_fwd(
             let c_dev = w_c.device.clone();
             let dt = w_c.dtype;
 
-            let hh_c = empty_device_dtype(
+            let hh_c = empty_packed_dtype(
                 c_client.clone(),
                 c_dev.clone(),
                 Shape::new([bh, n_chunks, hd, hd]),
                 dt,
             );
-            let ua_c = empty_device_dtype(
+            let ua_c = empty_packed_dtype(
                 c_client.clone(),
                 c_dev,
                 Shape::new([bh, n_chunks, cs, hd]),
@@ -1388,13 +1514,13 @@ fn dispatch_dn_scan_bwd(
             let c_dev = w_c.device.clone();
             let dt = w_c.dtype;
 
-            let dhn_c = empty_device_dtype(
+            let dhn_c = empty_packed_dtype(
                 c_client.clone(),
                 c_dev.clone(),
                 Shape::new([bh, n_chunks, hd, hd]),
                 dt,
             );
-            let dua_c = empty_device_dtype(
+            let dua_c = empty_packed_dtype(
                 c_client.clone(),
                 c_dev,
                 Shape::new([bh, n_chunks, cs, hd]),
@@ -1433,6 +1559,7 @@ fn dispatch_wy_prep_bwd(
     d_l_mat: BurnTensor<3>,
     d_qk_causal: BurnTensor<3>,
     vecs_in: BurnTensor<3>,
+    inv_scale: f32,
 ) -> Option<(BurnTensor<3>, BurnTensor<3>, BurnTensor<3>)> {
     let [bnc, cs, _] = kk_raw.dims();
     if cs > MAX_CS {
@@ -1493,9 +1620,9 @@ fn dispatch_wy_prep_bwd(
             let c_dev = kk_c.device.clone();
             let dt = kk_c.dtype;
 
-            let dkk_c = empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new([bnc, cs, cs]), dt);
-            let dqkr_c = empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new([bnc, cs, cs]), dt);
-            let dvecs_c = empty_device_dtype(c_client.clone(), c_dev, Shape::new([bnc, 2, cs]), DType::F32);
+            let dkk_c = empty_packed_dtype(c_client.clone(), c_dev.clone(), Shape::new([bnc, cs, cs]), dt);
+            let dqkr_c = empty_packed_dtype(c_client.clone(), c_dev.clone(), Shape::new([bnc, cs, cs]), dt);
+            let dvecs_c = empty_packed_dtype(c_client.clone(), c_dev, Shape::new([bnc, 2, cs]), DType::F32);
 
             wy_prep_bwd_kernel::launch(
                 &c_client,
@@ -1509,6 +1636,7 @@ fn dispatch_wy_prep_bwd(
                 dkk_c.clone().into_tensor_arg(),
                 dqkr_c.clone().into_tensor_arg(),
                 dvecs_c.clone().into_tensor_arg(),
+                inv_scale,
                 dtype_to_storage_type(dt),
             );
 
@@ -1593,7 +1721,7 @@ fn dispatch_dn_bwd_dots(
             let c_client = q_ct.client.clone();
             let c_dev = q_ct.device.clone();
 
-            let out_c = empty_device_dtype(
+            let out_c = empty_packed_dtype(
                 c_client.clone(),
                 c_dev,
                 Shape::new([bnc, 4, cs]),
@@ -1657,7 +1785,7 @@ fn dispatch_dn_bwd_cd_dot(
             let c_client = h_ct.client.clone();
             let c_dev = h_ct.device.clone();
 
-            let out_c = empty_device_dtype(
+            let out_c = empty_packed_dtype(
                 c_client.clone(),
                 c_dev,
                 Shape::new([bnc, 1, cs]),
@@ -1741,10 +1869,10 @@ fn dispatch_dn_wy_scale_fwd(
             let c_client = k_ct.client.clone();
             let c_dev = k_ct.device.clone();
 
-            let ks_c = empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new([bnc, cs, hd]), dt);
-            let vs_c = empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new([bnc, cs, hd]), dt);
-            let qs_c = empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new([bnc, cs, hd]), dt);
-            let kd_c = empty_device_dtype(c_client.clone(), c_dev, Shape::new([bnc, cs, hd]), dt);
+            let ks_c = empty_packed_dtype(c_client.clone(), c_dev.clone(), Shape::new([bnc, cs, hd]), dt);
+            let vs_c = empty_packed_dtype(c_client.clone(), c_dev.clone(), Shape::new([bnc, cs, hd]), dt);
+            let qs_c = empty_packed_dtype(c_client.clone(), c_dev.clone(), Shape::new([bnc, cs, hd]), dt);
+            let kd_c = empty_packed_dtype(c_client.clone(), c_dev, Shape::new([bnc, cs, hd]), dt);
 
             let d_quads = (hd + 3) / 4;
             let blocks = (bnc * cs * d_quads + 255) / 256;
@@ -1876,9 +2004,9 @@ fn dispatch_dn_bwd_combine_qkv(
             let c_client = dqs_ct.client.clone();
             let c_dev = dqs_ct.device.clone();
 
-            let dq_c = empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new([bnc, cs, hd]), DType::F32);
-            let dk_c = empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new([bnc, cs, hd]), DType::F32);
-            let dv_c = empty_device_dtype(c_client.clone(), c_dev, Shape::new([bnc, cs, hd]), DType::F32);
+            let dq_c = empty_packed_dtype(c_client.clone(), c_dev.clone(), Shape::new([bnc, cs, hd]), DType::F32);
+            let dk_c = empty_packed_dtype(c_client.clone(), c_dev.clone(), Shape::new([bnc, cs, hd]), DType::F32);
+            let dv_c = empty_packed_dtype(c_client.clone(), c_dev, Shape::new([bnc, cs, hd]), DType::F32);
 
             let d_quads = (hd + 3) / 4;
             let blocks = (bnc * cs * d_quads + 255) / 256;
@@ -2068,6 +2196,7 @@ fn cpu_wy_prep_bwd(
     d_qk_causal: BurnTensor<3>,
     vecs_in: BurnTensor<3>,
     compute_dtype: DType,
+    inv_scale: f32,
 ) -> (BurnTensor<3>, BurnTensor<3>, BurnTensor<3>) {
     let [bnc, cs, _] = kk_raw.dims();
     let dev = kk_raw.device();
@@ -2119,7 +2248,7 @@ fn cpu_wy_prep_bwd(
                 d_cum[i] += g_dec;
                 d_cum[j] -= g_dec;
             }
-            d_vecs[ob + cs + i] = db_l + dkbs[i] * a_exp[i] + dvbs[i];
+            d_vecs[ob + cs + i] = (db_l + dkbs[i] * a_exp[i] + dvbs[i]) * inv_scale;
             let de_diff = cum[cs - 1] - cum[i];
             let de_in = if de_diff > -20.0 && de_diff < 20.0 { 1.0_f32 } else { 0.0_f32 };
             let g_de = dkde[i] * decay_end[i] * de_in;
@@ -2131,7 +2260,7 @@ fn cpu_wy_prep_bwd(
         let mut suf = 0.0_f32;
         for i in (0..cs).rev() {
             suf += d_cum[i];
-            d_vecs[ob + i] = suf;
+            d_vecs[ob + i] = suf * inv_scale;
         }
     }
 
@@ -2166,8 +2295,39 @@ fn pad_time_inner(x: BurnTensor<3>, pad: usize) -> BurnTensor<3> {
     BurnTensor::cat(vec![x, z], 1)
 }
 
+/// Returns the effective internal WY/scan compute dtype for DeltaNet.
+/// 7-bit BF16 mantissa perturbs the WY Householder contraction `(I - K^T (I+L)^{-1} K)` over
+/// long sequences (`cs=64`), whereas 10-bit F16 has 8x higher mantissa precision AND executes
+/// all ~20 batched DeltaNet GEMMs on hardware WMMA/Tensor Cores. Set `CG_DN_WY_F32=1` for F32.
+#[inline]
+pub fn deltanet_wy_dtype(compute_dtype: DType) -> DType {
+    if compute_dtype == DType::BF16 {
+        static FORCE_F32: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let force_f32 = *FORCE_F32.get_or_init(|| {
+            matches!(
+                std::env::var("CG_DN_WY_F32").ok().as_deref().map(str::trim),
+                Some("1" | "true" | "TRUE" | "yes" | "on")
+            )
+        });
+        if force_f32 { DType::F32 } else { DType::F16 }
+    } else {
+        compute_dtype
+    }
+}
+
+/// Returns the mathematically exact F16 anti-underflow backward scale factor for DeltaNet.
+#[inline]
+pub fn deltanet_bwd_scale(wy_dtype: DType, loss_scale: f32) -> f32 {
+    if wy_dtype == DType::F16 {
+        (64.0_f32 / loss_scale.max(1.0).sqrt()).clamp(1.0_f32, 64.0_f32)
+    } else {
+        1.0_f32
+    }
+}
+
 /// Fused Chunkwise Gated DeltaNet Forward (NO Burn autodiff!).
-/// Returns `(y [bh, T, H] in f32, optional DeltaNetSaved for backward)`.
+/// Accepts `q, k, v` already in `deltanet_wy_dtype(compute_dtype)` (zero-cast fast path!) or FP32.
+/// Returns `(y [bh, T, H] in wy_dtype, optional DeltaNetSaved for backward)`.
 #[allow(clippy::too_many_arguments)]
 pub fn fused_chunkwise_wy_fwd(
     q: BurnTensor<3>,
@@ -2192,32 +2352,16 @@ pub fn fused_chunkwise_wy_fwd(
     let la_p = pad_time_inner(log_a, pad);
     let bt_p = pad_time_inner(beta, pad);
 
-    let qb_f32 = q_p.reshape([bnc, cs, hd]);
-    let kb_f32 = k_p.reshape([bnc, cs, hd]);
-    let vb_f32 = v_p.reshape([bnc, cs, hd]);
+    let qb_in = q_p.reshape([bnc, cs, hd]);
+    let kb_in = k_p.reshape([bnc, cs, hd]);
+    let vb_in = v_p.reshape([bnc, cs, hd]);
     let lab = cast_to(la_p.reshape([bnc, cs]), DType::F32);
     let btb = cast_to(bt_p.reshape([bnc, cs]), DType::F32);
 
-    // 7-bit BF16 mantissa perturbs the WY Householder contraction (I - K^T (I+L)^{-1} K) over
-    // long sequences (cs=64, 32+ chunks -> NaN), whereas 10-bit F16 has 8x higher mantissa
-    // precision AND executes all ~20 batched DeltaNet GEMMs on hardware WMMA/Tensor Cores!
-    // Set `CG_DN_WY_F32=1` to force FP32 WY/scan fallback.
-    let wy_dtype = if compute_dtype == DType::BF16 {
-        static FORCE_F32: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let force_f32 = *FORCE_F32.get_or_init(|| {
-            matches!(
-                std::env::var("CG_DN_WY_F32").ok().as_deref().map(str::trim),
-                Some("1" | "true" | "TRUE" | "yes" | "on")
-            )
-        });
-        if force_f32 { DType::F32 } else { DType::F16 }
-    } else {
-        compute_dtype
-    };
-
-    let qb_c = cast_to(qb_f32.clone(), wy_dtype);
-    let kb_c = cast_to(kb_f32.clone(), wy_dtype);
-    let vb_c = cast_to(vb_f32.clone(), wy_dtype);
+    let wy_dtype = deltanet_wy_dtype(compute_dtype);
+    let qb_c = cast_to(qb_in, wy_dtype);
+    let kb_c = cast_to(kb_in, wy_dtype);
+    let vb_c = cast_to(vb_in, wy_dtype);
 
     // 1. Batched Tensor-Core GEMMs for intra-chunk K@K^T and Q@K^T (1 op, shared K^T!)
     let (kk_raw, qk_raw) = fast_matmul_3d_pair_shared_b(kb_c.clone(), qb_c.clone(), kb_c.clone(), true);
@@ -2256,6 +2400,9 @@ pub fn fused_chunkwise_wy_fwd(
         btb.clone(),
     )
     .unwrap_or_else(|| {
+        let qb_f32 = cast_to(qb_c.clone(), DType::F32);
+        let kb_f32 = cast_to(kb_c.clone(), DType::F32);
+        let vb_f32 = cast_to(vb_c.clone(), DType::F32);
         let a_exp_3 = a_exp.clone().reshape([bnc, cs, 1]);
         let btb_3 = btb.clone().reshape([bnc, cs, 1]);
         let de_3 = decay_end.clone().reshape([bnc, cs, 1]);
@@ -2350,6 +2497,29 @@ pub fn fused_chunkwise_wy_bwd(
     BurnTensor<3>,
     BurnTensor<3>,
 ) {
+    let dn_scale = deltanet_bwd_scale(saved.compute_dtype, loss_scale);
+    let dy_scaled = if dn_scale != 1.0 {
+        d_y.mul_scalar(dn_scale)
+    } else {
+        d_y
+    };
+    let d_y_e = cast_to(dy_scaled, saved.compute_dtype);
+    fused_chunkwise_wy_bwd_prescaled(d_y_e, saved, dn_scale)
+}
+
+/// Zero-cast / zero-scale DeltaNet Backward accepting `d_y_scaled_e [bh, T, H]` already multiplied
+/// by `applied_scale` and cast to `saved.compute_dtype` inside `fused_dn_out_bwd`.
+pub fn fused_chunkwise_wy_bwd_prescaled(
+    d_y_scaled_e: BurnTensor<3>,
+    saved: DeltaNetSaved,
+    applied_scale: f32,
+) -> (
+    BurnTensor<3>,
+    BurnTensor<3>,
+    BurnTensor<3>,
+    BurnTensor<3>,
+    BurnTensor<3>,
+) {
     let t = saved.orig_t;
     let cs = saved.cs;
     let bh = saved.bh;
@@ -2359,22 +2529,9 @@ pub fn fused_chunkwise_wy_bwd(
     let t_pad = n_chunks * cs;
     let pad = t_pad - t;
     let dt = saved.compute_dtype;
+    let dn_scale = applied_scale;
 
-    // Because DeltaNet backward is strictly linear in `d_y`, lifting `d_y` by `dn_scale`
-    // before F16 GEMMs and dividing all 5 outputs by `dn_scale` is mathematically exact while
-    // keeping F16 backward gradients completely immune to subnormal underflow!
-    let dn_scale = if dt == DType::F16 {
-        (64.0_f32 / loss_scale.max(1.0).sqrt()).clamp(1.0_f32, 64.0_f32)
-    } else {
-        1.0_f32
-    };
-
-    let dy_scaled = if dn_scale != 1.0 {
-        d_y.mul_scalar(dn_scale)
-    } else {
-        d_y
-    };
-    let dy_p = pad_time_inner(dy_scaled, pad);
+    let dy_p = pad_time_inner(d_y_scaled_e, pad);
     let d_o = cast_to(dy_p.reshape([bnc, cs, hd]), dt);
 
     // 1. Output GEMM backward (all 4 batched Tensor-Core GEMMs in ONE op, sharing `d_o`!)
@@ -2484,12 +2641,14 @@ pub fn fused_chunkwise_wy_bwd(
         1,
     );
 
+    let inv_scale = 1.0_f32 / dn_scale;
     let (d_kk_sym, d_qk_raw, d_vecs_out) = dispatch_wy_prep_bwd(
         saved.kk_raw.clone(),
         saved.qk_raw.clone(),
         d_l_pos.clone(),
         d_qk_causal.clone(),
         vecs_in.clone(),
+        inv_scale,
     )
     .unwrap_or_else(|| {
         cpu_wy_prep_bwd(
@@ -2499,6 +2658,7 @@ pub fn fused_chunkwise_wy_bwd(
             d_qk_causal,
             vecs_in,
             dt,
+            inv_scale,
         )
     });
 
@@ -2507,7 +2667,6 @@ pub fn fused_chunkwise_wy_bwd(
     let (dq_from_qk_e, dk_from_kk_e, dk_from_qk_e) =
         fast_matmul_3d_dn_final_bwd(d_qk_raw, d_kk_sym, saved.kb_c.clone(), saved.qb_c.clone());
 
-    let inv_scale = 1.0_f32 / dn_scale;
     let (d_qb, d_kb, d_vb) = dispatch_dn_bwd_combine_qkv(
         d_qs.clone(),
         dq_from_qk_e.clone(),
@@ -2551,20 +2710,12 @@ pub fn fused_chunkwise_wy_bwd(
     let unpad = |x: BurnTensor<3>| -> BurnTensor<3> {
         if pad > 0 { x.narrow(1, 0, t) } else { x }
     };
-    let unpad_unscale = |x: BurnTensor<3>| -> BurnTensor<3> {
-        let u = unpad(x);
-        if dn_scale != 1.0 {
-            u.mul_scalar(inv_scale)
-        } else {
-            u
-        }
-    };
 
     (
         unpad(d_qb.reshape([bh, t_pad, hd])),
         unpad(d_kb.reshape([bh, t_pad, hd])),
         unpad(d_vb.reshape([bh, t_pad, hd])),
-        unpad_unscale(d_lab),
-        unpad_unscale(d_btb),
+        unpad(d_lab),
+        unpad(d_btb),
     )
 }

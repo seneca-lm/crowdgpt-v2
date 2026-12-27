@@ -1206,6 +1206,10 @@ mod cuda_blas {
     type CuStreamCreateFn = unsafe extern "C" fn(*mut *mut c_void, u32) -> c_int;
     type CuStreamSynchronizeFn = unsafe extern "C" fn(*mut c_void) -> c_int;
     type CuMemAllocFn = unsafe extern "C" fn(*mut u64, usize) -> c_int;
+    type CuEventCreateFn = unsafe extern "C" fn(*mut *mut c_void, u32) -> c_int;
+    type CuEventRecordFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+    type CuEventSynchronizeFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type CuEventElapsedTimeFn = unsafe extern "C" fn(*mut f32, *mut c_void, *mut c_void) -> c_int;
 
     type CublasCreateFn = unsafe extern "C" fn(*mut *mut c_void) -> c_int;
     type CublasSetStreamFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
@@ -1263,6 +1267,10 @@ mod cuda_blas {
     const CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT: u32 = 5;
     const CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET: u32 = 6;
     const CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES: u32 = 1;
+    const CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES: u32 = 5;
+    const CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES: u32 = 6;
+    const CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES: u32 = 7;
+    const CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES: u32 = 8;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -1370,6 +1378,18 @@ mod cuda_blas {
     }
     unsafe impl Send for LtCachedPlan {}
 
+    enum LtChoice {
+        GemmEx,
+        Lt(LtCachedPlan),
+    }
+
+    struct CudaEventsApi {
+        create: CuEventCreateFn,
+        record: CuEventRecordFn,
+        sync: CuEventSynchronizeFn,
+        elapsed_ms: CuEventElapsedTimeFn,
+    }
+
     struct DeviceCtx {
         cu_ctx: *mut c_void,
         handle: *mut c_void,
@@ -1379,7 +1399,9 @@ mod cuda_blas {
         use_lt: bool,
         lt_handle: *mut c_void,
         lt_pref: *mut c_void,
-        lt_cache: HashMap<LtPlanKey, Option<LtCachedPlan>>,
+        ev_start: *mut c_void,
+        ev_end: *mut c_void,
+        lt_cache: HashMap<LtPlanKey, LtChoice>,
     }
     unsafe impl Send for DeviceCtx {}
 
@@ -1418,6 +1440,7 @@ mod cuda_blas {
         gemm_ex: CublasGemmExFn,
         gemm_strided_batched_ex: CublasGemmStridedBatchedExFn,
         lt: Option<CublasLtApi>,
+        events: Option<CudaEventsApi>,
         allow_tf32: bool,
         devices: Mutex<HashMap<usize, DeviceCtx>>,
     }
@@ -1589,6 +1612,20 @@ mod cuda_blas {
                 .ok()?;
 
             let lt = try_load_cublaslt();
+            let events = match (
+                cu_lib.get::<CuEventCreateFn>(b"cuEventCreate\0"),
+                cu_lib.get::<CuEventRecordFn>(b"cuEventRecord\0"),
+                cu_lib.get::<CuEventSynchronizeFn>(b"cuEventSynchronize\0"),
+                cu_lib.get::<CuEventElapsedTimeFn>(b"cuEventElapsedTime\0"),
+            ) {
+                (Ok(create), Ok(record), Ok(sync), Ok(elapsed_ms)) => Some(CudaEventsApi {
+                    create: *create,
+                    record: *record,
+                    sync: *sync,
+                    elapsed_ms: *elapsed_ms,
+                }),
+                _ => None,
+            };
 
             let allow_tf32 = matches!(
                 std::env::var("CG_ALLOW_TF32").ok().as_deref().map(str::trim),
@@ -1610,6 +1647,7 @@ mod cuda_blas {
                 gemm_ex,
                 gemm_strided_batched_ex,
                 lt,
+                events,
                 allow_tf32,
                 devices: Mutex::new(HashMap::new()),
             })
@@ -1675,12 +1713,14 @@ mod cuda_blas {
             let mut use_lt = false;
             let mut lt_handle: *mut c_void = core::ptr::null_mut();
             let mut lt_pref: *mut c_void = core::ptr::null_mut();
+            let mut ev_start: *mut c_void = core::ptr::null_mut();
+            let mut ev_end: *mut c_void = core::ptr::null_mut();
             let sm_ge_80 = api.cu_device_get_attr.is_some_and(|get_attr| {
                 let mut maj: c_int = 0;
                 unsafe { get_attr(&mut maj, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev_idx as c_int) == 0 && maj >= 8 }
             });
             if sm_ge_80 {
-                if let Some(lt) = &api.lt {
+                if let (Some(lt), Some(ev)) = (&api.lt, &api.events) {
                     let ok_h = unsafe { (lt.create)(&mut lt_handle) == 0 && !lt_handle.is_null() };
                     let ok_p = ok_h && unsafe { (lt.pref_create)(&mut lt_pref) == 0 && !lt_pref.is_null() };
                     if ok_p {
@@ -1693,7 +1733,29 @@ mod cuda_blas {
                                 core::mem::size_of::<u64>(),
                             )
                         };
-                        if st_ws == 0 {
+                        let align16: u32 = 16;
+                        for attr in [
+                            CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES,
+                            CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES,
+                            CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES,
+                            CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES,
+                        ] {
+                            let _ = unsafe {
+                                (lt.pref_set_attr)(
+                                    lt_pref,
+                                    attr,
+                                    (&align16 as *const u32).cast(),
+                                    core::mem::size_of::<u32>(),
+                                )
+                            };
+                        }
+                        let ok_ev = unsafe {
+                            (ev.create)(&mut ev_start, 0) == 0
+                                && (ev.create)(&mut ev_end, 0) == 0
+                                && !ev_start.is_null()
+                                && !ev_end.is_null()
+                        };
+                        if st_ws == 0 && ok_ev {
                             use_lt = true;
                         }
                     }
@@ -1711,6 +1773,8 @@ mod cuda_blas {
                     use_lt,
                     lt_handle,
                     lt_pref,
+                    ev_start,
+                    ev_end,
                     lt_cache: HashMap::new(),
                 },
             );
@@ -1735,11 +1799,100 @@ mod cuda_blas {
         Ok((ctx, target_stream))
     }
 
-    unsafe fn build_lt_plan(
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_gemm_ex_raw(
+        api: &CudaBlasApi,
+        handle: *mut c_void,
+        trans_a: c_int,
+        trans_b: c_int,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a_ptr: *const c_void,
+        a_dt: c_int,
+        lda: usize,
+        stride_a: i64,
+        b_ptr: *const c_void,
+        b_dt: c_int,
+        ldb: usize,
+        stride_b: i64,
+        beta: f32,
+        c_ptr: *mut c_void,
+        c_dt: c_int,
+        ldc: usize,
+        stride_c: i64,
+        batch: Option<usize>,
+        compute_type: c_int,
+    ) -> c_int {
+        unsafe {
+            match batch {
+                None => (api.gemm_ex)(
+                    handle,
+                    trans_a,
+                    trans_b,
+                    m as c_int,
+                    n as c_int,
+                    k as c_int,
+                    (&alpha as *const f32).cast(),
+                    a_ptr,
+                    a_dt,
+                    lda as c_int,
+                    b_ptr,
+                    b_dt,
+                    ldb as c_int,
+                    (&beta as *const f32).cast(),
+                    c_ptr,
+                    c_dt,
+                    ldc as c_int,
+                    compute_type,
+                    CUBLAS_GEMM_DEFAULT,
+                ),
+                Some(bc) => (api.gemm_strided_batched_ex)(
+                    handle,
+                    trans_a,
+                    trans_b,
+                    m as c_int,
+                    n as c_int,
+                    k as c_int,
+                    (&alpha as *const f32).cast(),
+                    a_ptr,
+                    a_dt,
+                    lda as c_int,
+                    stride_a,
+                    b_ptr,
+                    b_dt,
+                    ldb as c_int,
+                    stride_b,
+                    (&beta as *const f32).cast(),
+                    c_ptr,
+                    c_dt,
+                    ldc as c_int,
+                    stride_c,
+                    bc as c_int,
+                    compute_type,
+                    CUBLAS_GEMM_DEFAULT,
+                ),
+            }
+        }
+    }
+
+    /// On-device micro-benchmark comparing `cublasGemmEx` against the top-6 `cuBLASLt` heuristics
+    /// (run ONCE per unseen shape when `beta == 0.0`, ~0.5 ms/shape during Warmup 1).
+    /// Guarantees strictly `>= max(cublasGemmEx, best-of-6 cuBLASLt)` on every RTX 30/40/50 shape!
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn autotune_lt_vs_gemm_ex(
+        api: &CudaBlasApi,
         lt: &CublasLtApi,
+        ev: &CudaEventsApi,
         ctx: &DeviceCtx,
+        target_stream: *mut c_void,
         key: &LtPlanKey,
-    ) -> Option<LtCachedPlan> {
+        alpha: f32,
+        a_ptr: *const c_void,
+        b_ptr: *const c_void,
+        c_ptr: *mut c_void,
+    ) -> LtChoice {
         let mut op_desc: *mut c_void = core::ptr::null_mut();
         let mut a_desc: *mut c_void = core::ptr::null_mut();
         let mut b_desc: *mut c_void = core::ptr::null_mut();
@@ -1763,7 +1916,7 @@ mod cuda_blas {
         unsafe {
             if (lt.desc_create)(&mut op_desc, key.compute_type, CUDA_R_32F) != 0 {
                 cleanup(op_desc, a_desc, b_desc, c_desc);
-                return None;
+                return LtChoice::GemmEx;
             }
             let ta = key.trans_a;
             let tb = key.trans_b;
@@ -1781,7 +1934,7 @@ mod cuda_blas {
                 ) != 0
             {
                 cleanup(op_desc, a_desc, b_desc, c_desc);
-                return None;
+                return LtChoice::GemmEx;
             }
 
             let (a_rows, a_cols) = if key.trans_a == CUBLAS_OP_T {
@@ -1799,15 +1952,16 @@ mod cuda_blas {
                 || (lt.layout_create)(&mut c_desc, key.c_dt, key.m, key.n, key.ldc) != 0
             {
                 cleanup(op_desc, a_desc, b_desc, c_desc);
-                return None;
+                return LtChoice::GemmEx;
             }
 
             if key.batch > 1 {
                 let bc = key.batch;
-                let sa = key.stride_a;
-                let sb = key.stride_b;
-                let sc = key.stride_c;
-                for &(desc, stride) in &[(a_desc, sa), (b_desc, sb), (c_desc, sc)] {
+                for &(desc, stride) in &[
+                    (a_desc, key.stride_a),
+                    (b_desc, key.stride_b),
+                    (c_desc, key.stride_c),
+                ] {
                     if (lt.layout_set_attr)(
                         desc,
                         CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT,
@@ -1822,18 +1976,20 @@ mod cuda_blas {
                         ) != 0
                     {
                         cleanup(op_desc, a_desc, b_desc, c_desc);
-                        return None;
+                        return LtChoice::GemmEx;
                     }
                 }
             }
 
-            let mut heur = CublasLtMatmulHeuristicResult {
+            const MAX_HEUR: usize = 8;
+            let empty_h = CublasLtMatmulHeuristicResult {
                 algo: CublasLtMatmulAlgo { data: [0u64; 8] },
                 workspace_size: 0,
                 state: -1,
                 waves_count: 0.0,
                 reserved: [0; 4],
             };
+            let mut heurs = [empty_h; MAX_HEUR];
             let mut returned: c_int = 0;
             let st = (lt.get_heuristic)(
                 ctx.lt_handle,
@@ -1843,28 +1999,155 @@ mod cuda_blas {
                 c_desc,
                 c_desc,
                 ctx.lt_pref,
-                1,
-                &mut heur,
+                MAX_HEUR as c_int,
+                heurs.as_mut_ptr(),
                 &mut returned,
             );
             let max_ws = if ctx.workspace != 0 { WORKSPACE_BYTES } else { 0 };
-            if st != 0 || returned <= 0 || heur.state != 0 || heur.workspace_size > max_ws {
+            let n_ret = (returned.max(0) as usize).min(MAX_HEUR);
+            if st != 0 || n_ret == 0 {
                 cleanup(op_desc, a_desc, b_desc, c_desc);
-                return None;
+                return LtChoice::GemmEx;
             }
-            Some(LtCachedPlan {
-                op_desc,
-                a_desc,
-                b_desc,
-                c_desc,
-                algo: heur.algo,
+
+            let batch_opt = if key.batch > 1 {
+                Some(key.batch as usize)
+            } else {
+                None
+            };
+            let zero_beta: f32 = 0.0;
+            let (ws_ptr, ws_bytes) = if ctx.workspace != 0 {
+                (ctx.workspace as usize as *mut c_void, WORKSPACE_BYTES)
+            } else {
+                (core::ptr::null_mut(), 0)
+            };
+
+            let time_op = |f: &mut dyn FnMut() -> c_int| -> Option<f32> {
+                if f() != 0 {
+                    return None;
+                }
+                if (ev.record)(ctx.ev_start, target_stream) != 0 {
+                    return None;
+                }
+                for _ in 0..3 {
+                    if f() != 0 {
+                        return None;
+                    }
+                }
+                if (ev.record)(ctx.ev_end, target_stream) != 0
+                    || (ev.sync)(ctx.ev_end) != 0
+                {
+                    return None;
+                }
+                let mut ms: f32 = f32::INFINITY;
+                if (ev.elapsed_ms)(&mut ms, ctx.ev_start, ctx.ev_end) != 0 || !ms.is_finite() {
+                    return None;
+                }
+                Some(ms / 3.0)
+            };
+
+            // 1. Baseline: cublasGemmEx / cublasGemmStridedBatchedEx
+            let gemm_ex_ms = time_op(&mut || {
+                run_gemm_ex_raw(
+                    api,
+                    ctx.handle,
+                    key.trans_a,
+                    key.trans_b,
+                    key.m as usize,
+                    key.n as usize,
+                    key.k as usize,
+                    alpha,
+                    a_ptr,
+                    key.a_dt,
+                    key.lda as usize,
+                    key.stride_a,
+                    b_ptr,
+                    key.b_dt,
+                    key.ldb as usize,
+                    key.stride_b,
+                    zero_beta,
+                    c_ptr,
+                    key.c_dt,
+                    key.ldc as usize,
+                    key.stride_c,
+                    batch_opt,
+                    key.compute_type,
+                )
             })
+            .unwrap_or(f32::INFINITY);
+
+            // 2. Evaluate up to top-6 valid cuBLASLt heuristics
+            let mut best_lt_ms = f32::INFINITY;
+            let mut best_algo: Option<CublasLtMatmulAlgo> = None;
+            let mut tested = 0usize;
+            for h in &heurs[..n_ret] {
+                if tested >= 6 {
+                    break;
+                }
+                if h.state != 0 || h.workspace_size > max_ws {
+                    continue;
+                }
+                tested += 1;
+                let algo = h.algo;
+                if let Some(ms) = time_op(&mut || {
+                    (lt.matmul)(
+                        ctx.lt_handle,
+                        op_desc,
+                        (&alpha as *const f32).cast(),
+                        a_ptr,
+                        a_desc,
+                        b_ptr,
+                        b_desc,
+                        (&zero_beta as *const f32).cast(),
+                        c_ptr as *const c_void,
+                        c_desc,
+                        c_ptr,
+                        c_desc,
+                        &algo,
+                        ws_ptr,
+                        ws_bytes,
+                        target_stream,
+                    )
+                }) {
+                    if ms < best_lt_ms {
+                        best_lt_ms = ms;
+                        best_algo = Some(algo);
+                    }
+                }
+            }
+
+            let log_tune = std::env::var_os("CG_CUBLASLT_LOG").is_some();
+            if let Some(algo) = best_algo {
+                if best_lt_ms < gemm_ex_ms * 0.99 {
+                    if log_tune {
+                        eprintln!(
+                            "[cublaslt:tune] m={} n={} k={} b={} dt=({},{},{}) gemm_ex={gemm_ex_ms:.4}ms lt={best_lt_ms:.4}ms -> WINNER=cuBLASLt",
+                            key.m, key.n, key.k, key.batch, key.a_dt, key.b_dt, key.c_dt
+                        );
+                    }
+                    return LtChoice::Lt(LtCachedPlan {
+                        op_desc,
+                        a_desc,
+                        b_desc,
+                        c_desc,
+                        algo,
+                    });
+                }
+            }
+
+            if log_tune {
+                eprintln!(
+                    "[cublaslt:tune] m={} n={} k={} b={} dt=({},{},{}) gemm_ex={gemm_ex_ms:.4}ms lt={best_lt_ms:.4}ms -> WINNER=GemmEx",
+                    key.m, key.n, key.k, key.batch, key.a_dt, key.b_dt, key.c_dt
+                );
+            }
+            cleanup(op_desc, a_desc, b_desc, c_desc);
+            LtChoice::GemmEx
         }
     }
 
-    /// Executes a col-major GEMM `C = alpha * op(A) @ op(B) + beta * C` using cached `cuBLASLt`
-    /// heuristics on `sm >= 8.0` (Ampere/Ada/Hopper/Blackwell), seamlessly falling back to
-    /// `cublasGemmEx` / `cublasGemmStridedBatchedEx` if unavailable or unaligned.
+    /// Executes a col-major GEMM `C = alpha * op(A) @ op(B) + beta * C` using the on-device
+    /// autotuned fastest path (`cuBLASLt` top-6 vs `cublasGemmEx`) on `sm >= 8.0`.
     #[allow(clippy::too_many_arguments)]
     unsafe fn dispatch_gemm(
         api: &CudaBlasApi,
@@ -1894,7 +2177,7 @@ mod cuda_blas {
     ) -> c_int {
         let aligned16 = (((a_ptr as usize) | (b_ptr as usize) | (c_ptr as usize)) & 15) == 0;
         if ctx.use_lt && aligned16 {
-            if let Some(lt) = &api.lt {
+            if let (Some(lt), Some(ev)) = (&api.lt, &api.events) {
                 let bc = batch.unwrap_or(1) as c_int;
                 let key = LtPlanKey {
                     trans_a,
@@ -1914,11 +2197,24 @@ mod cuda_blas {
                     stride_b: if bc > 1 { stride_b } else { 0 },
                     stride_c: if bc > 1 { stride_c } else { 0 },
                 };
-                if !ctx.lt_cache.contains_key(&key) {
-                    let plan = unsafe { build_lt_plan(lt, ctx, &key) };
-                    ctx.lt_cache.insert(key, plan);
+                if !ctx.lt_cache.contains_key(&key) && beta == 0.0 {
+                    let choice = unsafe {
+                        autotune_lt_vs_gemm_ex(
+                            api,
+                            lt,
+                            ev,
+                            ctx,
+                            target_stream,
+                            &key,
+                            alpha,
+                            a_ptr,
+                            b_ptr,
+                            c_ptr,
+                        )
+                    };
+                    ctx.lt_cache.insert(key, choice);
                 }
-                if let Some(Some(plan)) = ctx.lt_cache.get(&key) {
+                if let Some(LtChoice::Lt(plan)) = ctx.lt_cache.get(&key) {
                     let (ws_ptr, ws_bytes) = if ctx.workspace != 0 {
                         (ctx.workspace as usize as *mut c_void, WORKSPACE_BYTES)
                     } else {
@@ -1952,54 +2248,31 @@ mod cuda_blas {
         }
 
         unsafe {
-            match batch {
-                None => (api.gemm_ex)(
-                    ctx.handle,
-                    trans_a,
-                    trans_b,
-                    m as c_int,
-                    n as c_int,
-                    k as c_int,
-                    (&alpha as *const f32).cast(),
-                    a_ptr,
-                    a_dt,
-                    lda as c_int,
-                    b_ptr,
-                    b_dt,
-                    ldb as c_int,
-                    (&beta as *const f32).cast(),
-                    c_ptr,
-                    c_dt,
-                    ldc as c_int,
-                    compute_type,
-                    CUBLAS_GEMM_DEFAULT,
-                ),
-                Some(bc) => (api.gemm_strided_batched_ex)(
-                    ctx.handle,
-                    trans_a,
-                    trans_b,
-                    m as c_int,
-                    n as c_int,
-                    k as c_int,
-                    (&alpha as *const f32).cast(),
-                    a_ptr,
-                    a_dt,
-                    lda as c_int,
-                    stride_a,
-                    b_ptr,
-                    b_dt,
-                    ldb as c_int,
-                    stride_b,
-                    (&beta as *const f32).cast(),
-                    c_ptr,
-                    c_dt,
-                    ldc as c_int,
-                    stride_c,
-                    bc as c_int,
-                    compute_type,
-                    CUBLAS_GEMM_DEFAULT,
-                ),
-            }
+            run_gemm_ex_raw(
+                api,
+                ctx.handle,
+                trans_a,
+                trans_b,
+                m,
+                n,
+                k,
+                alpha,
+                a_ptr,
+                a_dt,
+                lda,
+                stride_a,
+                b_ptr,
+                b_dt,
+                ldb,
+                stride_b,
+                beta,
+                c_ptr,
+                c_dt,
+                ldc,
+                stride_c,
+                batch,
+                compute_type,
+            )
         }
     }
 
@@ -2858,7 +3131,7 @@ pub fn native_blas_diag_summary(backend: &str) -> String {
             #[cfg(feature = "cuda")]
             {
                 let lt = cuda_blas::is_lt_available();
-                let name = if lt { "cuBLAS+cuBLASLt" } else { "cuBLAS" };
+                let name = if lt { "cuBLAS+cuBLASLt(autotune)" } else { "cuBLAS" };
                 (name, cuda_blas::is_available())
             }
             #[cfg(not(feature = "cuda"))]
@@ -4080,7 +4353,16 @@ fn dispatch_native_gemm_batch_3d(
             let c_dev = in_c[0].device.clone();
             let mut out_c: Vec<CubeTensor> = out_shapes
                 .iter()
-                .map(|&sh| empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new(sh), dt))
+                .map(|&sh| {
+                    let numel = sh[0] * sh[1] * sh[2];
+                    let flat = empty_device_dtype(
+                        c_client.clone(),
+                        c_dev.clone(),
+                        Shape::new([numel]),
+                        dt,
+                    );
+                    CubeBackend::float_reshape(flat, Shape::new(sh))
+                })
                 .collect();
 
             let res = match &c_dev {

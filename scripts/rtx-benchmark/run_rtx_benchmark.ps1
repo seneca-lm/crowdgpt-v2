@@ -252,8 +252,8 @@ Write-Both ("  crowdgpt-client Vulkan : {0}" -f ($(if ($ClientVulkan) { "OK ($(S
 Write-Both ("  cg-bench CUDA (opt.)   : {0}" -f ($(if ($BenchCuda) { "OK ($(Split-Path -Leaf $BenchCuda))" } else { "not bundled (optional)" })))
 Write-Both ("  cg-bench Vulkan (opt.) : {0}" -f ($(if ($BenchVulkan) { "OK ($(Split-Path -Leaf $BenchVulkan))" } else { "not bundled (optional)" })))
 Write-Both ("  nvcuda.dll (driver)    : {0}" -f ($(if ($DllNvCuda) { "OK" } else { "MISSING" }))) $(if ($DllNvCuda) { "Green" } else { "DarkYellow" })
-Write-Both ("  nvrtc64_12x (CUDA JIT) : {0}" -f ($(if ($DllNvrtc) { "OK ($($DllNvrtc.Name))" } else { "MISSING -> CUDA JIT requires CUDA 12 runtime or PyTorch" }))) $(if ($DllNvrtc) { "Green" } else { "DarkYellow" })
-Write-Both ("  cublas64_12 (cuBLASLt) : {0}" -f ($(if ($DllCublas) { "OK ($($DllCublas.Name))" } else { "MISSING -> CubeCL matmul fallback active" }))) $(if ($DllCublas) { "Green" } else { "DarkYellow" })
+Write-Both ("  nvrtc64 (CUDA JIT)     : {0}" -f ($(if ($DllNvrtc) { "OK ($($DllNvrtc.Name))" } else { "MISSING -> CUDA JIT requires CUDA 12/13 runtime or PyTorch" }))) $(if ($DllNvrtc) { "Green" } else { "DarkYellow" })
+Write-Both ("  cublas64 (cuBLAS+Lt)   : {0}" -f ($(if ($DllCublas) { "OK ($($DllCublas.Name))" } else { "MISSING -> CubeCL matmul fallback active" }))) $(if ($DllCublas) { "Green" } else { "DarkYellow" })
 Write-Both ("  cudnn64_9 (FlashAttn)  : {0}" -f ($(if ($DllCudnn9) { "OK ($($DllCudnn9.Name))" } else { "MISSING -> CubeCL FlashAttention fallback active" }))) $(if ($DllCudnn9) { "Green" } else { "DarkYellow" })
 
 $CanRunCuda = (-not $VulkanOnly) -and $HasNvidia -and ($null -ne $ClientCuda) -and ($null -ne $DllNvrtc)
@@ -292,7 +292,10 @@ if ($CanRunCuda) {
         $Plan.Add(@{ Id="cuda_cubecl"; Name="Crowd-v1.7 (1.01B) CUDA Comparison (CROWDGPT_ATTN=cubecl, B=$MainBatch T=$MainSeq)"; EstSec=30 })
     }
     if (($null -ne $BenchCuda) -and (-not $Quick) -and ($VramGiB -ge 15 -or $Preset -eq "tiny")) {
-        $Plan.Add(@{ Id="cuda_peak"; Name="Crowd-v1.7 High-Batch Peak + GPU AdamW Optimizer (B=$PeakBatch T=$PeakSeq)"; EstSec=35 })
+        $Plan.Add(@{ Id="cuda_peak"; Name="Crowd-v1.7 High-Batch Peak + AdamW Optimizer (B=$PeakBatch T=$PeakSeq)"; EstSec=35 })
+    }
+    if (($null -ne $BenchCuda) -and (-not $Quick) -and ($VramGiB -ge 15) -and ($VramGiB -lt 20) -and ($Preset -eq "v17")) {
+        $Plan.Add(@{ Id="cuda_peak_4k"; Name="Crowd-v1.7 4K-Token Saturation Peak (B=8 T=512, 16 GB Packed VRAM)"; EstSec=35 })
     }
 }
 if ($null -ne $ClientVulkan) {
@@ -327,6 +330,7 @@ $Summary = [ordered]@{
     CudaAutoTokS     = $null
     CudaCubeclTokS   = $null
     CudaPeakTokS     = $null
+    CudaPeak4kTokS   = $null
     CudaPeakVramMiB  = $null
     VulkanTokS       = $null
     VulkanBackend    = "-"
@@ -584,6 +588,29 @@ foreach ($step in $Plan) {
                 }
             }
         }
+        "cuda_peak_4k" {
+            $r = Invoke-TrackedProcess -ExePath $BenchCuda -Arguments @("bench", "--preset", $Preset, "--device", "cuda:0", "--dtype", "auto", "--batch", "8", "--seq-len", "512", "--steps", "5", "--warmup", "2") -ExtraEnv @{ "CROWDGPT_ATTN" = "auto" } -SampleNvidiaVram
+            Add-Report $r.Stderr
+            Add-Report $r.Stdout
+            if ($r.ExitCode -eq 0) {
+                try {
+                    $j = $r.Stdout | ConvertFrom-Json
+                    $tps = [double]$j.tok_s
+                    $Summary.CudaPeak4kTokS = $tps
+                    $prevPeak = if ($null -ne $Summary.CudaPeakVramMiB) { [int]$Summary.CudaPeakVramMiB } else { 0 }
+                    if ($r.PeakMemMiB -gt $prevPeak) { $Summary.CudaPeakVramMiB = $r.PeakMemMiB }
+                    $tempStr = if ($r.PeakTempC -gt 0) { "$($r.PeakTempC) C" } else { "N/A" }
+                    Write-Both ("  [RESULT] Peak 4K (B=8 T=512): {0:N1} tok/s | Peak VRAM: {1} MiB | Max Temp: {2} | Max Power: {3} W" -f $tps, $r.PeakMemMiB, $tempStr, $r.PeakPowerW) "Green"
+                } catch {
+                    Write-Both "  [OK] 4K Peak benchmark complete." "Green"
+                }
+            } else {
+                Write-Both ("  [NOTE] 4K Peak batch (B=8 T=512) did not fit (exit code {0}) - non-critical." -f $r.ExitCode) "Yellow"
+                foreach ($h in (Explain-Failure $r.ExitCode ($r.Stdout + "`n" + $r.Stderr) "CUDA Peak 4K")) {
+                    Write-Both ("    -> " + $h) "Yellow"
+                }
+            }
+        }
         "vulkan_check" {
             $r = Invoke-TrackedProcess -ExePath $ClientVulkan -Arguments @("check", "--device", "auto")
             Add-Report $r.Stdout
@@ -672,6 +699,7 @@ if ($Summary.DiagCudnnGqa -ne "-") { Write-Both ("  cuDNN 9 GQA Check   : {0}" -
 if ($null -ne $Summary.CudaAutoTokS)   { Write-Both ("  CUDA Auto/cuDNN     : {0:N1} tok/s (B={1}, T={2})" -f $Summary.CudaAutoTokS, $MainBatch, $MainSeq) "Green" }
 if ($null -ne $Summary.CudaCubeclTokS) { Write-Both ("  CUDA CubeCL-Attn    : {0:N1} tok/s (B={1}, T={2})" -f $Summary.CudaCubeclTokS, $MainBatch, $MainSeq) "Green" }
 if ($null -ne $Summary.CudaPeakTokS)   { Write-Both ("  CUDA Peak + AdamW   : {0:N1} tok/s (B={1}, T={2})" -f $Summary.CudaPeakTokS, $PeakBatch, $PeakSeq) "Green" }
+if ($null -ne $Summary.CudaPeak4kTokS) { Write-Both ("  CUDA Peak 4K        : {0:N1} tok/s (B=8, T=512)" -f $Summary.CudaPeak4kTokS) "Green" }
 if ($null -ne $Summary.CudaPeakVramMiB){ Write-Both ("  Measured Peak VRAM  : {0} MiB ({1:N2} GiB)" -f $Summary.CudaPeakVramMiB, ($Summary.CudaPeakVramMiB / 1024.0)) "White" }
 if ($null -ne $Summary.VulkanTokS)     { Write-Both ("  Vulkan/DX12         : {0:N1} tok/s ({1})" -f $Summary.VulkanTokS, $Summary.VulkanBackend) "Green" }
 Write-Both ("  Total Duration      : {0}" -f (Format-Duration $TotalSec)) "DarkGray"

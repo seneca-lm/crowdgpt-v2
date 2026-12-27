@@ -270,7 +270,10 @@ if (( CAN_CUDA == 1 )); then
     add_phase "cuda_cubecl" 30 "Crowd-v1.7 (1.01B) CUDA Comparison (CROWDGPT_ATTN=cubecl, B=${MAIN_B} T=${MAIN_T})"
   fi
   if [[ -n "$BENCH_CUDA" ]] && (( QUICK == 0 )) && (( VRAM_MIB >= 15000 || "${PRESET}" == "tiny" )); then
-    add_phase "cuda_peak" 35 "Crowd-v1.7 High-Batch Peak + GPU AdamW Optimizer (B=${PEAK_B} T=${PEAK_T})"
+    add_phase "cuda_peak" 35 "Crowd-v1.7 High-Batch Peak + AdamW Optimizer (B=${PEAK_B} T=${PEAK_T})"
+  fi
+  if [[ -n "$BENCH_CUDA" ]] && (( QUICK == 0 )) && (( VRAM_MIB >= 15000 && VRAM_MIB < 20000 )) && [[ "${PRESET}" == "v17" ]]; then
+    add_phase "cuda_peak_4k" 35 "Crowd-v1.7 4K-Token Saturation Peak (B=8 T=512, 16 GB Packed VRAM)"
   fi
 fi
 if [[ -n "$CLIENT_VULKAN" ]]; then
@@ -301,6 +304,7 @@ SUM_CUDNN_GQA="-"
 SUM_CUDA_AUTO=""
 SUM_CUDA_CUBECL=""
 SUM_CUDA_PEAK=""
+SUM_CUDA_PEAK_4K=""
 SUM_PEAK_VRAM=0
 SUM_VULKAN=""
 SUM_VULKAN_BACKEND="-"
@@ -458,6 +462,18 @@ for idx in "${!PHASES[@]}"; do
         explain_failure "$LAST_RC" "${LAST_OUT} ${LAST_ERR}" "CUDA Peak"
       fi
       ;;
+    cuda_peak_4k)
+      run_phase_cmd 1 env CROWDGPT_ATTN=auto "$BENCH_CUDA" bench --preset "$PRESET" --device cuda:0 --dtype auto --batch 8 --seq-len 512 --steps 5 --warmup 2
+      if (( LAST_RC == 0 )); then
+        tps="$(json_field "$LAST_OUT" "d.get('tok_s')" || true)"
+        SUM_CUDA_PEAK_4K="$tps"
+        (( LAST_PEAK_MEM > SUM_PEAK_VRAM )) && SUM_PEAK_VRAM=$LAST_PEAK_MEM
+        say "$C_GREEN" "  [RESULT] Peak 4K (B=8 T=512): ${tps} tok/s | Peak VRAM: ${LAST_PEAK_MEM} MiB | Max Temp: ${LAST_PEAK_TEMP} C | Max Power: ${LAST_PEAK_PWR} W"
+      else
+        say "$C_YELLOW" "  [NOTE] 4K Peak batch (B=8 T=512) did not fit (exit code ${LAST_RC})."
+        explain_failure "$LAST_RC" "${LAST_OUT} ${LAST_ERR}" "CUDA Peak 4K"
+      fi
+      ;;
     vulkan_check)
       run_phase_cmd 0 "$CLIENT_VULKAN" check --device auto
       if (( LAST_RC == 0 )); then
@@ -518,6 +534,7 @@ say "$C_RESET" "  Kernel Diag (diag)  : ${SUM_DIAG}"
 [[ -n "$SUM_CUDA_AUTO" ]]     && say "$C_GREEN" "  CUDA Auto/cuDNN     : ${SUM_CUDA_AUTO} tok/s (B=${MAIN_B}, T=${MAIN_T})"
 [[ -n "$SUM_CUDA_CUBECL" ]]   && say "$C_GREEN" "  CUDA CubeCL-Attn    : ${SUM_CUDA_CUBECL} tok/s (B=${MAIN_B}, T=${MAIN_T})"
 [[ -n "$SUM_CUDA_PEAK" ]]     && say "$C_GREEN" "  CUDA Peak + AdamW   : ${SUM_CUDA_PEAK} tok/s (B=${PEAK_B}, T=${PEAK_T})"
+[[ -n "$SUM_CUDA_PEAK_4K" ]]  && say "$C_GREEN" "  CUDA Peak 4K        : ${SUM_CUDA_PEAK_4K} tok/s (B=8, T=512)"
 (( SUM_PEAK_VRAM > 0 ))       && say "$C_RESET" "  Measured Peak VRAM  : ${SUM_PEAK_VRAM} MiB"
 [[ -n "$SUM_VULKAN" ]]        && say "$C_GREEN" "  Vulkan              : ${SUM_VULKAN} tok/s (${SUM_VULKAN_BACKEND})"
 say "$C_GRAY"  "  Total Duration      : $(fmt_dur "$TOTAL_SEC")"

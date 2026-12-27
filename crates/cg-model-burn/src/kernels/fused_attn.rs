@@ -14,14 +14,13 @@
 //!   sentinel (WGSL/Vulkan safe), and FP16 underflow-proof `ds_scale` for `dS` GEMMs.
 
 use crate::kernels::cudnn_sdpa::{try_cudnn_sdpa_bwd, try_cudnn_sdpa_fwd};
+use crate::kernels::fused_block_ops::empty_packed_dtype;
 use crate::kernels::native_blas::{
     fast_matmul_3d, fast_matmul_3d_attn_bwd_dqkv, fast_matmul_3d_pair_nt,
 };
 use burn::tensor::{DType, Shape, Tensor as BurnTensor, activation::softmax};
 use burn_backend::cubecl::dtype_to_storage_type;
-use burn_cubecl::{
-    Cube, CubeBackend, kernel::into_contiguous, ops::numeric::empty_device_dtype,
-};
+use burn_cubecl::{Cube, CubeBackend, kernel::into_contiguous};
 use burn_fusion::{
     FusionBackend, FusionRuntime,
     custom::{HandleContainer, OperationFn},
@@ -576,7 +575,7 @@ fn dispatch_causal_softmax_lse(
             let c_dev = s_c.device.clone();
             let dt = s_c.dtype;
 
-            let lse_c = empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new([b_nh, n_q]), DType::F32);
+            let lse_c = empty_packed_dtype(c_client.clone(), c_dev.clone(), Shape::new([b_nh, n_q]), DType::F32);
             let total_rows = b_nh * n_q;
             let gx = total_rows.min(32768);
             let gy = (total_rows + gx - 1) / gx;
@@ -603,7 +602,7 @@ fn dispatch_causal_softmax_lse(
                 );
                 handles.register_float_tensor::<CubeBackend>(&p_id, s_c);
             } else {
-                let p_c = empty_device_dtype(c_client.clone(), c_dev, Shape::new([b_nh, n_q, end]), dt);
+                let p_c = empty_packed_dtype(c_client.clone(), c_dev, Shape::new([b_nh, n_q, end]), dt);
                 let p_strides = p_c.meta.strides();
                 let vec_size_oo = c_client
                     .io_optimized_vector_sizes(dt.size())
@@ -734,8 +733,8 @@ fn dispatch_bwd_p_ds(
                 handles.register_float_tensor::<CubeBackend>(&p_id, s_c);
                 handles.register_float_tensor::<CubeBackend>(&ds_id, dp_c);
             } else {
-                let p_c = empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new([b_nh, n_q, end]), dt);
-                let ds_c = empty_device_dtype(c_client.clone(), c_dev, Shape::new([b_nh, n_q, end]), dt);
+                let p_c = empty_packed_dtype(c_client.clone(), c_dev.clone(), Shape::new([b_nh, n_q, end]), dt);
+                let ds_c = empty_packed_dtype(c_client.clone(), c_dev, Shape::new([b_nh, n_q, end]), dt);
                 let p_strides = p_c.meta.strides();
                 let ds_strides = ds_c.meta.strides();
                 let vec_size = c_client
@@ -809,7 +808,7 @@ fn dispatch_attn_bwd_d_vec(do_c: BurnTensor<3>, o_c: BurnTensor<3>) -> Option<Bu
             let o_ct = into_contiguous(handles.get_float_tensor::<CubeBackend>(&o_ir));
             let c_client = do_ct.client.clone();
             let c_dev = do_ct.device.clone();
-            let d_c = empty_device_dtype(c_client.clone(), c_dev, Shape::new([b_nh, t]), DType::F32);
+            let d_c = empty_packed_dtype(c_client.clone(), c_dev, Shape::new([b_nh, t]), DType::F32);
             let total_rows = b_nh * t;
             let gx = total_rows.min(32768);
             let gy = (total_rows + gx - 1) / gx;
@@ -1078,7 +1077,23 @@ pub fn fused_flash_attn_bwd(
     saved: FlashAttnSaved,
     loss_scale: f32,
 ) -> (BurnTensor<3>, BurnTensor<3>, BurnTensor<3>) {
-    fused_flash_attn_bwd_impl(d_out, saved, loss_scale, true)
+    let (dq, dk, dv) = fused_flash_attn_bwd_impl(d_out, saved, loss_scale, true, false);
+    (
+        cast_to(dq, DType::F32),
+        cast_to(dk, DType::F32),
+        cast_to(dv, DType::F32),
+    )
+}
+
+/// Same as `fused_flash_attn_bwd` but keeps `(dq, dk, dv)` in `compute_dtype` directly when
+/// cuDNN 9 or single-tile BF16 CubeCL FlashAttention-2 runs (eliminates 3x F32 cast kernels
+/// and pitched F32 allocations per GQA layer!).
+pub fn fused_flash_attn_bwd_dt(
+    d_out: BurnTensor<3>,
+    saved: FlashAttnSaved,
+    loss_scale: f32,
+) -> (BurnTensor<3>, BurnTensor<3>, BurnTensor<3>) {
+    fused_flash_attn_bwd_impl(d_out, saved, loss_scale, true, true)
 }
 
 /// Same as `fused_flash_attn_bwd` but always uses portable CubeCL FlashAttention-2 backward.
@@ -1087,7 +1102,7 @@ pub fn fused_flash_attn_bwd_cubecl(
     saved: FlashAttnSaved,
     loss_scale: f32,
 ) -> (BurnTensor<3>, BurnTensor<3>, BurnTensor<3>) {
-    fused_flash_attn_bwd_impl(d_out, saved, loss_scale, false)
+    fused_flash_attn_bwd_impl(d_out, saved, loss_scale, false, false)
 }
 
 fn fused_flash_attn_bwd_impl(
@@ -1095,6 +1110,7 @@ fn fused_flash_attn_bwd_impl(
     saved: FlashAttnSaved,
     loss_scale: f32,
     allow_cudnn: bool,
+    keep_native_dtype: bool,
 ) -> (BurnTensor<3>, BurnTensor<3>, BurnTensor<3>) {
     let [b_nh, t, hd] = saved.q_c.dims();
     let [b_nk, _, _] = saved.k_c.dims();
@@ -1127,6 +1143,9 @@ fn fused_flash_attn_bwd_impl(
             saved.nk,
             scale,
         ) {
+            if keep_native_dtype {
+                return (dq_c, dk_c, dv_c);
+            }
             return (
                 cast_to(dq_c, DType::F32),
                 cast_to(dk_c, DType::F32),
@@ -1248,6 +1267,14 @@ fn fused_flash_attn_bwd_impl(
         // 3 Grouped Tensor-Core GEMMs in ONE op: dQ, GQA-folded dK_prefix, GQA-folded dV_prefix
         let (dq_tile_g_c, dk_pref_c, dv_pref_c) =
             fast_matmul_3d_attn_bwd_dqkv(ds_g, p_g, k_pref, q_tile_g, do_tile_g);
+        if keep_native_dtype && n_tiles == 1 && ds_scale == 1.0 {
+            let dq_out = if group_size == 1 {
+                dq_tile_g_c
+            } else {
+                dq_tile_g_c.reshape([b_nh, n, hd])
+            };
+            return (dq_out, dk_pref_c, dv_pref_c);
+        }
         let dq_tile_g = cast_to(dq_tile_g_c, DType::F32);
         let dq_tile = if group_size == 1 {
             dq_tile_g
