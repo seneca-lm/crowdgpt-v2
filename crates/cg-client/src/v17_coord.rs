@@ -1,39 +1,294 @@
 //! Native CrowdGPT v1.7 Live Coordinator HTTP Protocol Adapter (`--v17`).
 //!
-//! Wire-compatible with `crowdgpt/client/transfer/{task_fetch,weights,dataset,delta_encode,upload,chunked_upload}.py`
-//! and `crowdgpt/client/device/burn_backend.py`:
-//! - Polls `GET /fl/round_status` and `GET /fl/task?format=bf16&skip_weights=true` (plus inline fallback).
-//! - Reuses content-addressed HuggingFace weight blobs in `<state_dir>/hf_weights/blobs/`
-//!   (zero re-download when sharing `~/crowdgpt-client/checkpoints`!).
-//! - Streams token shard slices via HTTP Range requests (`chunk_{:04d}.bin`, uint16/uint32).
-//! - Trains on `BurnComputeEngine`, computes deltas (`theta_end - theta_start`), encodes bit-exact
-//!   `SPK3` + `SPK2` (124 FP32 control spans + 1/16 2-bit Lloyd-Max + optional solo FP16 error feedback)
-//!   and sparse Engram (`q4` or `bf16`), gzips (`u32_le(meta_len) + meta_json + base_block + engram_tail`),
-//!   and submits via `POST /fl/submit` (direct) or `POST /fl/submit/{init,chunk,finalize,status}` (chunked).
-//! - Emits exact `burn_backend.py` log lines (`[status]`, `[train]`, `[progress]`, `Round N`, etc.).
+//! Wire-compatible with `crowdgpt/client/transfer/{client_headers,task_fetch,weights,dataset,
+//! delta_encode,upload,chunked_upload,heartbeat}.py`, `crowdgpt/client/training/{rounds,adamw,
+//! warmup,guard}.py`, and `crowdgpt/client/device/burn_backend.py`:
+//! - Sends complete upstream `X-Client-*` headers (`X-Client-SPK3: v17-fp32-1`, `X-Client-Delta-Codec`,
+//!   `X-Client-Engram-Codec: q4`, `X-Client-Target-Lr: 1`, `X-Client-Target-Warmup: 1`, `X-Client-Backend`,
+//!   `X-Client-Vram-Gb`, `X-Client-Gpu-Name`, `X-Client-Autocast`, `X-Client-Compute-Cap`, etc.).
+//! - Polls `GET /fl/round_status` + `GET /fl/heartbeat` (detecting round rollovers, 3-min upload
+//!   cutoffs, task closure, and coordinator blocks mid-round without wasting GPU compute).
+//! - Parses nested upstream `weights` (`source: "huggingface"`, `files.model`, `files.engram`),
+//!   `datasetConfig` (`repoId`, `chunkIdx`, `subChunkSize`, `tokensPerSample`, `tokenBytes`),
+//!   `shardConfig.slot`, and `crossCheck` (`targetSeed`, `targetLocalSteps`, `targetBatchSize`,
+//!   `targetAccumSteps`, `targetLr`, `targetWarmupSteps`, `targetSparseFrac`, `targetEngramCodec`),
+//!   with backwards-compatible flat field fallbacks.
+//! - Bit-exact Rust port of NumPy's legacy `np.random.RandomState` (MT19937 `init_by_array` +
+//!   `rk_interval` + Fisher-Yates `permutation` / `randint`) and exact `cohort_slice_bytes` sizing
+//!   so cohort cross-check peers read identical token windows in identical order.
+//! - Matches upstream AdamW (`weight_decay = 0.01`, `engram_lr = lr`, `betas = (0.9, 0.95)`,
+//!   `eps = 1e-8`, `grad_clip = 1.0`, linear warmup `min(1, (applied + 1) / ws)`, non-finite guard
+//!   with `limit = 1` cohort / `limit = 3` solo, and pre-upload finite-weight guard).
+//! - Persists Solo Error-Feedback (`SPK3`/`SPK2` FP16 residual) atomically to
+//!   `<state_dir>/solo_ef_residual.f16` (disabled in cohort mode).
+//! - Integrates Gaming/Activity auto-pause, graceful `SIGINT`/Ctrl-C shutdown, and optional local
+//!   Web Dashboard telemetry without corrupting `burn_backend.py`'s stdout line protocol.
 
+use crate::pause::{ActivityPauseConfig, detect_activity_pause};
+use crate::state::ClientControl;
 use anyhow::{Context, Result, bail};
 use cg_codec::spk3::{
     EngramDeltaCodec, SPK3_MODEL_PARAMS, encode_engram_sparse_delta, encode_spk2, encode_spk3_flat,
     spk3_control_ranges_from_sizes,
 };
 use cg_engine::{BackendChoice, ComputeEngine, PrecisionMode};
-use cg_model_burn::{BurnComputeEngine, load_v17_flat_blobs, weights::parameter_layout};
+use cg_model_burn::{
+    BurnComputeEngine, cuda_compute_capability_tag, detect_device_vram_bytes, load_v17_flat_blobs,
+    weights::parameter_layout,
+};
 use cg_proto::ModelSpec;
 use flate2::{Compression, write::GzEncoder};
 use half::{bf16, f16};
-use reqwest::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RANGE};
+use reqwest::header::{
+    AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName,
+    HeaderValue, RANGE,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 const MAX_DIRECT_UPLOAD_BYTES: usize = 95 * 1024 * 1024;
 const DEFAULT_CHUNK_UPLOAD_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_CLIENT_VERSION: &str = "4.10.0";
 const DEFAULT_HF_ENDPOINT: &str = "https://huggingface.co";
+const SPK3_WIRE_TAG: &str = "v17-fp32-1";
+const ROUND_UPLOAD_RESERVE_MIN: f64 = 3.0;
+const COHORT_MAX_SLICE_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_SUBCHUNK_BYTES: usize = 10 * 1024 * 1024;
+const DEFAULT_V17_LR: f32 = 1e-4;
+const MAX_V17_TARGET_LR: f32 = 1e-2;
+const MAX_V17_WARMUP_STEPS: usize = 32;
+const V17_WEIGHT_DECAY: f32 = 0.01;
+const V17_GRAD_CLIP_NORM: f32 = 1.0;
+
+// ============================================================================
+// Bit-Exact NumPy Legacy RandomState (MT19937 + rk_interval + permutation)
+// ============================================================================
+
+/// Bit-exact Rust port of NumPy's legacy `numpy.random.RandomState` (MT19937).
+///
+/// Guarantees that Rust volunteer clients in a CrowdGPT v1.7 cross-check cohort select the
+/// exact same token windows in the exact same order as PyTorch/NumPy peers across all platforms.
+pub mod mt19937 {
+    const N: usize = 624;
+    const M: usize = 397;
+    const MATRIX_A: u32 = 0x9908_b0df;
+    const UPPER_MASK: u32 = 0x8000_0000;
+    const LOWER_MASK: u32 = 0x7fff_ffff;
+
+    #[derive(Clone)]
+    pub struct LegacyRandomState {
+        key: [u32; N],
+        pos: usize,
+    }
+
+    impl LegacyRandomState {
+        /// Matches `np.random.RandomState(seed)` for a scalar `u32` seed (`init_genrand`).
+        pub fn from_u32(seed: u32) -> Self {
+            let mut key = [0u32; N];
+            key[0] = seed;
+            for i in 1..N {
+                key[i] = 1_812_433_253u32
+                    .wrapping_mul(key[i - 1] ^ (key[i - 1] >> 30))
+                    .wrapping_add(i as u32);
+            }
+            Self { key, pos: N }
+        }
+
+        /// Matches `np.random.RandomState([k0, k1, ...])` (`init_by_array`).
+        pub fn from_seed_slice(init_key: &[u32]) -> Self {
+            if init_key.is_empty() {
+                return Self::from_u32(0);
+            }
+            let mut st = Self::from_u32(19_650_218);
+            let mut i = 1usize;
+            let mut j = 0usize;
+            let mut k = N.max(init_key.len());
+            while k > 0 {
+                let prev = st.key[i - 1];
+                st.key[i] = (st.key[i] ^ ((prev ^ (prev >> 30)).wrapping_mul(1_664_525)))
+                    .wrapping_add(init_key[j])
+                    .wrapping_add(j as u32);
+                i += 1;
+                j += 1;
+                if i >= N {
+                    st.key[0] = st.key[N - 1];
+                    i = 1;
+                }
+                if j >= init_key.len() {
+                    j = 0;
+                }
+                k -= 1;
+            }
+            for _ in 0..(N - 1) {
+                let prev = st.key[i - 1];
+                st.key[i] = (st.key[i] ^ ((prev ^ (prev >> 30)).wrapping_mul(1_566_083_941)))
+                    .wrapping_sub(i as u32);
+                i += 1;
+                if i >= N {
+                    st.key[0] = st.key[N - 1];
+                    i = 1;
+                }
+            }
+            st.key[0] = 0x8000_0000;
+            st.pos = N;
+            st
+        }
+
+        fn twist(&mut self) {
+            for i in 0..(N - M) {
+                let y = (self.key[i] & UPPER_MASK) | (self.key[i + 1] & LOWER_MASK);
+                self.key[i] = self.key[i + M] ^ (y >> 1) ^ (if (y & 1) != 0 { MATRIX_A } else { 0 });
+            }
+            for i in (N - M)..(N - 1) {
+                let y = (self.key[i] & UPPER_MASK) | (self.key[i + 1] & LOWER_MASK);
+                self.key[i] =
+                    self.key[i + M - N] ^ (y >> 1) ^ (if (y & 1) != 0 { MATRIX_A } else { 0 });
+            }
+            let y = (self.key[N - 1] & UPPER_MASK) | (self.key[0] & LOWER_MASK);
+            self.key[N - 1] = self.key[M - 1] ^ (y >> 1) ^ (if (y & 1) != 0 { MATRIX_A } else { 0 });
+            self.pos = 0;
+        }
+
+        #[inline]
+        pub fn next_u32(&mut self) -> u32 {
+            if self.pos >= N {
+                self.twist();
+            }
+            let mut y = self.key[self.pos];
+            self.pos += 1;
+            y ^= y >> 11;
+            y ^= (y << 7) & 0x9d2c_5680;
+            y ^= (y << 15) & 0xefc6_0000;
+            y ^= y >> 18;
+            y
+        }
+
+        /// Exact NumPy `random_interval` (`rk_interval`) returning a uniform integer in `0..=max`.
+        pub fn random_interval(&mut self, max: u64) -> u64 {
+            if max == 0 {
+                return 0;
+            }
+            let mut mask = max;
+            mask |= mask >> 1;
+            mask |= mask >> 2;
+            mask |= mask >> 4;
+            mask |= mask >> 8;
+            mask |= mask >> 16;
+            mask |= mask >> 32;
+
+            if max <= 0xffff_ffff {
+                let mask32 = mask as u32;
+                let max32 = max as u32;
+                loop {
+                    let v = self.next_u32() & mask32;
+                    if v <= max32 {
+                        return u64::from(v);
+                    }
+                }
+            } else {
+                loop {
+                    let hi = u64::from(self.next_u32()) << 32;
+                    let lo = u64::from(self.next_u32());
+                    let v = (hi | lo) & mask;
+                    if v <= max {
+                        return v;
+                    }
+                }
+            }
+        }
+
+        /// Exact `np.random.RandomState(...).permutation(n)` (Fisher-Yates reverse shuffle).
+        pub fn permutation(&mut self, n: usize) -> Vec<usize> {
+            let mut out: Vec<usize> = (0..n).collect();
+            for i in (1..n).rev() {
+                let j = self.random_interval(i as u64) as usize;
+                out.swap(i, j);
+            }
+            out
+        }
+
+        /// Exact `np.random.RandomState(...).randint(0, high, size=count)`.
+        pub fn randint(&mut self, high: usize, count: usize) -> Vec<usize> {
+            if high <= 1 {
+                return vec![0; count];
+            }
+            let max = (high - 1) as u64;
+            (0..count)
+                .map(|_| self.random_interval(max) as usize)
+                .collect()
+        }
+    }
+}
+
+/// Computes exact cohort slice byte size matching `StreamingShardDataset.cohort_slice_bytes` in
+/// upstream `crowdgpt/client/transfer/dataset.py`.
+pub fn cohort_slice_bytes(
+    sub_chunk_size: usize,
+    chunk_size: usize,
+    tps: usize,
+    steps: usize,
+    bs: usize,
+    token_bytes: usize,
+) -> usize {
+    const MIB: usize = 1024 * 1024;
+    let tb = if token_bytes == 2 { 2usize } else { 4usize };
+    let need_raw = steps
+        .saturating_mul(bs)
+        .saturating_mul(tps)
+        .saturating_mul(tb);
+    let need = need_raw.div_ceil(MIB).saturating_mul(MIB);
+    let sized = sub_chunk_size.max(need.min(COHORT_MAX_SLICE_BYTES));
+    chunk_size.min(sized).max(1)
+}
+
+/// Deterministic cohort reading order (`StreamingShardDataset._cohort_windows`).
+struct CohortWindowOrder {
+    slot: u64,
+    n_windows: usize,
+    cached_epoch: Option<usize>,
+    cached_perm: Vec<usize>,
+}
+
+impl CohortWindowOrder {
+    fn new(slot: u64, n_windows: usize) -> Self {
+        Self {
+            slot,
+            n_windows: n_windows.max(1),
+            cached_epoch: None,
+            cached_perm: Vec::new(),
+        }
+    }
+
+    fn windows_at(&mut self, pos: usize, count: usize) -> Vec<usize> {
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let idx = pos + i;
+            let ep = idx / self.n_windows;
+            let j = idx % self.n_windows;
+            if self.cached_epoch != Some(ep) {
+                let s0 = (self.slot & 0xffff_ffff) as u32;
+                let s1 = ((ep as u64) & 0xffff_ffff) as u32;
+                let mut rng = mt19937::LegacyRandomState::from_seed_slice(&[s0, s1]);
+                self.cached_perm = rng.permutation(self.n_windows);
+                self.cached_epoch = Some(ep);
+            }
+            out.push(self.cached_perm[j]);
+        }
+        out
+    }
+}
+
+// ============================================================================
+// Wire Schemas & Configuration
+// ============================================================================
 
 #[derive(Debug, Clone)]
 pub struct V17ClientConfig {
@@ -49,18 +304,39 @@ pub struct V17ClientConfig {
     pub default_seq_len: usize,
     /// Optional model specification override (defaults to `ModelSpec::crowd_v1_7()`).
     pub spec: ModelSpec,
+    /// Periodic coordinator heartbeat + round-rollover polling interval during training.
+    pub heartbeat_interval: Duration,
+    /// Cross-platform gaming / creative-app auto-pause configuration.
+    pub pause_cfg: ActivityPauseConfig,
+    /// Optional external stop flag (wired to SIGINT / Ctrl-C / TUI / Web UI stop).
+    pub stop_flag: Option<Arc<AtomicBool>>,
+    /// Optional shared telemetry & Web Dashboard control handle.
+    pub control: Option<Arc<ClientControl>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct V17RoundStatus {
-    #[serde(default)]
+    #[serde(default, alias = "currentRound")]
     pub current_round: u64,
     #[serde(default)]
     pub status: Option<String>,
+    #[serde(default, alias = "maxRoundHours")]
+    pub max_round_hours: Option<f64>,
+    #[serde(default, alias = "roundElapsedHours")]
+    pub round_elapsed_hours: Option<f64>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+impl V17RoundStatus {
+    fn at_upload_cutoff(&self) -> bool {
+        let (Some(max_h), Some(el_h)) = (self.max_round_hours, self.round_elapsed_hours) else {
+            return false;
+        };
+        let rem = max_h - el_h;
+        rem.is_finite() && rem <= (ROUND_UPLOAD_RESERVE_MIN / 60.0) + 1e-9
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct V17CrossCheckConfig {
     #[serde(default)]
@@ -74,6 +350,10 @@ pub struct V17CrossCheckConfig {
     #[serde(default)]
     pub target_accum_steps: Option<usize>,
     #[serde(default)]
+    pub target_autocast: Option<String>,
+    #[serde(default)]
+    pub target_optimizer: Option<String>,
+    #[serde(default)]
     pub target_delta_codec: Option<String>,
     #[serde(default)]
     pub target_sparse_frac: Option<f32>,
@@ -81,19 +361,67 @@ pub struct V17CrossCheckConfig {
     pub target_engram_codec: Option<String>,
     #[serde(default)]
     pub target_lr: Option<f32>,
+    #[serde(default)]
+    pub target_warmup_steps: Option<usize>,
+    #[serde(default)]
+    pub is_solo: Option<bool>,
+    #[serde(default)]
+    pub cohort_size: Option<usize>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
-pub struct V17DatasetConfig {
+pub struct V17WeightFile {
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct V17WeightFiles {
+    #[serde(default)]
+    pub model: Option<V17WeightFile>,
+    #[serde(default)]
+    pub engram: Option<V17WeightFile>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct V17WeightsConfig {
+    #[serde(default)]
+    pub source: Option<String>,
     #[serde(default)]
     pub repo: Option<String>,
     #[serde(default)]
+    pub revision: Option<String>,
+    #[serde(default)]
+    pub files: Option<V17WeightFiles>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct V17ShardConfig {
+    #[serde(default)]
+    pub slot: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct V17DatasetConfig {
+    #[serde(default, alias = "repo")]
+    pub repo_id: Option<String>,
+    #[serde(default)]
     pub chunk_idx: Option<usize>,
+    #[serde(default, alias = "sliceSize")]
+    pub sub_chunk_size: Option<usize>,
     #[serde(default)]
-    pub slice_size: Option<usize>,
+    pub tokens_per_sample: Option<usize>,
     #[serde(default)]
-    pub slot: Option<usize>,
+    pub slot: Option<u64>,
     #[serde(default)]
     pub token_bytes: Option<usize>,
     /// Direct URL override (used by local mock/LAN coordinators during integration tests).
@@ -101,7 +429,7 @@ pub struct V17DatasetConfig {
     pub chunk_url: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct V17ModelConfig {
     #[serde(default)]
@@ -110,7 +438,7 @@ pub struct V17ModelConfig {
     pub version: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct V17TaskMetadata {
     #[serde(default)]
@@ -124,9 +452,15 @@ pub struct V17TaskMetadata {
     #[serde(default)]
     pub local_steps: Option<usize>,
     #[serde(default)]
+    pub model_version: Option<String>,
+    #[serde(default)]
     pub model_size: Option<usize>,
     #[serde(default)]
     pub engram_params: Option<usize>,
+    /// Upstream nested HuggingFace weights descriptor (`weights.{source,repo,revision,files}`).
+    #[serde(default)]
+    pub weights: Option<V17WeightsConfig>,
+    /// Backwards-compatible flat fields (also accepted by local mock tests).
     #[serde(default)]
     pub hf_repo: Option<String>,
     #[serde(default)]
@@ -144,7 +478,100 @@ pub struct V17TaskMetadata {
     #[serde(default)]
     pub dataset_config: Option<V17DatasetConfig>,
     #[serde(default)]
+    pub shard_config: Option<V17ShardConfig>,
+    #[serde(default)]
     pub cross_check: Option<V17CrossCheckConfig>,
+}
+
+impl V17TaskMetadata {
+    fn resolved_hf_repo(&self) -> Option<&str> {
+        self.weights
+            .as_ref()
+            .and_then(|w| w.repo.as_deref())
+            .or(self.hf_repo.as_deref())
+    }
+
+    fn resolved_hf_revision(&self) -> Option<&str> {
+        self.weights
+            .as_ref()
+            .and_then(|w| w.revision.as_deref())
+            .or(self.hf_revision.as_deref())
+    }
+
+    fn resolved_model_file(&self) -> (Option<&str>, Option<&str>) {
+        let f = self
+            .weights
+            .as_ref()
+            .and_then(|w| w.files.as_ref())
+            .and_then(|fs| fs.model.as_ref());
+        let url = f.and_then(|x| x.url.as_deref()).or(self.model_url.as_deref());
+        let sha = f
+            .and_then(|x| x.sha256.as_deref())
+            .or(self.model_sha256.as_deref());
+        (url, sha)
+    }
+
+    fn resolved_engram_file(&self) -> (Option<&str>, Option<&str>) {
+        let f = self
+            .weights
+            .as_ref()
+            .and_then(|w| w.files.as_ref())
+            .and_then(|fs| fs.engram.as_ref());
+        let url = f
+            .and_then(|x| x.url.as_deref())
+            .or(self.engram_url.as_deref());
+        let sha = f
+            .and_then(|x| x.sha256.as_deref())
+            .or(self.engram_sha256.as_deref());
+        (url, sha)
+    }
+
+    fn has_external_weights(&self) -> bool {
+        let (m_url, _) = self.resolved_model_file();
+        m_url.is_some()
+            || self.resolved_hf_repo().is_some()
+            || self
+                .weights
+                .as_ref()
+                .and_then(|w| w.source.as_deref())
+                .is_some_and(|s| s.eq_ignore_ascii_case("huggingface"))
+    }
+
+    fn resolved_slot(&self, cohort_mode: bool) -> u64 {
+        if cohort_mode {
+            if let Some(seed) = self.cross_check.as_ref().and_then(|c| c.target_seed) {
+                return seed;
+            }
+        }
+        self.shard_config
+            .as_ref()
+            .and_then(|s| s.slot)
+            .or_else(|| self.dataset_config.as_ref().and_then(|d| d.slot))
+            .unwrap_or(0)
+    }
+
+    fn is_v17_model(&self, spec: &ModelSpec) -> bool {
+        let ver = self
+            .model_version
+            .as_deref()
+            .or_else(|| self.model_config.as_ref().and_then(|m| m.version.as_deref()));
+        match ver {
+            Some(v) => v.eq_ignore_ascii_case("v1.7"),
+            None => spec.name.contains("1.7") || spec.vocab_size <= 65_536,
+        }
+    }
+
+    fn is_solo_task(&self, cohort_mode: bool) -> bool {
+        if let Some(cc) = &self.cross_check {
+            if let Some(is_solo) = cc.is_solo {
+                return is_solo;
+            }
+            if let Some(cs) = cc.cohort_size {
+                return cs == 1;
+            }
+        }
+        !cohort_mode
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -153,8 +580,21 @@ pub struct V17SubmitMeta {
     pub task_id: String,
     pub global_step: u64,
     pub steps_completed: usize,
+    pub local_steps: usize,
+    pub optimizer_steps: usize,
+    pub accum: usize,
     pub tokens_processed: usize,
     pub avg_loss: f32,
+    pub loss: f32,
+    pub cross_check_used: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual_seed: Option<u64>,
+    pub actual_steps: usize,
+    pub actual_batch_size: usize,
+    pub declared_batch_size: usize,
+    pub oom_downscales: usize,
+    pub paradigm: String,
+    pub delta_schema: String,
     pub lora_rank: u32,
     pub is_delta: bool,
     pub weight_format: String,
@@ -173,6 +613,7 @@ pub struct V17RoundOutcome {
     pub task_id: String,
     pub global_step: u64,
     pub steps_completed: usize,
+    pub optimizer_steps: usize,
     pub tokens_processed: usize,
     pub avg_loss: f32,
     pub observed_tok_s: f64,
@@ -180,11 +621,25 @@ pub struct V17RoundOutcome {
     pub accepted: bool,
 }
 
+enum HeartbeatVerdict {
+    Continue,
+    EndRound(String),
+    Rejected(String),
+}
+
+// ============================================================================
+// Coordinator Client
+// ============================================================================
+
 pub struct V17CoordinatorClient {
     cfg: V17ClientConfig,
     http: reqwest::Client,
     device_id: String,
     client_version: String,
+    detected_vram_gb: f64,
+    detected_gpu_name: String,
+    compute_cap_tag: String,
+    last_observed_tok_s: Option<f64>,
     engine: Option<BurnComputeEngine>,
     solo_ef_residual: Option<Vec<f16>>,
 }
@@ -200,14 +655,120 @@ impl V17CoordinatorClient {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(600))
             .build()?;
+
+        let detected_vram_gb = detect_device_vram_bytes(cfg.device)
+            .unwrap_or(cfg.vram_limit_bytes) as f64
+            / (1024.0 * 1024.0 * 1024.0);
+        let compute_cap_tag = cuda_compute_capability_tag(cfg.device).unwrap_or_default();
+        let detected_gpu_name = infer_initial_gpu_name(cfg.device);
+        let solo_ef_residual = load_solo_ef_residual(&cfg.state_dir);
+
         Ok(Self {
             cfg,
             http,
             device_id,
             client_version,
+            detected_vram_gb,
+            detected_gpu_name,
+            compute_cap_tag,
+            last_observed_tok_s: None,
             engine: None,
-            solo_ef_residual: None,
+            solo_ef_residual,
         })
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.cfg
+            .stop_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Relaxed))
+            || self
+                .cfg
+                .control
+                .as_ref()
+                .is_some_and(|c| c.is_stopped())
+    }
+
+    fn ctrl_status(&self, status: &str) {
+        if let Some(c) = &self.cfg.control {
+            c.set_status(status);
+        }
+    }
+
+    fn ctrl_log(&self, msg: &str) {
+        if let Some(c) = &self.cfg.control {
+            c.push_log(msg);
+        }
+    }
+
+    fn backend_header_tag(&self) -> &'static str {
+        if let Some(eng) = &self.engine {
+            let b = eng.capabilities().backend.as_str();
+            if b.contains("cuda") {
+                return "CUDA";
+            } else if b.contains("rocm") {
+                return "ROCM";
+            } else if b.contains("vulkan") {
+                return "VULKAN";
+            } else if b.contains("metal") {
+                return "METAL";
+            } else {
+                return "CPU";
+            }
+        }
+        match self.cfg.device {
+            BackendChoice::Cuda(_) => "CUDA",
+            BackendChoice::Rocm(_) => "ROCM",
+            BackendChoice::Vulkan(_) => "VULKAN",
+            BackendChoice::Metal => "METAL",
+            BackendChoice::Cpu => "CPU",
+            BackendChoice::Auto => {
+                #[cfg(feature = "metal")]
+                {
+                    "METAL"
+                }
+                #[cfg(all(not(feature = "metal"), feature = "cuda"))]
+                {
+                    "CUDA"
+                }
+                #[cfg(all(not(feature = "metal"), not(feature = "cuda"), feature = "rocm"))]
+                {
+                    "ROCM"
+                }
+                #[cfg(all(
+                    not(feature = "metal"),
+                    not(feature = "cuda"),
+                    not(feature = "rocm"),
+                    feature = "vulkan"
+                ))]
+                {
+                    "VULKAN"
+                }
+                #[cfg(all(
+                    not(feature = "metal"),
+                    not(feature = "cuda"),
+                    not(feature = "rocm"),
+                    not(feature = "vulkan")
+                ))]
+                {
+                    "CPU"
+                }
+            }
+        }
+    }
+
+    fn autocast_header_tag(&self) -> &'static str {
+        if let Some(eng) = &self.engine {
+            return match eng.capabilities().active_precision {
+                PrecisionMode::Bf16 | PrecisionMode::F16 => "bf16",
+                PrecisionMode::F32 | PrecisionMode::Auto => "fp32",
+            };
+        }
+        if matches!(self.cfg.device, BackendChoice::Cpu) {
+            "fp32"
+        } else {
+            "bf16"
+        }
     }
 
     fn base_headers(&self) -> HeaderMap {
@@ -224,11 +785,58 @@ impl V17CoordinatorClient {
                 map.insert(HeaderName::from_static(name), hv);
             }
         };
-        insert_str(&mut h, "x-client-device", &self.device_id);
-        insert_str(&mut h, "x-client-version", &self.client_version);
-        insert_str(&mut h, "x-client-engram-codec", "q4,bf16");
+
+        let gpu_name = self
+            .engine
+            .as_ref()
+            .map(|e| e.capabilities().device_name.as_str())
+            .unwrap_or(&self.detected_gpu_name);
+        let bs = self.cfg.requested_batch.max(1);
+        let bs_str = bs.to_string();
+        let vram_str = format!("{:.2}", self.detected_vram_gb);
+        let engram_flag = if self.cfg.spec.engram.is_some() {
+            "1"
+        } else {
+            "0"
+        };
+        let autocast = self.autocast_header_tag();
+
+        insert_str(&mut h, "x-client-backend", self.backend_header_tag());
+        insert_str(&mut h, "x-client-batch-size", &bs_str);
+        insert_str(&mut h, "x-client-batch-size-declared", &bs_str);
+        insert_str(&mut h, "x-client-batch-size-v17", &bs_str);
+        insert_str(&mut h, "x-client-batch-size-declared-v17", &bs_str);
+        insert_str(&mut h, "x-client-oom-downscales", "0");
+        insert_str(&mut h, "x-client-vram-gb", &vram_str);
+        insert_str(&mut h, "x-client-gpu-name", gpu_name);
+        insert_str(&mut h, "x-client-autocast", autocast);
+        insert_str(&mut h, "x-client-optim", "adamw32");
+        insert_str(&mut h, "x-client-optim-can-fp32", "1");
+        insert_str(&mut h, "x-client-optim-can-8bit", "0");
+        insert_str(&mut h, "x-client-engram", engram_flag);
+        insert_str(&mut h, "x-client-spk3", SPK3_WIRE_TAG);
+        insert_str(&mut h, "x-client-delta-codec", "sparse");
+        insert_str(&mut h, "x-client-engram-codec", "q4");
+        insert_str(&mut h, "x-client-target-lr", "1");
+        insert_str(&mut h, "x-client-target-warmup", "1");
+        insert_str(&mut h, "x-client-compiled", "1");
         insert_str(&mut h, "x-client-model-versions", "v1.6,v1.7");
         insert_str(&mut h, "x-client-deltanet-kernel", "cubecl");
+        insert_str(&mut h, "x-client-device", &self.device_id);
+        insert_str(&mut h, "x-client-compute-cap", &self.compute_cap_tag);
+        insert_str(&mut h, "x-client-version", &self.client_version);
+
+        if let Some(tps) = self.last_observed_tok_s {
+            if tps.is_finite() && tps > 0.0 {
+                let tps_str = format!("{tps:.0}");
+                insert_str(&mut h, "x-client-tokens-per-sec", &tps_str);
+                if autocast == "bf16" {
+                    insert_str(&mut h, "x-client-tokens-per-sec-bf16", &tps_str);
+                } else {
+                    insert_str(&mut h, "x-client-tokens-per-sec-fp32", &tps_str);
+                }
+            }
+        }
         h
     }
 
@@ -256,6 +864,77 @@ impl V17CoordinatorClient {
         }
         let st: V17RoundStatus = resp.json().await.context("parse /fl/round_status JSON")?;
         Ok(Some(st))
+    }
+
+    /// Performs one upstream-compatible heartbeat + round-rollover check (`heartbeat.py`).
+    async fn check_heartbeat_and_rollover(
+        &self,
+        expected_round: Option<u64>,
+        task_id: &str,
+    ) -> HeartbeatVerdict {
+        // 1. Optional `/fl/heartbeat?taskId=...` check
+        let hb_url = format!("{}/fl/heartbeat?taskId={task_id}", self.base_url());
+        if let Ok(resp) = self
+            .http
+            .get(&hb_url)
+            .headers(self.base_headers())
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+        {
+            if resp.status().as_u16() == 200 {
+                if let Ok(val) = resp.json::<serde_json::Value>().await {
+                    if val.get("status").and_then(|v| v.as_str()) == Some("blocked") {
+                        return HeartbeatVerdict::Rejected(
+                            "client blocked by the coordinator".into(),
+                        );
+                    }
+                    if val.get("task").and_then(|v| v.as_str()) == Some("gone") {
+                        return HeartbeatVerdict::EndRound(format!(
+                            "The coordinator closed task {task_id}."
+                        ));
+                    }
+                }
+            } else if resp.status().as_u16() == 403 {
+                let detail = resp.text().await.unwrap_or_default();
+                return HeartbeatVerdict::Rejected(format!("HTTP 403 — {detail}"));
+            }
+        }
+
+        // 2. `/fl/round_status` rollover + upload cutoff check
+        let rs_url = format!("{}/fl/round_status", self.base_url());
+        if let Ok(resp) = self
+            .http
+            .get(&rs_url)
+            .headers(self.base_headers())
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+        {
+            if resp.status().as_u16() == 403 {
+                let detail = resp.text().await.unwrap_or_default();
+                return HeartbeatVerdict::Rejected(format!("HTTP 403 — {detail}"));
+            }
+            if resp.status().is_success() {
+                if let Ok(st) = resp.json::<V17RoundStatus>().await {
+                    if let Some(exp) = expected_round {
+                        if st.current_round != exp {
+                            return HeartbeatVerdict::EndRound(format!(
+                                "The coordinator moved on from round {exp} to round {}.",
+                                st.current_round
+                            ));
+                        }
+                    }
+                    if st.at_upload_cutoff() {
+                        return HeartbeatVerdict::EndRound(format!(
+                            "Round {} reached the {:.0}-minute upload cutoff.",
+                            st.current_round, ROUND_UPLOAD_RESERVE_MIN
+                        ));
+                    }
+                }
+            }
+        }
+        HeartbeatVerdict::Continue
     }
 
     async fn fetch_task_metadata(&self) -> Result<Option<V17TaskMetadata>> {
@@ -320,19 +999,21 @@ impl V17CoordinatorClient {
         hf_repo: Option<&str>,
         hf_rev: Option<&str>,
         expected_sha256: Option<&str>,
-    ) -> Result<PathBuf> {
+    ) -> Result<(PathBuf, usize)> {
         let blobs_dir = self.cfg.state_dir.join("hf_weights").join("blobs");
         std::fs::create_dir_all(&blobs_dir)?;
 
         // 1. Check content-addressed cache first if SHA-256 is known (zero re-download!)
         if let Some(sha) = expected_sha256 {
             let clean_sha = sha.trim().to_ascii_lowercase();
-            let prefix = format!("{role}__{clean_sha}__");
-            if let Ok(entries) = std::fs::read_dir(&blobs_dir) {
-                for ent in entries.flatten() {
-                    if let Some(name) = ent.file_name().to_str() {
-                        if name.starts_with(&prefix) && name.ends_with(".safetensors") {
-                            return Ok(ent.path());
+            if !clean_sha.is_empty() {
+                let prefix = format!("{role}__{clean_sha}__");
+                if let Ok(entries) = std::fs::read_dir(&blobs_dir) {
+                    for ent in entries.flatten() {
+                        if let Some(name) = ent.file_name().to_str() {
+                            if name.starts_with(&prefix) && name.ends_with(".safetensors") {
+                                return Ok((ent.path(), 0));
+                            }
                         }
                     }
                 }
@@ -345,9 +1026,12 @@ impl V17CoordinatorClient {
             let endpoint = std::env::var("CROWDGPT_MODELDATA_ENDPOINT")
                 .unwrap_or_else(|_| DEFAULT_HF_ENDPOINT.to_owned());
             let rev = hf_rev.unwrap_or("main");
-            format!("{}/{repo}/resolve/{rev}/{role}_bf16.safetensors", endpoint.trim_end_matches('/'))
+            format!(
+                "{}/{repo}/resolve/{rev}/{role}_bf16.safetensors",
+                endpoint.trim_end_matches('/')
+            )
         } else {
-            bail!("task metadata provided neither explicit {role}Url nor hfRepo");
+            bail!("task metadata provided neither explicit {role}Url nor weights.repo");
         };
 
         println!("Checking weights on Hugging Face ({role})...");
@@ -367,9 +1051,7 @@ impl V17CoordinatorClient {
         if let Some(exp) = expected_sha256 {
             let exp_clean = exp.trim().to_ascii_lowercase();
             if !exp_clean.is_empty() && actual_sha != exp_clean {
-                bail!(
-                    "{role} weight SHA-256 mismatch: got {actual_sha}, expected {exp_clean}"
-                );
+                bail!("{role} weight SHA-256 mismatch: got {actual_sha}, expected {exp_clean}");
             }
         }
         let mb = (bytes.len() as f64) / (1024.0 * 1024.0);
@@ -384,10 +1066,13 @@ impl V17CoordinatorClient {
         let tmp = blobs_dir.join(format!(".{role}__{actual_sha}.tmp"));
         std::fs::write(&tmp, &bytes)?;
         std::fs::rename(&tmp, &dst)?;
-        Ok(dst)
+        Ok((dst, bytes.len()))
     }
 
-    async fn fetch_inline_weights(&self, spec: &ModelSpec) -> Result<(BTreeMap<String, Vec<f32>>, Option<Vec<f32>>)> {
+    async fn fetch_inline_weights(
+        &self,
+        spec: &ModelSpec,
+    ) -> Result<(BTreeMap<String, Vec<f32>>, Option<Vec<f32>>, usize)> {
         println!("Downloading weights from coordinator...");
         let url = format!("{}/fl/task?format=bf16", self.base_url());
         let resp = self
@@ -402,6 +1087,7 @@ impl V17CoordinatorClient {
             bail!("inline /fl/task failed: HTTP {}", resp.status());
         }
         let raw = resp.bytes().await?;
+        let dl_bytes = raw.len();
         if raw.len() < 4 {
             bail!("truncated inline /fl/task payload");
         }
@@ -434,36 +1120,118 @@ impl V17CoordinatorClient {
         } else {
             None
         };
-        Ok((core_map, engram))
+        Ok((core_map, engram, dl_bytes))
     }
 
-    async fn fetch_token_slice(&self, ds: &V17DatasetConfig, need_tokens: usize) -> Result<Vec<i64>> {
-        let token_bytes = if ds.token_bytes == Some(2) { 2usize } else { 4usize };
-        let url = if let Some(u) = &ds.chunk_url {
-            u.clone()
-        } else if let Some(repo) = &ds.repo {
-            let endpoint = std::env::var("CROWDGPT_MODELDATA_ENDPOINT")
-                .unwrap_or_else(|_| DEFAULT_HF_ENDPOINT.to_owned());
-            let ci = ds.chunk_idx.unwrap_or(0);
-            format!(
-                "{}/datasets/{repo}/resolve/main/chunks/chunk_{ci:04}.bin",
-                endpoint.trim_end_matches('/')
-            )
-        } else {
+    /// Discovers `(resolved_url, chunk_size)` via `HEAD` (matching `dataset.py::_discover`,
+    /// probing `chunk_{ci:04}.bin` then `chunk_{ci}.bin` for HuggingFace dataset repos).
+    async fn discover_chunk_url_and_size(
+        &self,
+        ds: &V17DatasetConfig,
+    ) -> Result<Option<(String, Option<usize>)>> {
+        if let Some(u) = &ds.chunk_url {
+            let size = match self
+                .http
+                .head(u)
+                .timeout(Duration::from_secs(30))
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => r
+                    .headers()
+                    .get(CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|&n| n > 0),
+                _ => None,
+            };
+            return Ok(Some((u.clone(), size)));
+        }
+        let Some(repo) = &ds.repo_id else {
+            return Ok(None);
+        };
+        let endpoint = std::env::var("CROWDGPT_MODELDATA_ENDPOINT")
+            .unwrap_or_else(|_| DEFAULT_HF_ENDPOINT.to_owned());
+        let ep = endpoint.trim_end_matches('/');
+        let ci = ds.chunk_idx.unwrap_or(0);
+        let candidates = [
+            format!("{ep}/datasets/{repo}/resolve/main/chunks/chunk_{ci:04}.bin"),
+            format!("{ep}/datasets/{repo}/resolve/main/chunks/chunk_{ci}.bin"),
+        ];
+        for cand in &candidates {
+            for _ in 0..2 {
+                if let Ok(r) = self
+                    .http
+                    .head(cand)
+                    .timeout(Duration::from_secs(30))
+                    .send()
+                    .await
+                {
+                    if r.status().is_success() {
+                        if let Some(sz) = r
+                            .headers()
+                            .get(CONTENT_LENGTH)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .filter(|&n| n > 0)
+                        {
+                            return Ok(Some((cand.clone(), Some(sz))));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Some((candidates[0].clone(), None)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_token_slice(
+        &self,
+        ds: &V17DatasetConfig,
+        slot: u64,
+        cohort_mode: bool,
+        tps: usize,
+        steps: usize,
+        bs: usize,
+        default_token_bytes: usize,
+    ) -> Result<(Vec<i64>, usize)> {
+        let token_bytes = match ds.token_bytes {
+            Some(2) => 2usize,
+            Some(4) => 4usize,
+            _ => default_token_bytes,
+        };
+        let need_tokens = steps.saturating_mul(bs).saturating_mul(tps).max(tps * 2);
+
+        let Some((url, discovered_chunk_size)) = self.discover_chunk_url_and_size(ds).await? else {
             // Deterministic synthetic fallback if coordinator omitted datasetConfig
             let vocab = self.cfg.spec.vocab_size;
-            return Ok((0..need_tokens)
+            let toks = (0..need_tokens)
                 .map(|i| ((i * 7919 + 17) % vocab) as i64)
-                .collect());
+                .collect();
+            return Ok((toks, 0));
         };
 
-        let slice_bytes = ds
-            .slice_size
-            .unwrap_or(10 * 1024 * 1024)
-            .max(need_tokens * token_bytes);
-        let slot = ds.slot.unwrap_or(0);
-        let start = slot.saturating_mul(slice_bytes);
-        let end = start.saturating_add(slice_bytes).saturating_sub(1);
+        let base_ss = ds.sub_chunk_size.unwrap_or(DEFAULT_SUBCHUNK_BYTES).max(1);
+        let (start, end) = if let Some(chunk_size) = discovered_chunk_size {
+            let sub_size = if cohort_mode {
+                cohort_slice_bytes(base_ss, chunk_size, tps, steps, bs, token_bytes)
+            } else {
+                base_ss.min(chunk_size).max(1)
+            };
+            let n_slots = (chunk_size / sub_size).max(1);
+            let off = ((slot as usize) % n_slots).saturating_mul(sub_size);
+            let end = off.saturating_add(sub_size).min(chunk_size).saturating_sub(1);
+            (off, end)
+        } else {
+            let sub_size = if cohort_mode {
+                cohort_slice_bytes(base_ss, usize::MAX, tps, steps, bs, token_bytes)
+            } else {
+                base_ss.max(need_tokens * token_bytes)
+            };
+            let off = (slot as usize).saturating_mul(sub_size);
+            let end = off.saturating_add(sub_size).saturating_sub(1);
+            (off, end)
+        };
 
         let resp = self
             .http
@@ -477,6 +1245,7 @@ impl V17CoordinatorClient {
             bail!("token shard download {url} failed: HTTP {}", resp.status());
         }
         let raw = resp.bytes().await?;
+        let dl_bytes = raw.len();
         let vocab = self.cfg.spec.vocab_size as i64;
         let tokens: Vec<i64> = if token_bytes == 2 {
             raw.chunks_exact(2)
@@ -487,20 +1256,27 @@ impl V17CoordinatorClient {
                 .map(|c| (u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as i64) % vocab)
                 .collect()
         };
-        if tokens.is_empty() {
-            bail!("downloaded token shard slice was empty");
+        if tokens.len() < tps {
+            bail!(
+                "downloaded token shard slice too short ({} tokens < tps={tps})",
+                tokens.len()
+            );
         }
-        Ok(tokens)
+        Ok((tokens, dl_bytes))
     }
 
     async fn submit_delta_gzip(&self, meta: &V17SubmitMeta, gzip_bytes: &[u8]) -> Result<bool> {
         let mb = (gzip_bytes.len() as f64) / (1024.0 * 1024.0);
         println!("[status] uploading");
+        self.ctrl_status("Uploading");
         println!("Uploading {mb:.1} MB delta to server (in background)...");
 
         if gzip_bytes.len() <= MAX_DIRECT_UPLOAD_BYTES {
             let mut h = self.base_headers();
-            h.insert(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+            h.insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
             h.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
             let url = format!("{}/fl/submit", self.base_url());
             let resp = self
@@ -515,7 +1291,10 @@ impl V17CoordinatorClient {
             let status = resp.status().as_u16();
             if status == 200 {
                 let body: serde_json::Value = resp.json().await.unwrap_or_default();
-                let dup = body.get("duplicate").and_then(|v| v.as_bool()).unwrap_or(false);
+                let dup = body
+                    .get("duplicate")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let reason = body.get("reason").and_then(|v| v.as_str()).unwrap_or("");
                 if dup && reason != "already_submitted" {
                     println!("Not counted by server ({reason})");
@@ -577,7 +1356,10 @@ impl V17CoordinatorClient {
             let part = &gzip_bytes[start..end];
             let part_sha = hex::encode(Sha256::digest(part));
             let mut h = self.base_headers();
-            h.insert(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+            h.insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
             h.insert(
                 HeaderName::from_static("x-chunk-sha256"),
                 HeaderValue::from_str(&part_sha)?,
@@ -620,8 +1402,10 @@ impl V17CoordinatorClient {
             .context("POST /fl/submit/finalize")?;
         let fin_status = fin_resp.status().as_u16();
         if fin_status == 202 {
-            // Poll /fl/submit/status until terminal
             for _ in 0..60 {
+                if self.is_stopped() {
+                    return Ok(false);
+                }
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let sr = self
                     .http
@@ -655,10 +1439,67 @@ impl V17CoordinatorClient {
         Ok(false)
     }
 
+    async fn wait_if_paused(&self) -> bool {
+        let mut logged_pause = false;
+        loop {
+            if self.is_stopped() {
+                return false;
+            }
+            let manual_pause = self
+                .cfg
+                .control
+                .as_ref()
+                .is_some_and(|c| c.is_manual_paused());
+            let act_reason = detect_activity_pause(&self.cfg.pause_cfg);
+            if let Some(c) = &self.cfg.control {
+                c.set_activity_pause(act_reason.clone());
+            }
+            if !manual_pause && act_reason.is_none() {
+                if logged_pause {
+                    println!("Activity pause cleared; resuming training.");
+                }
+                return true;
+            }
+            if !logged_pause {
+                println!("[status] waiting");
+                if let Some(reason) = &act_reason {
+                    println!("Paused automatically: {reason}");
+                } else {
+                    println!("Paused manually via dashboard.");
+                }
+                logged_pause = true;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+
+    fn clear_solo_ef(&mut self) {
+        self.solo_ef_residual = None;
+        let _ = std::fs::remove_file(solo_ef_path(&self.cfg.state_dir));
+    }
+
     /// Runs ONE complete CrowdGPT v1.7 round against the coordinator and returns the outcome.
+    /// Returns `Ok(None)` when the coordinator says wait, or when a round rollover/cutoff/stop
+    /// aborts the task cleanly without submitting partial progress.
     pub async fn run_one_round(&mut self, round_num: usize) -> Result<Option<V17RoundOutcome>> {
+        if !self.wait_if_paused().await {
+            return Ok(None);
+        }
         println!("[status] waiting");
-        let _rs = self.fetch_round_status().await?;
+        self.ctrl_status("Waiting");
+
+        let rs = self.fetch_round_status().await?;
+        if let Some(st) = &rs {
+            if st.at_upload_cutoff() {
+                println!(
+                    "Round {} is at the {:.0}-minute upload cutoff; waiting for next round...",
+                    st.current_round, ROUND_UPLOAD_RESERVE_MIN
+                );
+                return Ok(None);
+            }
+        }
+        let active_round_id = rs.as_ref().map(|r| r.current_round);
+
         let Some(md) = self.fetch_task_metadata().await? else {
             return Ok(None);
         };
@@ -668,16 +1509,24 @@ impl V17CoordinatorClient {
 
         println!("Round {round_num}");
         println!("[status] downloading");
+        self.ctrl_status("Downloading");
+        self.ctrl_log(&format!(
+            "Fetched task {} (global_step={})",
+            md.task_id, md.global_step
+        ));
 
         let spec = self.cfg.spec.clone();
         let cc = md.cross_check.as_ref();
         let cohort_mode = cc.is_some_and(|c| c.enabled);
+        let is_solo_task = md.is_solo_task(cohort_mode);
         let seq_len = md
             .model_config
             .as_ref()
             .and_then(|mc| mc.max_seq_len)
             .unwrap_or(self.cfg.default_seq_len);
-        let target_steps = cc
+        // Upstream `rounds.py`: `targetLocalSteps` is the exact micro-step count; optimizer steps
+        // run every `targetAccumSteps` micro-steps (plus any trailing partial accumulation window).
+        let target_micro_steps = cc
             .and_then(|c| c.target_local_steps)
             .or(md.local_steps)
             .unwrap_or(4)
@@ -696,40 +1545,51 @@ impl V17CoordinatorClient {
             Some("bf16") => EngramDeltaCodec::Bf16,
             _ => EngramDeltaCodec::Q4,
         };
+        let base_lr = cc
+            .and_then(|c| c.target_lr)
+            .filter(|&lr| lr.is_finite() && lr > 0.0 && lr <= MAX_V17_TARGET_LR)
+            .unwrap_or(DEFAULT_V17_LR);
+        let warmup_steps = cc
+            .and_then(|c| c.target_warmup_steps)
+            .unwrap_or(0)
+            .min(MAX_V17_WARMUP_STEPS);
 
         // 1. Load initial weights (from HF content-addressed cache or inline coordinator payload)
-        let (start_core, start_engram) = if md.model_url.is_some() || md.hf_repo.is_some() {
-            let model_path = self
-                .resolve_weight_blob(
-                    "model",
-                    md.model_url.as_deref(),
-                    md.hf_repo.as_deref(),
-                    md.hf_revision.as_deref(),
-                    md.model_sha256.as_deref(),
-                )
+        let mut downloaded_bytes = 0usize;
+        let (start_core, start_engram) = if md.has_external_weights() {
+            let (m_url, m_sha) = md.resolved_model_file();
+            let (e_url, e_sha) = md.resolved_engram_file();
+            let hf_repo = md.resolved_hf_repo();
+            let hf_rev = md.resolved_hf_revision();
+
+            let (model_path, m_dl) = self
+                .resolve_weight_blob("model", m_url, hf_repo, hf_rev, m_sha)
                 .await?;
-            let engram_path = if spec.engram.is_some()
-                && (md.engram_url.is_some() || md.hf_repo.is_some())
-            {
-                Some(
-                    self.resolve_weight_blob(
-                        "engram",
-                        md.engram_url.as_deref(),
-                        md.hf_repo.as_deref(),
-                        md.hf_revision.as_deref(),
-                        md.engram_sha256.as_deref(),
-                    )
-                    .await?,
-                )
+            downloaded_bytes += m_dl;
+
+            let engram_path = if spec.engram.is_some() && (e_url.is_some() || hf_repo.is_some()) {
+                let (ep, e_dl) = self
+                    .resolve_weight_blob("engram", e_url, hf_repo, hf_rev, e_sha)
+                    .await?;
+                downloaded_bytes += e_dl;
+                Some(ep)
             } else {
                 None
             };
             load_v17_flat_blobs(&spec, &model_path, engram_path.as_deref())?
         } else {
-            self.fetch_inline_weights(&spec).await?
+            let (c, e, dl) = self.fetch_inline_weights(&spec).await?;
+            downloaded_bytes += dl;
+            (c, e)
         };
 
+        if self.is_stopped() {
+            println!("Training interrupted. Partial progress was not submitted.");
+            return Ok(None);
+        }
+
         println!("[status] preparing");
+        self.ctrl_status("Preparing");
         // Reuse existing BurnComputeEngine across rounds to keep compiled GPU kernels hot!
         if let Some(eng) = self.engine.as_mut() {
             let mut combined = start_core.clone();
@@ -754,72 +1614,234 @@ impl V17CoordinatorClient {
 
         let eff_b = {
             let engine = self.engine.as_mut().expect("engine initialized");
-            if let Some(lr) = cc.and_then(|c| c.target_lr) {
-                if lr.is_finite() && lr > 0.0 {
-                    engine.set_learning_rate(lr);
-                }
-            }
+            // Exact upstream CrowdGPT v1.7 AdamW defaults: wd=0.01, engram_lr=base_lr, clip=1.0
+            engine.set_optimizer_hparams(base_lr, base_lr, V17_WEIGHT_DECAY, V17_GRAD_CLIP_NORM);
             engine.budget_plan().micro_batch.min(req_batch).max(1)
         };
-        let micro_steps_per_opt = grad_accum * (req_batch.div_ceil(eff_b));
-        let tokens_per_window = eff_b * (seq_len + 1);
-        let need_tokens = target_steps * micro_steps_per_opt * tokens_per_window;
 
-        // 2. Fetch training shard slice
-        let ds_cfg = md.dataset_config.clone().unwrap_or(V17DatasetConfig {
-            repo: None,
-            chunk_idx: None,
-            slice_size: None,
-            slot: None,
-            token_bytes: Some(4),
-            chunk_url: None,
-        });
-        let shard_tokens = self.fetch_token_slice(&ds_cfg, need_tokens).await?;
+        // 2. Fetch training shard slice (exact upstream `dataset.py` cohort sizing & slot offset)
+        let ds_cfg = md.dataset_config.clone().unwrap_or_default();
+        let tps = ds_cfg.tokens_per_sample.unwrap_or(seq_len + 1).max(seq_len + 1);
+        let default_tb = if md.is_v17_model(&spec) { 2usize } else { 4usize };
+        let slot = md.resolved_slot(cohort_mode);
+        let (shard_tokens, shard_dl) = self
+            .fetch_token_slice(
+                &ds_cfg,
+                slot,
+                cohort_mode,
+                tps,
+                target_micro_steps,
+                req_batch,
+                default_tb,
+            )
+            .await?;
+        downloaded_bytes += shard_dl;
+        let n_windows = (shard_tokens.len() / tps).max(1);
 
-        // 3. Train local steps emitting exact `burn_backend.py` progress lines
+        // 3. Train local micro-steps matching upstream `rounds.py` + `warmup.py` + `guard.py`
         println!("[status] training");
-        let engine = self.engine.as_mut().expect("engine initialized");
-        let t_train = Instant::now();
-        let mut cursor = (cc.and_then(|c| c.target_seed).unwrap_or(0) as usize) % shard_tokens.len();
-        let mut loss_sum = 0.0_f64;
-        let mut total_tokens = 0usize;
-
-        for s in 1..=target_steps {
-            let t_step = Instant::now();
-            engine.zero_grads();
-            let mut step_loss = 0.0_f64;
-            for _ in 0..micro_steps_per_opt {
-                let mut batch_toks = Vec::with_capacity(tokens_per_window);
-                for _ in 0..tokens_per_window {
-                    batch_toks.push(shard_tokens[cursor]);
-                    cursor += 1;
-                    if cursor >= shard_tokens.len() {
-                        cursor = 0;
-                    }
-                }
-                let rep = engine.forward_backward_microbatch(&batch_toks, eff_b, seq_len)?;
-                step_loss += f64::from(rep.total_loss);
-                total_tokens += rep.tokens;
-            }
-            let _opt = engine.optimizer_step(1.0 / (micro_steps_per_opt as f32))?;
-            let avg_step_loss = (step_loss / (micro_steps_per_opt as f64)) as f32;
-            loss_sum += f64::from(avg_step_loss);
-
-            let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
-            let step_tokens = eff_b * seq_len * micro_steps_per_opt;
-            let tps = (step_tokens as f64) / (step_ms / 1000.0).max(1e-6);
-            let left_min = (target_steps.saturating_sub(s) as f64) * (step_ms / 60_000.0);
-            println!(
-                "[train] step {s}/{target_steps} loss={avg_step_loss:.4} tps={} left={left_min:.2}m",
-                tps.round() as u64
-            );
+        if let Some(c) = &self.cfg.control {
+            c.begin_round(round_num, md.global_step, target_micro_steps as u32);
         }
 
-        let avg_loss = (loss_sum / (target_steps as f64)) as f32;
-        let observed_tok_s = (total_tokens as f64) / t_train.elapsed().as_secs_f64().max(1e-4);
+        let t_train = Instant::now();
+        let mut last_hb_check = Instant::now();
+        let mut cohort_sampler = CohortWindowOrder::new(slot, n_windows);
+        let non_cohort_seed_base: u32 = ((slot & 0xffff) as u32).wrapping_mul(997);
 
-        // 4. Compute flat delta (`end - start`) in canonical Crowd-v1.7 order & encode SPK3/SPK2
-        let end_weights = engine.export_master_weights();
+        let mut micro_step = 0usize;
+        let mut opt_applied = 0usize;
+        let mut opt_skipped = 0usize;
+        let nonfinite_limit = if cohort_mode { 1usize } else { 3usize };
+        let mut loss_sum = 0.0_f64;
+        let mut loss_count = 0usize;
+        let mut total_tokens = 0usize;
+        let mut aborted_reason: Option<String> = None;
+
+        while micro_step < target_micro_steps {
+            if self.is_stopped() {
+                aborted_reason = Some("Training interrupted. Partial progress was not submitted.".into());
+                break;
+            }
+            if !self.cfg.heartbeat_interval.is_zero()
+                && last_hb_check.elapsed() >= self.cfg.heartbeat_interval
+            {
+                last_hb_check = Instant::now();
+                match self
+                    .check_heartbeat_and_rollover(active_round_id, &md.task_id)
+                    .await
+                {
+                    HeartbeatVerdict::Continue => {}
+                    HeartbeatVerdict::EndRound(msg) => {
+                        aborted_reason = Some(msg);
+                        break;
+                    }
+                    HeartbeatVerdict::Rejected(detail) => {
+                        bail!("coordinator rejected this client during the round: {detail}");
+                    }
+                }
+            }
+
+            {
+                let engine = self.engine.as_mut().expect("engine initialized");
+                engine.zero_grads();
+            }
+
+            let mut accum_samples = 0usize;
+            let mut accum_sub_steps = 0usize;
+
+            for mi in 0..grad_accum {
+                if micro_step >= target_micro_steps || self.is_stopped() {
+                    break;
+                }
+                let t_step = Instant::now();
+                // Draw exact `req_batch` windows for this micro-step
+                let window_ids = if cohort_mode {
+                    cohort_sampler.windows_at(micro_step * req_batch, req_batch)
+                } else {
+                    let sd = non_cohort_seed_base
+                        .wrapping_add((micro_step as u32).wrapping_mul(1000))
+                        .wrapping_add(mi as u32);
+                    mt19937::LegacyRandomState::from_u32(sd).randint(n_windows, req_batch)
+                };
+
+                // If VRAM required splitting `req_batch` into smaller `eff_b` sub-batches,
+                // process the EXACT same `window_ids` in chunks of `eff_b`!
+                let mut micro_loss_sum = 0.0_f64;
+                let mut micro_chunks = 0usize;
+                let mut micro_tokens = 0usize;
+
+                let engine = self.engine.as_mut().expect("engine initialized");
+                for chunk in window_ids.chunks(eff_b) {
+                    let cb = chunk.len();
+                    let mut batch_toks = Vec::with_capacity(cb * (seq_len + 1));
+                    for &w_idx in chunk {
+                        let start_off = w_idx * tps;
+                        batch_toks.extend_from_slice(&shard_tokens[start_off..start_off + seq_len + 1]);
+                    }
+                    let rep = engine.forward_backward_microbatch(&batch_toks, cb, seq_len)?;
+                    if rep.total_loss.is_finite() {
+                        micro_loss_sum += f64::from(rep.total_loss) * (cb as f64);
+                    }
+                    micro_chunks += cb;
+                    micro_tokens += rep.tokens;
+                    accum_sub_steps += 1;
+                }
+
+                micro_step += 1;
+                accum_samples += micro_chunks;
+                total_tokens += micro_tokens;
+
+                let step_loss = if micro_chunks > 0 {
+                    (micro_loss_sum / (micro_chunks as f64)) as f32
+                } else {
+                    0.0
+                };
+                if step_loss.is_finite() && micro_chunks > 0 {
+                    loss_sum += f64::from(step_loss);
+                    loss_count += 1;
+                }
+
+                let elapsed_total = t_train.elapsed().as_secs_f64().max(1e-4);
+                let live_tps = (total_tokens as f64) / elapsed_total;
+                let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
+                let rem_steps = target_micro_steps.saturating_sub(micro_step);
+                let left_min = (rem_steps as f64)
+                    * ((elapsed_total * 1000.0 / (micro_step as f64)).max(step_ms * 0.25) / 60_000.0);
+
+                println!(
+                    "[train] step {micro_step}/{target_micro_steps} loss={step_loss:.4} tps={} left={left_min:.2}m",
+                    live_tps.round() as u64
+                );
+                if let Some(c) = &self.cfg.control {
+                    c.record_local_step(micro_step as u32, f64::from(step_loss), live_tps);
+                }
+            }
+
+            if self.is_stopped() || accum_sub_steps == 0 || accum_samples == 0 {
+                if self.is_stopped() {
+                    aborted_reason =
+                        Some("Training interrupted. Partial progress was not submitted.".into());
+                }
+                break;
+            }
+
+            // Linear warmup (upstream `warmup._warmup_lr_scale(applied, warmup_steps)`):
+            // scale = min(1.0, (applied + 1) / warmup_steps) before stepping!
+            let lr_scale = if warmup_steps > 0 {
+                (((opt_applied + 1) as f32) / (warmup_steps as f32)).min(1.0)
+            } else {
+                1.0
+            };
+            let step_lr = base_lr * lr_scale;
+
+            let opt_rep = {
+                let engine = self.engine.as_mut().expect("engine initialized");
+                engine.set_learning_rates(step_lr, step_lr);
+                engine.optimizer_step(1.0 / (accum_sub_steps as f32))?
+            };
+
+            if opt_rep.skipped_overflow {
+                opt_skipped += 1;
+                println!(
+                    "[guard] skipped non-finite optimizer step ({opt_skipped}/{nonfinite_limit}) at micro_step={micro_step}"
+                );
+                if opt_skipped >= nonfinite_limit {
+                    self.clear_solo_ef();
+                    aborted_reason = Some(format!(
+                        "Aborted round after {opt_skipped} non-finite optimizer step(s); partial progress discarded."
+                    ));
+                    break;
+                }
+            } else {
+                opt_applied += 1;
+            }
+        }
+
+        let train_secs = t_train.elapsed().as_secs_f64().max(1e-4);
+        let observed_tok_s = (total_tokens as f64) / train_secs;
+        if !self.is_stopped() && total_tokens > 0 && train_secs >= 0.05 {
+            self.last_observed_tok_s = Some(observed_tok_s);
+        }
+
+        if let Some(reason) = aborted_reason {
+            println!("{reason}");
+            self.ctrl_log(&reason);
+            println!("[status] waiting");
+            return Ok(None);
+        }
+        if cohort_mode && micro_step != target_micro_steps {
+            println!(
+                "[COHORT] only completed {micro_step}/{target_micro_steps} steps; aborting upload"
+            );
+            println!("[status] waiting");
+            return Ok(None);
+        }
+
+        let avg_loss = if loss_count > 0 {
+            (loss_sum / (loss_count as f64)) as f32
+        } else {
+            0.0
+        };
+
+        // 4. Export weights, verify ALL weights are finite (never risk a 24h subnet ban!), and compute delta
+        let end_weights = self
+            .engine
+            .as_ref()
+            .expect("engine initialized")
+            .export_master_weights();
+        let weights_finite = end_weights
+            .values()
+            .all(|v| v.iter().all(|x| x.is_finite()));
+        if !weights_finite {
+            println!(
+                "The trained weights contain NaN/Inf; discarding this task without uploading."
+            );
+            self.clear_solo_ef();
+            println!("[status] waiting");
+            return Ok(None);
+        }
+
         let layout = parameter_layout(&spec);
         let sizes: Vec<usize> = layout.iter().map(|(_, n, _)| *n).collect();
         let total_core: usize = sizes.iter().sum();
@@ -835,7 +1857,7 @@ impl V17CoordinatorClient {
 
         // Use SPK3 on canonical 661,049,233 Crowd-v1.7 model; SPK2 on smaller test models.
         let use_spk3 = total_core == SPK3_MODEL_PARAMS && (sparse_frac - 0.0625).abs() < 1e-6;
-        let use_ef = !cohort_mode;
+        let use_ef = is_solo_task && !cohort_mode;
         let (base_block, base_count, ef_used) = if use_spk3 {
             let ranges = spk3_control_ranges_from_sizes(&sizes);
             let res_opt = if use_ef {
@@ -868,10 +1890,24 @@ impl V17CoordinatorClient {
             (blk, st.entries, use_ef)
         };
 
+        // Persist updated Solo Error-Feedback residual atomically so restarts keep continuity!
+        if ef_used {
+            if let Some(buf) = &self.solo_ef_residual {
+                if let Err(err) = save_solo_ef_residual(&self.cfg.state_dir, buf) {
+                    eprintln!("[v17] warning: could not persist solo_ef_residual.f16: {err}");
+                }
+            }
+        }
+
         // 5. Encode sparse Engram delta (`q4` or `bf16`)
-        let (has_engram, eg_indices, eg_values) = match (&spec.engram, &start_engram, end_weights.get("engram.table.weight")) {
+        let (has_engram, eg_indices, eg_values) = match (
+            &spec.engram,
+            &start_engram,
+            end_weights.get("engram.table.weight"),
+        ) {
             (Some(eg), Some(init_eg), Some(cur_eg)) => {
-                let enc = encode_engram_sparse_delta(cur_eg, init_eg, eg.dim, engram_codec, 0.995, 0.10)?;
+                let enc =
+                    encode_engram_sparse_delta(cur_eg, init_eg, eg.dim, engram_codec, 0.995, 0.10)?;
                 (true, enc.row_indices, enc.row_values_bytes)
             }
             _ => (false, Vec::new(), Vec::new()),
@@ -880,9 +1916,25 @@ impl V17CoordinatorClient {
         let meta = V17SubmitMeta {
             task_id: md.task_id.clone(),
             global_step: md.global_step,
-            steps_completed: target_steps,
+            steps_completed: micro_step,
+            local_steps: micro_step,
+            optimizer_steps: opt_applied,
+            accum: grad_accum,
             tokens_processed: total_tokens,
             avg_loss,
+            loss: avg_loss,
+            cross_check_used: cohort_mode,
+            actual_seed: if cohort_mode {
+                cc.and_then(|c| c.target_seed)
+            } else {
+                None
+            },
+            actual_steps: micro_step,
+            actual_batch_size: req_batch,
+            declared_batch_size: self.cfg.requested_batch.max(1),
+            oom_downscales: 0,
+            paradigm: "backprop".to_owned(),
+            delta_schema: "plain".to_owned(),
             lora_rank: 0,
             is_delta: true,
             weight_format: "bf16".to_owned(),
@@ -908,14 +1960,44 @@ impl V17CoordinatorClient {
         gz.write_all(&eg_values)?;
         let gzip_payload = gz.finish()?;
 
+        // Final rollover check right before uploading (matches `heartbeat.commit()`)
+        if !self.cfg.heartbeat_interval.is_zero() {
+            match self
+                .check_heartbeat_and_rollover(active_round_id, &md.task_id)
+                .await
+            {
+                HeartbeatVerdict::Continue => {}
+                HeartbeatVerdict::EndRound(msg) => {
+                    println!("{msg} Skipping stale upload.");
+                    println!("[status] waiting");
+                    return Ok(None);
+                }
+                HeartbeatVerdict::Rejected(detail) => {
+                    bail!("coordinator rejected this client before upload: {detail}");
+                }
+            }
+        }
+
         // 7. Submit to coordinator
         let accepted = self.submit_delta_gzip(&meta, &gzip_payload).await?;
+        if let Some(c) = &self.cfg.control {
+            c.record_round_complete(
+                total_tokens as u64,
+                false,
+                downloaded_bytes,
+                gzip_payload.len(),
+                avg_loss,
+                observed_tok_s,
+            );
+            c.set_status("Waiting");
+        }
         println!("[status] waiting");
 
         Ok(Some(V17RoundOutcome {
             task_id: md.task_id,
             global_step: md.global_step,
-            steps_completed: target_steps,
+            steps_completed: micro_step,
+            optimizer_steps: opt_applied,
             tokens_processed: total_tokens,
             avg_loss,
             observed_tok_s,
@@ -928,6 +2010,9 @@ impl V17CoordinatorClient {
         let mut completed = 0usize;
         let mut consecutive_failures = 0usize;
         loop {
+            if self.is_stopped() {
+                break;
+            }
             if self.cfg.max_rounds > 0 && completed >= self.cfg.max_rounds {
                 break;
             }
@@ -942,28 +2027,98 @@ impl V17CoordinatorClient {
                         2
                     };
                     println!("Round complete. Next round in {delay}s...");
-                    if delay > 0 {
-                        tokio::time::sleep(Duration::from_secs(delay)).await;
+                    for _ in 0..delay {
+                        if self.is_stopped() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                 }
                 Ok(None) => {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    for _ in 0..5 {
+                        if self.is_stopped() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
                 }
                 Err(e) => {
+                    if self.is_stopped() {
+                        break;
+                    }
                     consecutive_failures += 1;
                     println!(
                         "Round failed ({consecutive_failures} in a row). Retrying in 5s... ({e})"
                     );
+                    self.ctrl_log(&format!("Round failed: {e}"));
                     if self.cfg.max_rounds > 0 && consecutive_failures >= 3 {
                         return Err(e);
                     }
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    for _ in 0..5 {
+                        if self.is_stopped() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
                 }
             }
         }
         println!("[status] idle");
+        self.ctrl_status("Idle");
         Ok(())
     }
+}
+
+// ============================================================================
+// Persistence & Helpers
+// ============================================================================
+
+fn solo_ef_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("solo_ef_residual.f16")
+}
+
+fn load_solo_ef_residual(state_dir: &Path) -> Option<Vec<f16>> {
+    let bytes = std::fs::read(solo_ef_path(state_dir)).ok()?;
+    if bytes.is_empty() || bytes.len() % 2 != 0 {
+        return None;
+    }
+    let out: Vec<f16> = bytes
+        .chunks_exact(2)
+        .map(|c| f16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    Some(out)
+}
+
+fn save_solo_ef_residual(state_dir: &Path, buf: &[f16]) -> Result<()> {
+    let mut raw = Vec::with_capacity(buf.len() * 2);
+    for &v in buf {
+        raw.extend_from_slice(&v.to_le_bytes());
+    }
+    let tmp = state_dir.join(".solo_ef_residual.f16.tmp");
+    let dst = solo_ef_path(state_dir);
+    std::fs::write(&tmp, &raw)?;
+    std::fs::rename(&tmp, &dst)?;
+    Ok(())
+}
+
+fn infer_initial_gpu_name(choice: BackendChoice) -> String {
+    if matches!(choice, BackendChoice::Cpu) {
+        return "CPU (Burn Flex)".to_owned();
+    }
+    let idx = match choice {
+        BackendChoice::Cuda(i) | BackendChoice::Rocm(i) | BackendChoice::Vulkan(i) => i,
+        BackendChoice::Metal | BackendChoice::Auto | BackendChoice::Cpu => 0,
+    };
+    let devs = cg_model_burn::backend::list_physical_devices();
+    if let Some(name) = devs
+        .get(idx)
+        .or_else(|| devs.first())
+        .and_then(|v| v.get("name"))
+        .and_then(|v| v.as_str())
+    {
+        return name.to_owned();
+    }
+    format!("{choice:?}")
 }
 
 fn load_or_create_device_id(state_dir: &Path) -> Result<String> {
@@ -976,11 +2131,17 @@ fn load_or_create_device_id(state_dir: &Path) -> Result<String> {
     }
     let id = format!(
         "cgv2-{:016x}",
-        cg_proto::unix_now_secs().wrapping_mul(6364136223846793005).wrapping_add(1)
+        cg_proto::unix_now_secs()
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1)
     );
     let _ = std::fs::write(&p, &id);
     Ok(id)
 }
+
+// ============================================================================
+// Unit & Protocol E2E Tests
+// ============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -994,21 +2155,100 @@ mod tests {
     };
     use flate2::read::GzDecoder;
     use std::io::Read;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    #[test]
+    fn mt19937_matches_numpy_randomstate_bit_for_bit() {
+        // Golden vectors verified directly against NumPy 2.5.5 `np.random.RandomState`:
+        let p0 = mt19937::LegacyRandomState::from_seed_slice(&[0, 0]).permutation(10);
+        assert_eq!(p0, vec![3, 7, 6, 4, 1, 0, 2, 8, 5, 9]);
+
+        let p1 = mt19937::LegacyRandomState::from_seed_slice(&[12345, 0]).permutation(17);
+        assert_eq!(&p1[..12], &[14, 11, 10, 2, 7, 0, 15, 8, 6, 5, 12, 13]);
+        assert_eq!(&p1[p1.len() - 4..], &[3, 16, 4, 9]);
+
+        let p2 = mt19937::LegacyRandomState::from_seed_slice(&[0xdead_beef, 3]).permutation(64);
+        assert_eq!(&p2[..12], &[5, 63, 26, 51, 35, 4, 21, 43, 1, 50, 42, 0]);
+        assert_eq!(&p2[p2.len() - 4..], &[49, 59, 60, 6]);
+
+        let p3 = mt19937::LegacyRandomState::from_seed_slice(&[42, 1]).permutation(2557);
+        assert_eq!(
+            &p3[..12],
+            &[290, 1615, 2286, 595, 709, 3, 816, 96, 947, 1078, 746, 1351]
+        );
+        assert_eq!(&p3[p3.len() - 4..], &[2367, 2493, 2315, 1087]);
+
+        assert_eq!(
+            mt19937::LegacyRandomState::from_u32(0).randint(100, 4),
+            vec![44, 47, 64, 67]
+        );
+        assert_eq!(
+            mt19937::LegacyRandomState::from_u32(42).randint(2557, 4),
+            vec![860, 1294, 1130, 1095]
+        );
+        assert_eq!(
+            mt19937::LegacyRandomState::from_u32(123456).randint(512, 8),
+            vec![65, 234, 498, 49, 56, 171, 239, 43]
+        );
+    }
+
+    #[test]
+    fn cohort_slice_bytes_matches_upstream_formula() {
+        const MIB: usize = 1024 * 1024;
+        // 566 steps * bs=2 * tps=2049 * 2 bytes = 4.64 MiB -> clamped up to server sub_size 10 MiB
+        assert_eq!(
+            cohort_slice_bytes(10 * MIB, 256 * MIB, 2049, 566, 2, 2),
+            10 * MIB
+        );
+        // Large task exceeding 10 MiB grows to ceil(MiB), capped at 64 MiB
+        assert_eq!(
+            cohort_slice_bytes(10 * MIB, 256 * MIB, 2049, 3000, 2, 2),
+            24 * MIB
+        );
+        assert_eq!(
+            cohort_slice_bytes(10 * MIB, 256 * MIB, 2049, 20000, 2, 2),
+            64 * MIB
+        );
+        // Never exceeds chunk size
+        assert_eq!(
+            cohort_slice_bytes(10 * MIB, 4 * MIB, 2049, 566, 2, 2),
+            4 * MIB
+        );
+    }
+
+    #[test]
+    fn solo_ef_residual_persists_atomically_across_restarts() {
+        let tmp = std::env::temp_dir().join(format!("cg_solo_ef_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let data = vec![
+            f16::from_f32(0.125),
+            f16::from_f32(-0.5),
+            f16::from_f32(3.25),
+            f16::from_f32(0.0),
+        ];
+        save_solo_ef_residual(&tmp, &data).unwrap();
+        let loaded = load_solo_ef_residual(&tmp).expect("reload solo ef");
+        assert_eq!(loaded, data);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     struct MockCoordState {
         inline_blob: Vec<u8>,
         shard_bytes: Vec<u8>,
+        current_round: AtomicU64,
+        rollover_after_task: bool,
         received_submits: Mutex<Vec<Vec<u8>>>,
+        received_task_headers: Mutex<Vec<(String, String)>>,
     }
 
-    #[tokio::test]
-    async fn v17_coordinator_protocol_e2e_mock_round() {
-        let spec = ModelSpec::tiny_v1_7_oracle();
-        let (core_w, engram_w) = cg_model_burn::weights::init_deterministic(&spec, 42);
-        let layout = parameter_layout(&spec);
+    fn build_mock_task_assets(spec: &ModelSpec) -> (Vec<u8>, Vec<u8>) {
+        let (core_w, engram_w) = cg_model_burn::weights::init_deterministic(spec, 42);
+        let layout = parameter_layout(spec);
 
-        // Build inline `/fl/task?format=bf16` payload: u32_le(meta_len) + meta_json + flat BF16 core + BF16 engram
         let mut flat_bf16 = Vec::new();
         for (name, _, _) in &layout {
             for &v in &core_w[name] {
@@ -1030,16 +2270,27 @@ mod tests {
         inline_blob.extend_from_slice(&inline_hdr);
         inline_blob.extend_from_slice(&flat_bf16);
 
-        // Build uint32 token shard
+        // uint16 token shard matching v1.7 default `tokenBytes = 2`
         let mut shard_bytes = Vec::new();
         for i in 0..4096u32 {
-            shard_bytes.extend_from_slice(&((i * 13 + 7) % (spec.vocab_size as u32)).to_le_bytes());
+            let tok = ((i * 13 + 7) % (spec.vocab_size as u32)) as u16;
+            shard_bytes.extend_from_slice(&tok.to_le_bytes());
         }
+        (inline_blob, shard_bytes)
+    }
+
+    #[tokio::test]
+    async fn v17_coordinator_protocol_e2e_mock_round_headers_warmup_and_ef() {
+        let spec = ModelSpec::tiny_v1_7_oracle();
+        let (inline_blob, shard_bytes) = build_mock_task_assets(&spec);
 
         let state = Arc::new(MockCoordState {
             inline_blob,
             shard_bytes,
+            current_round: AtomicU64::new(7),
+            rollover_after_task: false,
             received_submits: Mutex::new(Vec::new()),
+            received_task_headers: Mutex::new(Vec::new()),
         });
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1051,40 +2302,54 @@ mod tests {
         let app = Router::new()
             .route(
                 "/fl/round_status",
-                get(|| async { Json(serde_json::json!({ "current_round": 7, "status": "open" })) }),
+                get(|State(st): State<Arc<MockCoordState>>| async move {
+                    Json(serde_json::json!({
+                        "current_round": st.current_round.load(Ordering::Relaxed),
+                        "status": "open",
+                        "max_round_hours": 2.0,
+                        "round_elapsed_hours": 0.25
+                    }))
+                }),
+            )
+            .route(
+                "/fl/heartbeat",
+                get(|| async { Json(serde_json::json!({ "status": "ok" })) }),
             )
             .route(
                 "/fl/task",
-                get(move |State(st): State<Arc<MockCoordState>>, axum::extract::RawQuery(q): axum::extract::RawQuery| {
+                get(move |State(st): State<Arc<MockCoordState>>, headers: AxumHeaders, axum::extract::RawQuery(q): axum::extract::RawQuery| {
                     let cu = chunk_url_for_route.clone();
                     async move {
                         if q.unwrap_or_default().contains("skip_weights=true") {
+                            let mut hdrs = st.received_task_headers.lock().unwrap();
+                            for (k, v) in &headers {
+                                if let Ok(s) = v.to_str() {
+                                    hdrs.push((k.as_str().to_owned(), s.to_owned()));
+                                }
+                            }
                             let body = serde_json::to_vec(&serde_json::json!({
                                 "taskId": "mock-task-001",
                                 "globalStep": 100,
-                                "localSteps": 2,
+                                "modelVersion": "v1.7",
+                                "localSteps": 4,
                                 "modelConfig": { "maxSeqLen": 32, "version": "v1.7" },
-                                "datasetConfig": { "chunkUrl": cu, "tokenBytes": 4, "sliceSize": 16384, "slot": 0 },
+                                "datasetConfig": { "chunkUrl": cu, "tokenBytes": 2, "subChunkSize": 8192, "tokensPerSample": 33 },
+                                "shardConfig": { "slot": 0 },
                                 "crossCheck": {
                                     "enabled": false,
-                                    "targetLocalSteps": 2,
+                                    "targetLocalSteps": 4,
                                     "targetBatchSize": 1,
-                                    "targetAccumSteps": 1,
+                                    "targetAccumSteps": 2,
                                     "targetSparseFrac": 0.0625,
                                     "targetEngramCodec": "q4",
-                                    "targetLr": 1e-3
+                                    "targetLr": 1e-3,
+                                    "targetWarmupSteps": 2
                                 }
                             }))
                             .unwrap();
-                            (
-                                [(CONTENT_TYPE, "application/json")],
-                                body,
-                            )
+                            ([(CONTENT_TYPE, "application/json")], body)
                         } else {
-                            (
-                                [(CONTENT_TYPE, "application/octet-stream")],
-                                st.inline_blob.clone(),
-                            )
+                            ([(CONTENT_TYPE, "application/octet-stream")], st.inline_blob.clone())
                         }
                     }
                 }),
@@ -1100,6 +2365,10 @@ mod tests {
                         headers.get(CONTENT_ENCODING).and_then(|v| v.to_str().ok()),
                         Some("gzip")
                     );
+                    assert_eq!(
+                        headers.get("x-client-spk3").and_then(|v| v.to_str().ok()),
+                        Some(SPK3_WIRE_TAG)
+                    );
                     st.received_submits.lock().unwrap().push(body.to_vec());
                     Json(serde_json::json!({ "ok": true, "duplicate": false }))
                 }),
@@ -1111,6 +2380,7 @@ mod tests {
         });
 
         let tmp_state = std::env::temp_dir().join(format!("cg_v17_mock_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_state);
         let mut client = V17CoordinatorClient::new(V17ClientConfig {
             server_url: base_url,
             device: BackendChoice::Cpu,
@@ -1123,14 +2393,39 @@ mod tests {
             requested_batch: 1,
             default_seq_len: 32,
             spec: spec.clone(),
+            heartbeat_interval: Duration::from_secs(15),
+            pause_cfg: ActivityPauseConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            stop_flag: None,
+            control: None,
         })
         .unwrap();
 
         let outcome = client.run_one_round(1).await.unwrap().expect("round outcome");
         assert!(outcome.accepted);
         assert_eq!(outcome.task_id, "mock-task-001");
-        assert_eq!(outcome.steps_completed, 2);
+        assert_eq!(outcome.steps_completed, 4);
+        assert_eq!(outcome.optimizer_steps, 2); // 4 micro-steps / accum=2
         assert!(outcome.avg_loss.is_finite());
+
+        // Verify upstream X-Client-* headers were sent on `/fl/task`
+        {
+            let hdrs = state.received_task_headers.lock().unwrap();
+            let find = |name: &str| hdrs.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+            assert_eq!(find("x-client-spk3"), Some("v17-fp32-1"));
+            assert_eq!(find("x-client-delta-codec"), Some("sparse"));
+            assert_eq!(find("x-client-engram-codec"), Some("q4"));
+            assert_eq!(find("x-client-engram"), Some("1"));
+            assert_eq!(find("x-client-target-lr"), Some("1"));
+            assert_eq!(find("x-client-target-warmup"), Some("1"));
+            assert_eq!(find("x-client-optim"), Some("adamw32"));
+            assert_eq!(find("x-client-backend"), Some("CPU"));
+        }
+
+        // Verify Solo-EF residual was persisted atomically to disk
+        assert!(solo_ef_path(&tmp_state).exists());
 
         // Decompress & inspect the exact HTTP POST payload received by the mock coordinator!
         let submits = state.received_submits.lock().unwrap();
@@ -1140,14 +2435,138 @@ mod tests {
         let meta_len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
         let meta: serde_json::Value = serde_json::from_slice(&raw[4..4 + meta_len]).unwrap();
         assert_eq!(meta["taskId"], "mock-task-001");
+        assert_eq!(meta["localSteps"], 4);
+        assert_eq!(meta["optimizerSteps"], 2);
+        assert_eq!(meta["accum"], 2);
         assert_eq!(meta["deltaCodec"], "sparse");
         assert_eq!(meta["engramCodec"], "q4");
         assert_eq!(meta["hasEngram"], true);
+        assert_eq!(meta["errorFeedbackUsed"], true);
         let base_bytes = meta["baseBytes"].as_u64().unwrap() as usize;
         let base_slice = &raw[4 + meta_len..4 + meta_len + base_bytes];
         let dec = cg_codec::spk3::decode_spk2(base_slice, spec.core_param_count()).unwrap();
         assert_eq!(dec.total, spec.core_param_count());
         assert!(dec.values.iter().all(|v| v.is_finite()));
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp_state);
+    }
+
+    #[tokio::test]
+    async fn v17_aborts_stale_round_immediately_on_rollover() {
+        let spec = ModelSpec::tiny_v1_7_oracle();
+        let (inline_blob, shard_bytes) = build_mock_task_assets(&spec);
+
+        let state = Arc::new(MockCoordState {
+            inline_blob,
+            shard_bytes,
+            current_round: AtomicU64::new(10),
+            rollover_after_task: true,
+            received_submits: Mutex::new(Vec::new()),
+            received_task_headers: Mutex::new(Vec::new()),
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let chunk_url = format!("{base_url}/chunks/chunk_0000.bin");
+
+        let chunk_url_for_route = chunk_url.clone();
+        let app = Router::new()
+            .route(
+                "/fl/round_status",
+                get(|State(st): State<Arc<MockCoordState>>| async move {
+                    Json(serde_json::json!({
+                        "current_round": st.current_round.load(Ordering::Relaxed),
+                        "status": "open"
+                    }))
+                }),
+            )
+            .route(
+                "/fl/heartbeat",
+                get(|State(st): State<Arc<MockCoordState>>| async move {
+                    if st.rollover_after_task {
+                        // Simulate coordinator advancing to round 11 mid-training!
+                        st.current_round.store(11, Ordering::Relaxed);
+                    }
+                    Json(serde_json::json!({ "status": "ok" }))
+                }),
+            )
+            .route(
+                "/fl/task",
+                get(move |State(st): State<Arc<MockCoordState>>, axum::extract::RawQuery(q): axum::extract::RawQuery| {
+                    let cu = chunk_url_for_route.clone();
+                    async move {
+                        if q.unwrap_or_default().contains("skip_weights=true") {
+                            let body = serde_json::to_vec(&serde_json::json!({
+                                "taskId": "mock-rollover-001",
+                                "globalStep": 200,
+                                "modelConfig": { "maxSeqLen": 32, "version": "v1.7" },
+                                "datasetConfig": { "chunkUrl": cu, "tokenBytes": 2, "subChunkSize": 8192 },
+                                "crossCheck": {
+                                    "enabled": true,
+                                    "targetSeed": 77,
+                                    "targetLocalSteps": 6,
+                                    "targetBatchSize": 1,
+                                    "targetAccumSteps": 1
+                                }
+                            }))
+                            .unwrap();
+                            ([(CONTENT_TYPE, "application/json")], body)
+                        } else {
+                            ([(CONTENT_TYPE, "application/octet-stream")], st.inline_blob.clone())
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/chunks/chunk_0000.bin",
+                get(|State(st): State<Arc<MockCoordState>>| async move { st.shard_bytes.clone() }),
+            )
+            .route(
+                "/fl/submit",
+                post(|State(st): State<Arc<MockCoordState>>, body: Bytes| async move {
+                    st.received_submits.lock().unwrap().push(body.to_vec());
+                    Json(serde_json::json!({ "ok": true }))
+                }),
+            )
+            .with_state(state.clone());
+
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp_state = std::env::temp_dir().join(format!("cg_v17_rollover_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_state);
+        let mut client = V17CoordinatorClient::new(V17ClientConfig {
+            server_url: base_url,
+            device: BackendChoice::Cpu,
+            layout: "max".into(),
+            vram_limit_bytes: 8 * 1024 * 1024 * 1024,
+            max_rounds: 1,
+            token: None,
+            anon: true,
+            state_dir: tmp_state.clone(),
+            requested_batch: 1,
+            default_seq_len: 32,
+            spec,
+            // Trigger rollover check immediately after the first optimizer step!
+            heartbeat_interval: Duration::from_millis(1),
+            pause_cfg: ActivityPauseConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            stop_flag: None,
+            control: None,
+        })
+        .unwrap();
+
+        let outcome = client.run_one_round(1).await.unwrap();
+        assert!(outcome.is_none(), "stale round must abort cleanly without submitting");
+        assert!(
+            state.received_submits.lock().unwrap().is_empty(),
+            "stale round must NEVER POST /fl/submit"
+        );
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&tmp_state);

@@ -168,8 +168,10 @@ impl HostAdamW {
     pub fn should_decay(name: &str) -> bool {
         name.ends_with(".weight")
             && name != "embed_tokens.weight"
+            && name != "wte.weight"
+            && name != "lm_head.weight"
             && name != "engram.table.weight"
-            && !["norm", "alpha_proj", "beta_proj"]
+            && !["norm", "loop_film", "loop_emb", "alpha_proj", "beta_proj"]
                 .iter()
                 .any(|k| name.contains(k))
     }

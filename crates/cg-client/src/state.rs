@@ -46,6 +46,7 @@ pub struct ClientTelemetrySnapshot {
     pub event_log: Vec<String>,
 }
 
+#[derive(Debug)]
 pub struct ClientControl {
     pub started_at_unix: u64,
     pub stop_requested: AtomicBool,
@@ -53,6 +54,7 @@ pub struct ClientControl {
     inner: Mutex<InnerState>,
 }
 
+#[derive(Debug)]
 struct InnerState {
     volunteer_id: String,
     coord_url: String,

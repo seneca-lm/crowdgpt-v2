@@ -69,8 +69,8 @@ enum Command {
         warmup: usize,
         #[arg(long, default_value_t = 4)]
         steps: usize,
-        #[arg(long, default_value_t = 8.0)]
-        vram_limit_gb: f64,
+        #[arg(long)]
+        vram_limit_gb: Option<f64>,
         /// Optional DRM card sysfs path (e.g. /sys/class/drm/card1/device/mem_info_vram_used)
         /// for hardware-level peak VRAM sampling across both ROCm and Vulkan.
         #[arg(long)]
@@ -226,6 +226,12 @@ fn rel_l2(got: &[f32], want: &[f32]) -> f64 {
 }
 
 fn main() -> Result<()> {
+    if std::env::var_os("CUBECL_WGPU_MAX_TASKS").is_none() {
+        // SAFETY: executed at process entry before spawning any background threads or GPU runtimes.
+        unsafe {
+            std::env::set_var("CUBECL_WGPU_MAX_TASKS", "32");
+        }
+    }
     let cli = Cli::parse();
     match cli.cmd {
         Command::Devices => {
@@ -597,11 +603,19 @@ fn main() -> Result<()> {
             if let Some(c) = ce_chunk {
                 spec.chunked_ce_tokens = c;
             }
-            let vram_limit_bytes = (vram_limit_gb * 1024.0 * 1024.0 * 1024.0) as u64;
+            let (vram_limit_bytes, vram_auto) =
+                cg_model_burn::resolve_vram_limit_bytes(device, vram_limit_gb);
             let (stop_mon, peak_vram, base_vram) = spawn_vram_monitor(vram_sysfs.clone());
 
             let t_init = Instant::now();
-            eprintln!("[gate0] initializing {} on {:?} ({:?})...", spec.name, device, dtype);
+            eprintln!(
+                "[gate0] initializing {} on {:?} ({:?}, vram_budget={:.2} GiB {})...",
+                spec.name,
+                device,
+                dtype,
+                vram_limit_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                if vram_auto { "auto" } else { "explicit" },
+            );
             let mut engine = BurnComputeEngine::new(
                 spec.clone(),
                 device,

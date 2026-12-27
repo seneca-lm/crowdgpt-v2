@@ -1201,9 +1201,107 @@ mod cuda_blas {
 pub fn cuda_compute_capability(dev_idx: usize) -> Option<(i32, i32)> {
     #[cfg(feature = "cuda")]
     {
-        cuda_blas::compute_capability(dev_idx)
+        if let Some(cap) = cuda_blas::compute_capability(dev_idx) {
+            return Some(cap);
+        }
+        // Fallback if cuBLAS was disabled via CG_DISABLE_NATIVE_BLAS=1: query libcuda directly.
+        type CuInitFn = unsafe extern "C" fn(u32) -> c_int;
+        type CuDeviceGetAttributeFn = unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int;
+        #[cfg(windows)]
+        let cands = &["nvcuda.dll"][..];
+        #[cfg(not(windows))]
+        let cands = &["libcuda.so.1", "libcuda.so"][..];
+        for name in cands {
+            if let Ok(lib) = unsafe { libloading::Library::new(name) } {
+                unsafe {
+                    if let Ok(cu_init) = lib.get::<CuInitFn>(b"cuInit\0") {
+                        let _ = cu_init(0);
+                    }
+                    if let Ok(get_attr) = lib.get::<CuDeviceGetAttributeFn>(b"cuDeviceGetAttribute\0") {
+                        let (mut maj, mut min) = (0 as c_int, 0 as c_int);
+                        if get_attr(&mut maj, 75, dev_idx as c_int) == 0
+                            && get_attr(&mut min, 76, dev_idx as c_int) == 0
+                        {
+                            return Some((maj as i32, min as i32));
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
     #[cfg(not(feature = "cuda"))]
+    {
+        let _ = dev_idx;
+        None
+    }
+}
+
+/// Queries total physical VRAM (in bytes) of a CUDA GPU via `cuDeviceTotalMem_v2` (zero static link).
+#[inline]
+pub fn cuda_device_vram_bytes(dev_idx: usize) -> Option<u64> {
+    #[cfg(feature = "cuda")]
+    {
+        type CuInitFn = unsafe extern "C" fn(u32) -> c_int;
+        type CuDeviceTotalMemFn = unsafe extern "C" fn(*mut usize, c_int) -> c_int;
+        #[cfg(windows)]
+        let cands = &["nvcuda.dll"][..];
+        #[cfg(not(windows))]
+        let cands = &["libcuda.so.1", "libcuda.so"][..];
+        for name in cands {
+            if let Ok(lib) = unsafe { libloading::Library::new(name) } {
+                unsafe {
+                    if let Ok(cu_init) = lib.get::<CuInitFn>(b"cuInit\0") {
+                        let _ = cu_init(0);
+                    }
+                    let total_fn = lib
+                        .get::<CuDeviceTotalMemFn>(b"cuDeviceTotalMem_v2\0")
+                        .or_else(|_| lib.get::<CuDeviceTotalMemFn>(b"cuDeviceTotalMem\0"));
+                    if let Ok(f) = total_fn {
+                        let mut bytes: usize = 0;
+                        if f(&mut bytes, dev_idx as c_int) == 0 && bytes > 0 {
+                            return Some(bytes as u64);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = dev_idx;
+        None
+    }
+}
+
+/// Queries total physical VRAM (in bytes) of a ROCm/HIP GPU via `hipDeviceTotalMem` (zero static link).
+#[inline]
+pub fn hip_device_vram_bytes(dev_idx: usize) -> Option<u64> {
+    #[cfg(feature = "rocm")]
+    {
+        type HipDeviceTotalMemFn = unsafe extern "C" fn(*mut usize, c_int) -> c_int;
+        let cands = &[
+            "libamdhip64.so",
+            "libamdhip64.so.7",
+            "libamdhip64.so.6",
+            "/opt/rocm/lib/libamdhip64.so",
+        ];
+        for name in cands {
+            if let Ok(lib) = unsafe { libloading::Library::new(name) } {
+                unsafe {
+                    if let Ok(f) = lib.get::<HipDeviceTotalMemFn>(b"hipDeviceTotalMem\0") {
+                        let mut bytes: usize = 0;
+                        if f(&mut bytes, dev_idx as c_int) == 0 && bytes > 0 {
+                            return Some(bytes as u64);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(feature = "rocm"))]
     {
         let _ = dev_idx;
         None

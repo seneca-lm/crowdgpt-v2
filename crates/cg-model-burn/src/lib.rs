@@ -9,7 +9,9 @@ pub mod ops;
 pub mod safetensors_io;
 pub mod weights;
 
-pub use backend::open_device;
+pub use backend::{
+    cuda_compute_capability_tag, detect_device_vram_bytes, open_device, resolve_vram_limit_bytes,
+};
 pub use burn;
 pub use engine::BurnComputeEngine;
 pub use safetensors_io::{

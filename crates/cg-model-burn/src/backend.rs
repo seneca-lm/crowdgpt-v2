@@ -95,7 +95,8 @@ pub fn open_device(
 
     // NVIDIA CUDA architecture guard (Pascal sm_60 -> Blackwell RTX 50-series sm_120):
     // - BF16 Tensor Cores require Ampere sm_80+ (RTX 30xx/40xx/50xx, A100/H100).
-    // - Fast FP16 requires Pascal sm_60+ / Turing sm_75+ (GTX 10/16/RTX 20 use F16/F32 cleanly).
+    // - Fast FP16 Tensor Cores / 2:1 FP16 require Volta/Turing sm_70+ (RTX 20xx+, GTX 16xx sm_75).
+    //   Pascal (GTX 10-series sm_61) only has 1/64-rate FP16, so force clean FP32 below sm_70.
     #[cfg(feature = "cuda")]
     if let Some(cuda_idx) = match choice {
         BackendChoice::Cuda(i) => Some(i),
@@ -106,7 +107,7 @@ pub fn open_device(
             if maj < 8 {
                 supports_bf16 = false;
             }
-            if maj < 6 {
+            if maj < 7 {
                 supports_f16 = false;
             }
             device_name = format!("{device_name} (sm_{maj}{min})");
@@ -173,4 +174,344 @@ pub fn list_physical_devices() -> Vec<serde_json::Value> {
             })
         })
         .collect()
+}
+
+/// Returns `"sm_XX"` ONLY when `choice` resolves to an NVIDIA CUDA backend (matching upstream
+/// CrowdGPT `X-Client-Compute-Cap` pooling semantics where ROCm/Vulkan/Metal/CPU leave it empty).
+pub fn cuda_compute_capability_tag(choice: BackendChoice) -> Option<String> {
+    #[cfg(feature = "cuda")]
+    {
+        let idx = match choice {
+            BackendChoice::Cuda(i) => Some(i),
+            #[cfg(not(feature = "metal"))]
+            BackendChoice::Auto => Some(0),
+            _ => None,
+        }?;
+        let (maj, min) = crate::kernels::native_blas::cuda_compute_capability(idx)?;
+        Some(format!("sm_{maj}{min}"))
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = choice;
+        None
+    }
+}
+
+#[cfg(feature = "vulkan")]
+fn vulkan_device_vram_bytes(dev_idx: usize) -> Option<u64> {
+    use core::ffi::{c_char, c_void};
+
+    const VK_SUCCESS: i32 = 0;
+    const VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: u32 = 1;
+    const VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: u32 = 2;
+    const VK_MEMORY_HEAP_DEVICE_LOCAL_BIT: u32 = 0x1;
+
+    #[repr(C)]
+    struct VkInstanceCreateInfo {
+        s_type: u32,
+        p_next: *const c_void,
+        flags: u32,
+        p_application_info: *const c_void,
+        enabled_layer_count: u32,
+        pp_enabled_layer_names: *const *const c_char,
+        enabled_extension_count: u32,
+        pp_enabled_extension_names: *const *const c_char,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct VkMemoryType {
+        property_flags: u32,
+        heap_index: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct VkMemoryHeap {
+        size: u64,
+        flags: u32,
+        _pad: u32,
+    }
+
+    #[repr(C)]
+    struct VkPhysicalDeviceMemoryProperties {
+        memory_type_count: u32,
+        memory_types: [VkMemoryType; 32],
+        memory_heap_count: u32,
+        memory_heaps: [VkMemoryHeap; 16],
+    }
+
+    #[repr(C, align(8))]
+    struct VkPhysicalDevicePropertiesHead {
+        api_version: u32,
+        driver_version: u32,
+        vendor_id: u32,
+        device_id: u32,
+        device_type: u32,
+        _rest: [u8; 2048],
+    }
+
+    type VkCreateInstanceFn =
+        unsafe extern "system" fn(*const VkInstanceCreateInfo, *const c_void, *mut *mut c_void) -> i32;
+    type VkDestroyInstanceFn = unsafe extern "system" fn(*mut c_void, *const c_void);
+    type VkEnumeratePhysicalDevicesFn =
+        unsafe extern "system" fn(*mut c_void, *mut u32, *mut *mut c_void) -> i32;
+    type VkGetPhysicalDevicePropertiesFn =
+        unsafe extern "system" fn(*mut c_void, *mut VkPhysicalDevicePropertiesHead);
+    type VkGetPhysicalDeviceMemoryPropertiesFn =
+        unsafe extern "system" fn(*mut c_void, *mut VkPhysicalDeviceMemoryProperties);
+
+    #[cfg(windows)]
+    let cands = &["vulkan-1.dll"][..];
+    #[cfg(target_os = "macos")]
+    let cands = &["libvulkan.1.dylib", "libvulkan.dylib", "libMoltenVK.dylib"][..];
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let cands = &["libvulkan.so.1", "libvulkan.so"][..];
+
+    let lib = cands
+        .iter()
+        .find_map(|name| unsafe { libloading::Library::new(name).ok() })?;
+
+    unsafe {
+        let create_inst = *lib.get::<VkCreateInstanceFn>(b"vkCreateInstance\0").ok()?;
+        let destroy_inst = *lib.get::<VkDestroyInstanceFn>(b"vkDestroyInstance\0").ok()?;
+        let enum_devs = *lib
+            .get::<VkEnumeratePhysicalDevicesFn>(b"vkEnumeratePhysicalDevices\0")
+            .ok()?;
+        let get_props = *lib
+            .get::<VkGetPhysicalDevicePropertiesFn>(b"vkGetPhysicalDeviceProperties\0")
+            .ok()?;
+        let get_mem_props = *lib
+            .get::<VkGetPhysicalDeviceMemoryPropertiesFn>(b"vkGetPhysicalDeviceMemoryProperties\0")
+            .ok()?;
+
+        let info = VkInstanceCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            p_next: core::ptr::null(),
+            flags: 0,
+            p_application_info: core::ptr::null(),
+            enabled_layer_count: 0,
+            pp_enabled_layer_names: core::ptr::null(),
+            enabled_extension_count: 0,
+            pp_enabled_extension_names: core::ptr::null(),
+        };
+        let mut instance: *mut c_void = core::ptr::null_mut();
+        if create_inst(&info, core::ptr::null(), &mut instance) != VK_SUCCESS || instance.is_null() {
+            return None;
+        }
+
+        let mut count: u32 = 0;
+        if enum_devs(instance, &mut count, core::ptr::null_mut()) != VK_SUCCESS || count == 0 {
+            destroy_inst(instance, core::ptr::null());
+            return None;
+        }
+        let mut devs = vec![core::ptr::null_mut::<c_void>(); count as usize];
+        if enum_devs(instance, &mut count, devs.as_mut_ptr()) != VK_SUCCESS {
+            destroy_inst(instance, core::ptr::null());
+            return None;
+        }
+        devs.truncate(count as usize);
+
+        let mut discrete = Vec::new();
+        let mut all = Vec::new();
+        for &dev in &devs {
+            let mut props: VkPhysicalDevicePropertiesHead = core::mem::zeroed();
+            get_props(dev, &mut props);
+            let mut mem: VkPhysicalDeviceMemoryProperties = core::mem::zeroed();
+            get_mem_props(dev, &mut mem);
+            let n_heaps = (mem.memory_heap_count as usize).min(16);
+            let mut device_local_bytes = 0u64;
+            for h in &mem.memory_heaps[..n_heaps] {
+                if (h.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0 {
+                    device_local_bytes = device_local_bytes.saturating_add(h.size);
+                }
+            }
+            if device_local_bytes > 0 {
+                all.push(device_local_bytes);
+                if props.device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU {
+                    discrete.push(device_local_bytes);
+                }
+            }
+        }
+
+        destroy_inst(instance, core::ptr::null());
+
+        if !discrete.is_empty() {
+            discrete.get(dev_idx).or_else(|| discrete.first()).copied()
+        } else {
+            all.get(dev_idx).or_else(|| all.first()).copied()
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", any(feature = "rocm", feature = "vulkan")))]
+fn linux_drm_vram_bytes(dev_idx: usize) -> Option<u64> {
+    let mut cards: Vec<(String, u64)> = Vec::new();
+    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
+    for ent in entries.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("card") || name.contains('-') {
+            continue;
+        }
+        let p = ent.path().join("device/mem_info_vram_total");
+        if let Ok(raw) = std::fs::read_to_string(p) {
+            if let Ok(bytes) = raw.trim().parse::<u64>() {
+                if bytes > 0 {
+                    cards.push((name, bytes));
+                }
+            }
+        }
+    }
+    cards.sort_by(|a, b| a.0.cmp(&b.0));
+    if cards.is_empty() {
+        return None;
+    }
+    // Respect HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES when a single GPU index is pinned.
+    let pinned_idx = std::env::var("HIP_VISIBLE_DEVICES")
+        .or_else(|_| std::env::var("ROCR_VISIBLE_DEVICES"))
+        .ok()
+        .and_then(|s| s.split(',').nth(dev_idx)?.trim().parse::<usize>().ok());
+    let target = pinned_idx.unwrap_or(dev_idx);
+    cards.get(target).or_else(|| cards.first()).map(|(_, b)| *b)
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+fn macos_unified_vram_bytes() -> Option<u64> {
+    let out = std::process::Command::new("sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        .ok()?;
+    let bytes = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    // Apple Silicon allows ~75% of unified memory for Metal GPU buffers.
+    Some(bytes.saturating_mul(3) / 4)
+}
+
+/// Auto-detects total physical GPU VRAM (in bytes) across CUDA, ROCm, Vulkan (Windows/Linux),
+/// and Metal (macOS unified memory) without static driver dependencies.
+pub fn detect_device_vram_bytes(choice: BackendChoice) -> Option<u64> {
+    match choice {
+        BackendChoice::Cpu => None,
+        #[cfg(feature = "cuda")]
+        BackendChoice::Cuda(idx) => crate::kernels::native_blas::cuda_device_vram_bytes(idx),
+        #[cfg(not(feature = "cuda"))]
+        BackendChoice::Cuda(_) => None,
+        #[cfg(feature = "rocm")]
+        BackendChoice::Rocm(idx) => {
+            if let Some(b) = crate::kernels::native_blas::hip_device_vram_bytes(idx) {
+                return Some(b);
+            }
+            #[cfg(target_os = "linux")]
+            {
+                linux_drm_vram_bytes(idx)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                None
+            }
+        }
+        #[cfg(not(feature = "rocm"))]
+        BackendChoice::Rocm(_) => None,
+        #[cfg(feature = "vulkan")]
+        BackendChoice::Vulkan(idx) => {
+            if let Some(b) = vulkan_device_vram_bytes(idx) {
+                return Some(b);
+            }
+            #[cfg(target_os = "linux")]
+            {
+                linux_drm_vram_bytes(idx)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                None
+            }
+        }
+        #[cfg(not(feature = "vulkan"))]
+        BackendChoice::Vulkan(_) => None,
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        BackendChoice::Metal => macos_unified_vram_bytes(),
+        #[cfg(not(all(feature = "metal", target_os = "macos")))]
+        BackendChoice::Metal => None,
+        BackendChoice::Auto => {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            {
+                return macos_unified_vram_bytes();
+            }
+            #[cfg(all(not(feature = "metal"), feature = "cuda"))]
+            {
+                return crate::kernels::native_blas::cuda_device_vram_bytes(0);
+            }
+            #[cfg(all(not(feature = "metal"), not(feature = "cuda"), feature = "rocm"))]
+            {
+                return detect_device_vram_bytes(BackendChoice::Rocm(0));
+            }
+            #[cfg(all(
+                not(feature = "metal"),
+                not(feature = "cuda"),
+                not(feature = "rocm"),
+                feature = "vulkan"
+            ))]
+            {
+                return detect_device_vram_bytes(BackendChoice::Vulkan(0));
+            }
+            #[cfg(all(
+                not(feature = "metal"),
+                not(feature = "cuda"),
+                not(feature = "rocm"),
+                not(feature = "vulkan")
+            ))]
+            {
+                None
+            }
+        }
+    }
+}
+
+/// Computes the safe usable VRAM budget from an explicit `--vram-gb` override or auto-detected
+/// hardware VRAM (reserving 512 MiB for OS/display headroom; falls back to 8 GiB if undetectable).
+/// Returns `(vram_limit_bytes, was_auto_detected)`.
+pub fn resolve_vram_limit_bytes(choice: BackendChoice, explicit_gb: Option<f64>) -> (u64, bool) {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+
+    if let Some(gb) = explicit_gb {
+        if gb.is_finite() && gb > 0.0 {
+            let bytes = (gb.max(4.0) * (GIB as f64)) as u64;
+            return (bytes, false);
+        }
+    }
+    if let Some(total) = detect_device_vram_bytes(choice) {
+        let usable = if total >= 6 * GIB {
+            total.saturating_sub(512 * MIB).max(6 * GIB)
+        } else {
+            (total.saturating_mul(9) / 10).max(4 * GIB)
+        };
+        return (usable, true);
+    }
+    (8 * GIB, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_vram_limit_explicit_override_and_cpu_fallback() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let (bytes, auto) = resolve_vram_limit_bytes(BackendChoice::Cpu, Some(28.0));
+        assert!(!auto);
+        assert_eq!(bytes, 28 * GIB);
+
+        // Explicit floor clamp at 4 GiB
+        let (bytes_min, auto_min) = resolve_vram_limit_bytes(BackendChoice::Cpu, Some(2.0));
+        assert!(!auto_min);
+        assert_eq!(bytes_min, 4 * GIB);
+
+        // CPU auto fallback is 8 GiB
+        let (bytes_cpu, auto_cpu) = resolve_vram_limit_bytes(BackendChoice::Cpu, None);
+        assert!(!auto_cpu);
+        assert_eq!(bytes_cpu, 8 * GIB);
+    }
 }

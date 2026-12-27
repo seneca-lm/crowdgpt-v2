@@ -604,6 +604,50 @@ impl BurnComputeEngine {
         }
     }
 
+    /// Updates both base and Engram learning rates simultaneously (used for linear warmup).
+    pub fn set_learning_rates(&mut self, lr: f32, engram_lr: f32) {
+        if lr.is_finite() && lr > 0.0 {
+            self.host_optim.config.lr = lr;
+            if let Some(g_opt) = self.gpu_optim.as_mut() {
+                g_opt.config.lr = lr;
+            }
+        }
+        if engram_lr.is_finite() && engram_lr > 0.0 {
+            self.host_optim.config.engram_lr = engram_lr;
+            if let Some(g_opt) = self.gpu_optim.as_mut() {
+                g_opt.config.engram_lr = engram_lr;
+            }
+        }
+    }
+
+    /// Configures all AdamW hyperparameters across both `HostAdamW` and `GpuAdamW`.
+    pub fn set_optimizer_hparams(
+        &mut self,
+        lr: f32,
+        engram_lr: f32,
+        weight_decay: f32,
+        grad_clip_norm: f32,
+    ) {
+        let apply = |cfg: &mut HostAdamWConfig| {
+            if lr.is_finite() && lr > 0.0 {
+                cfg.lr = lr;
+            }
+            if engram_lr.is_finite() && engram_lr > 0.0 {
+                cfg.engram_lr = engram_lr;
+            }
+            if weight_decay.is_finite() && weight_decay >= 0.0 {
+                cfg.weight_decay = weight_decay;
+            }
+            if grad_clip_norm.is_finite() && grad_clip_norm >= 0.0 {
+                cfg.grad_clip_norm = grad_clip_norm;
+            }
+        };
+        apply(&mut self.host_optim.config);
+        if let Some(g_opt) = self.gpu_optim.as_mut() {
+            apply(&mut g_opt.config);
+        }
+    }
+
     pub fn gpu_grads_is_empty(&self) -> bool {
         self.gpu_grads.is_empty()
     }
@@ -757,6 +801,9 @@ impl BurnComputeEngine {
             tbl.m.fill(0.0);
             tbl.v.fill(0.0);
             tbl.zero_grads();
+        }
+        if self.grad_scaler.is_enabled() {
+            self.grad_scaler = GradScaler::for_precision(self.caps.active_precision);
         }
         Ok(())
     }

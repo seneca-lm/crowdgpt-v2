@@ -18,6 +18,10 @@ use clap::{Parser, Subcommand};
 use sha2::{Digest, Sha256};
 use std::io::IsTerminal;
 use std::path::PathBuf;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 #[derive(Parser)]
@@ -54,8 +58,8 @@ enum Command {
         device: BackendChoice,
         #[arg(long, default_value = "auto")]
         dtype: PrecisionMode,
-        #[arg(long, default_value_t = 8.0)]
-        vram_limit_gb: f64,
+        #[arg(long)]
+        vram_limit_gb: Option<f64>,
         #[arg(long, default_value_t = 1)]
         batch: usize,
         #[arg(long, default_value_t = 512)]
@@ -76,8 +80,8 @@ enum Command {
         device: BackendChoice,
         #[arg(long, default_value = "auto")]
         dtype: PrecisionMode,
-        #[arg(long, default_value_t = 8.0)]
-        vram_limit_gb: f64,
+        #[arg(long)]
+        vram_limit_gb: Option<f64>,
         #[arg(long, default_value_t = 1)]
         batch: usize,
         #[arg(long, default_value_t = 32)]
@@ -122,8 +126,9 @@ enum Command {
         layout: String,
         #[arg(long, default_value_t = 0)]
         rounds: usize,
-        #[arg(long, default_value_t = 8.0)]
-        vram_gb: f64,
+        /// Optional VRAM budget cap in GiB (auto-detected from GPU hardware when omitted).
+        #[arg(long)]
+        vram_gb: Option<f64>,
         #[arg(long)]
         v17: bool,
         #[arg(long)]
@@ -141,6 +146,18 @@ enum Command {
         batch: usize,
         #[arg(long, default_value_t = 2048)]
         seq_len: usize,
+        /// Optional local Web Dashboard address for standalone `run --v17` (disabled by default under `--no-tui`).
+        #[arg(long)]
+        web_listen: Option<String>,
+        /// Disable the embedded local Web Dashboard server.
+        #[arg(long)]
+        no_web: bool,
+        /// Disable automatic Gaming/Activity pause detection.
+        #[arg(long)]
+        no_gaming_pause: bool,
+        /// Extra process names that should trigger auto-pause (may be repeated).
+        #[arg(long = "pause-on-proc")]
+        pause_on_proc: Vec<String>,
     },
     /// Check for an Ed25519-signed binary update and optionally apply it atomically.
     Update {
@@ -185,8 +202,20 @@ fn preset_spec(name: &str) -> Result<ModelSpec> {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // Default CubeCL/wgpu command batching to 32 (optimal +5-15% throughput on Vulkan RADV/Windows
+    // without overflowing command buffers) whenever the user or wrapper has not set it explicitly.
+    if std::env::var_os("CUBECL_WGPU_MAX_TASKS").is_none() {
+        // SAFETY: executed at process entry before spawning any background threads or tokio runtime.
+        unsafe {
+            std::env::set_var("CUBECL_WGPU_MAX_TASKS", "32");
+        }
+    }
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     let cli = Cli::parse();
     if cli.check {
         match BurnComputeEngine::new(
@@ -251,13 +280,15 @@ async fn main() -> Result<()> {
             duration_secs,
         } => {
             let spec = preset_spec(&preset)?;
+            let (vram_limit_bytes, _) =
+                cg_model_burn::resolve_vram_limit_bytes(device, vram_limit_gb);
             let mut worker = VolunteerWorker::new(
                 "bench",
                 "http://127.0.0.1:0",
                 spec.clone(),
                 device,
                 dtype,
-                (vram_limit_gb * 1024.0 * 1024.0 * 1024.0) as u64,
+                vram_limit_bytes,
                 batch,
                 seq_len,
                 1.0,
@@ -295,13 +326,16 @@ async fn main() -> Result<()> {
             pause_on_proc,
         } => {
             let spec = preset_spec(&preset)?;
+            let (vram_limit_bytes, _) =
+                cg_model_burn::resolve_vram_limit_bytes(device, vram_limit_gb);
+            let resolved_vram_gb = (vram_limit_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
             let mut worker = VolunteerWorker::new(
                 volunteer_id.clone(),
                 coord.clone(),
                 spec.clone(),
                 device,
                 dtype,
-                (vram_limit_gb * 1024.0 * 1024.0 * 1024.0) as u64,
+                vram_limit_bytes,
                 batch,
                 seq_len,
                 calibrated_tok_s,
@@ -332,7 +366,7 @@ async fn main() -> Result<()> {
                 caps.backend.clone(),
                 caps.device_name.clone(),
                 format!("{:?}", caps.active_precision).to_ascii_lowercase(),
-                vram_limit_gb,
+                resolved_vram_gb,
                 calibrated_tok_s,
                 rounds,
                 !no_gaming_pause,
@@ -417,7 +451,7 @@ async fn main() -> Result<()> {
         }
         Command::Run {
             server,
-            no_tui: _,
+            no_tui,
             device,
             layout,
             rounds,
@@ -430,8 +464,14 @@ async fn main() -> Result<()> {
             offline_steps,
             batch,
             seq_len,
+            web_listen,
+            no_web,
+            no_gaming_pause,
+            pause_on_proc,
         } => {
-            let vram_limit_bytes = (vram_gb.max(4.0) * 1024.0 * 1024.0 * 1024.0) as u64;
+            let (vram_limit_bytes, vram_auto) =
+                cg_model_burn::resolve_vram_limit_bytes(device, vram_gb);
+            let resolved_vram_gb = (vram_limit_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
             let spec = if v17 || offline_v17_model.is_some() {
                 ModelSpec::crowd_v1_7()
             } else {
@@ -440,6 +480,10 @@ async fn main() -> Result<()> {
 
             // Offline Crowd-v1.7 local training/verification mode (emits exact burn_backend.py protocol!)
             if let Some(model_blob) = offline_v17_model {
+                println!(
+                    "VRAM budget: {resolved_vram_gb:.2} GiB ({})",
+                    if vram_auto { "auto-detected" } else { "configured" }
+                );
                 println!("[status] preparing");
                 let mut engine = BurnComputeEngine::from_v17_flat_blobs(
                     spec.clone(),
@@ -495,10 +539,81 @@ async fn main() -> Result<()> {
 
             // Live CrowdGPT v1.7 coordinator mode (`--v17`): exact `/fl/round_status`, `/fl/task`,
             // HF content-addressed blob cache, Range-GET shards, SPK3/SPK2 + Engram Q4/BF16,
-            // direct & chunked `/fl/submit`, and `burn_backend.py` log lines.
+            // direct & chunked `/fl/submit`, round-rollover abort, and `burn_backend.py` log lines.
             if v17 {
+                println!(
+                    "VRAM budget: {resolved_vram_gb:.2} GiB ({})",
+                    if vram_auto { "auto-detected" } else { "configured" }
+                );
                 let token = std::env::var("CROWDGPT_TOKEN").ok().filter(|s| !s.is_empty());
-                let resolved_state_dir = state_dir.unwrap_or_else(|| PathBuf::from("./crowdgpt-v17-state"));
+                let resolved_state_dir =
+                    state_dir.unwrap_or_else(|| PathBuf::from("./crowdgpt-v17-state"));
+
+                let stop_flag = Arc::new(AtomicBool::new(false));
+                let stop_for_sig = stop_flag.clone();
+
+                // When launched by `burn_backend.py` with `--no-tui`, keep the embedded Web Dashboard
+                // off by default unless the user explicitly passed `--web-listen`; standalone runs
+                // enable it unless `--no-web` is set.
+                let effective_web_addr = if no_web {
+                    None
+                } else if let Some(addr) = web_listen {
+                    Some(addr)
+                } else if !no_tui {
+                    Some("127.0.0.1:7860".to_owned())
+                } else {
+                    None
+                };
+
+                let (control, web_handle) = if let Some(addr) = effective_web_addr {
+                    let ctrl = ClientControl::new(
+                        if anon { "anon".into() } else { "v17-rust".into() },
+                        server.clone(),
+                        Some(format!("http://{addr}")),
+                        spec.name.clone(),
+                        format!("{device:?}").to_ascii_lowercase(),
+                        format!("{device:?}"),
+                        "auto".into(),
+                        resolved_vram_gb,
+                        0.0,
+                        rounds,
+                        !no_gaming_pause,
+                    );
+                    let handle = match spawn_web_dashboard(&addr, ctrl.clone()).await {
+                        Ok((bound_url, h)) => {
+                            ctrl.push_log(format!("Local Web Dashboard listening at {bound_url}"));
+                            eprintln!("[client] local Web Dashboard listening at {bound_url}");
+                            Some(h)
+                        }
+                        Err(e) => {
+                            ctrl.push_log(format!("Web Dashboard disabled (bind failed: {e})"));
+                            None
+                        }
+                    };
+                    (Some(ctrl), handle)
+                } else {
+                    (None, None)
+                };
+
+                let ctrl_for_sig = control.clone();
+                let sig_task = tokio::spawn(async move {
+                    if tokio::signal::ctrl_c().await.is_ok() {
+                        stop_for_sig.store(true, Ordering::Relaxed);
+                        if let Some(c) = ctrl_for_sig {
+                            c.request_stop();
+                        }
+                    }
+                });
+
+                // Avoid fighting Python wrapper's own activity pause when `--no-tui` is used
+                // unless user explicitly added `--pause-on-proc`.
+                let pause_enabled = !no_gaming_pause && (!no_tui || !pause_on_proc.is_empty());
+                let pause_cfg = ActivityPauseConfig {
+                    enabled: pause_enabled,
+                    ..Default::default()
+                }
+                .with_extra_processes(&pause_on_proc);
+
                 let mut client = V17CoordinatorClient::new(V17ClientConfig {
                     server_url: server,
                     device,
@@ -511,9 +626,17 @@ async fn main() -> Result<()> {
                     requested_batch: batch,
                     default_seq_len: seq_len,
                     spec,
+                    heartbeat_interval: Duration::from_secs(15),
+                    pause_cfg,
+                    stop_flag: Some(stop_flag),
+                    control,
                 })?;
-                client.run_loop().await?;
-                return Ok(());
+                let res = client.run_loop().await;
+                sig_task.abort();
+                if let Some(h) = web_handle {
+                    h.abort();
+                }
+                return res;
             }
 
             // Live v2 coordinator mode: connect via VolunteerWorker emitting burn_backend.py status lines
