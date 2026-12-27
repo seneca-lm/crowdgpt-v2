@@ -34,6 +34,13 @@ enum Command {
         #[arg(long, default_value = "auto")]
         dtype: PrecisionMode,
     },
+    /// Run per-op large-shape (v1.7) determinism & accuracy diagnostics against CPU.
+    Diag {
+        #[arg(long, default_value = "auto")]
+        device: BackendChoice,
+        #[arg(long, default_value = "bf16")]
+        dtype: PrecisionMode,
+    },
     /// Verify exact mathematical parity against a PyTorch golden fixture JSON.
     Parity {
         #[arg(long)]
@@ -89,6 +96,9 @@ enum Command {
         /// Override host-gradient streaming flush threshold in MiB (e.g. 1 = per-stage, 128, 384).
         #[arg(long)]
         stream_flush_mb: Option<usize>,
+        /// Print top-15 parameter gradient norms (and non-finite counts) before optimizer_step.
+        #[arg(long)]
+        grad_report: bool,
     },
     /// Import a HuggingFace safetensors checkpoint or Crowd-v1.7 flat blobs, optionally run
     /// a forward+backward verification step on GPU, export standard HF safetensors, and verify reload.
@@ -133,6 +143,15 @@ enum Command {
         zstd_level: i32,
         #[arg(long)]
         sparse_keep_ratio: Option<f32>,
+    },
+    /// Benchmark CrowdGPT v1.7 wire-compatible `SPK3` + `SPK2` (FP32 controls + 1/16 2-bit Lloyd)
+    /// encode/decode speed on all 661,049,233 Crowd-v1.7 parameters, optionally writing the blob
+    /// to `--out` for bit-exact cross-verification with live Python `spk3.py`/`spk2.py`.
+    Spk3Bench {
+        #[arg(long, default_value_t = 0.0625)]
+        frac: f32,
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -235,6 +254,240 @@ fn main() -> Result<()> {
                 }))?
             );
         }
+        Command::Diag { device, dtype } => {
+            use cg_model_burn::burn::tensor::{DType, Int, Tensor, TensorData};
+            use cg_model_burn::{
+                backend::burn_dtype,
+                cache::{download_f32, upload_f32_1d},
+                kernels::{
+                    fused_attn::{fused_flash_attn_bwd, fused_flash_attn_fwd},
+                    fused_block_ops::{
+                        fused_interleaved_rope, fused_rmsnorm_bwd, fused_rmsnorm_fwd,
+                        fused_swiglu_bwd, fused_swiglu_fwd,
+                    },
+                    fused_ce::fused_chunk_ce_fwd_bwd,
+                    fused_deltanet::{fused_chunkwise_wy_bwd, fused_chunkwise_wy_fwd},
+                    native_blas::fast_matmul_2d,
+                },
+            };
+
+            let (dev, caps) = cg_model_burn::open_device(device, dtype, Some(28 * 1024 * 1024 * 1024))?;
+            let dt = burn_dtype(caps.active_precision);
+            eprintln!("[diag] device={:?} dt={dt:?}", caps);
+
+            // 1. Test GEMM accuracy & determinism across v1.7 shapes (NN, NT, TN)
+            for &(m, k, n, trans_a, trans_b, label) in &[
+                (32usize, 64usize, 32usize, false, false, "tiny_NN_32x64x32"),
+                (512, 1536, 1536, false, true, "qproj_NT_512x1536x1536"),
+                (512, 1536, 4352, false, true, "gate_NT_512x1536x4352"),
+                (1536, 512, 4352, true, false, "dgate_TN_1536x512x4352"),
+                (512, 4352, 1536, false, false, "dx_NN_512x4352x1536"),
+                (512, 1536, 65536, false, true, "lmhead_NT_512x1536x65536"),
+            ] {
+                let a_rows = if trans_a { k } else { m };
+                let a_cols = if trans_a { m } else { k };
+                let b_rows = if trans_b { n } else { k };
+                let b_cols = if trans_b { k } else { n };
+
+                let a_cpu: Vec<f32> = (0..a_rows * a_cols)
+                    .map(|i| (((i * 131 + 7) % 1009) as f32 / 1009.0 - 0.5) * 0.1)
+                    .collect();
+                let b_cpu: Vec<f32> = (0..b_rows * b_cols)
+                    .map(|i| (((i * 257 + 13) % 1013) as f32 / 1013.0 - 0.5) * 0.1)
+                    .collect();
+
+                let a_gpu = upload_f32_1d(&a_cpu, &dev, dt).reshape([a_rows, a_cols]);
+                let b_gpu = upload_f32_1d(&b_cpu, &dev, dt).reshape([b_rows, b_cols]);
+
+                let run_once = || -> Vec<f32> {
+                    let aa = if trans_a { a_gpu.clone().transpose() } else { a_gpu.clone() };
+                    let bb = if trans_b { b_gpu.clone().transpose() } else { b_gpu.clone() };
+                    download_f32(fast_matmul_2d(aa, bb))
+                };
+                let g1 = run_once();
+                let g2 = run_once();
+                // Timed 20-iter TFLOPS microbenchmark
+                let t_g = Instant::now();
+                let mut last_t = None;
+                for _ in 0..20 {
+                    let aa = if trans_a { a_gpu.clone().transpose() } else { a_gpu.clone() };
+                    let bb = if trans_b { b_gpu.clone().transpose() } else { b_gpu.clone() };
+                    last_t = Some(fast_matmul_2d(aa, bb));
+                }
+                let _ = download_f32(last_t.unwrap().narrow(0, 0, 1).narrow(1, 0, 1));
+                let ms = t_g.elapsed().as_secs_f64() * 1000.0 / 20.0;
+                let tflops = (2.0 * (m as f64) * (k as f64) * (n as f64)) / (ms * 1e9);
+                let mut det_max = 0.0_f32;
+                let mut nf = 0usize;
+                for (&x, &y) in g1.iter().zip(g2.iter()) {
+                    if !x.is_finite() || !y.is_finite() {
+                        nf += 1;
+                    } else {
+                        det_max = det_max.max((x - y).abs());
+                    }
+                }
+                // Check 64 sample elements against exact CPU dot product
+                let mut err_sq = 0.0_f64;
+                let mut ref_sq = 0.0_f64;
+                for s in 0..64usize {
+                    let r = (s * 17) % m;
+                    let c = (s * 31) % n;
+                    let mut acc = 0.0_f64;
+                    for p in 0..k {
+                        let av = if trans_a { a_cpu[p * m + r] } else { a_cpu[r * k + p] };
+                        let bv = if trans_b { b_cpu[c * k + p] } else { b_cpu[p * n + c] };
+                        acc += f64::from(av) * f64::from(bv);
+                    }
+                    let got = f64::from(g1[r * n + c]);
+                    err_sq += (got - acc) * (got - acc);
+                    ref_sq += acc * acc;
+                }
+                let rel = (err_sq / ref_sq.max(1e-12)).sqrt();
+                eprintln!(
+                    "[diag:gemm] {label:<28} rel_l2={rel:.5e} det_max={det_max:.5e} non_finite={nf} ms={ms:.3} tflops={tflops:.1}"
+                );
+            }
+
+            // 2. Test RMSNorm fwd+bwd at (512, 1536) and (8192, 96)
+            for &(n, d, label) in &[(512usize, 1536usize, "rmsnorm_512x1536"), (8192, 96, "rmsnorm_8192x96")] {
+                let x_cpu: Vec<f32> = (0..n * d).map(|i| (((i * 73 + 5) % 997) as f32 / 997.0 - 0.5) * 2.0).collect();
+                let g_cpu: Vec<f32> = (0..d).map(|i| 0.8 + (i % 13) as f32 * 0.03).collect();
+                let dy_cpu: Vec<f32> = (0..n * d).map(|i| (((i * 41 + 11) % 991) as f32 / 991.0 - 0.5) * 0.2).collect();
+
+                let x_g = upload_f32_1d(&x_cpu, &dev, DType::F32).reshape([n, d]);
+                let g_g = upload_f32_1d(&g_cpu, &dev, DType::F32);
+                let dy_g = upload_f32_1d(&dy_cpu, &dev, dt).reshape([n, d]);
+
+                let (y1, inv1) = fused_rmsnorm_fwd(x_g.clone(), g_g.clone(), 1e-6, dt);
+                let (y2, _inv2) = fused_rmsnorm_fwd(x_g.clone(), g_g.clone(), 1e-6, dt);
+                let y1_v = download_f32(y1);
+                let y2_v = download_f32(y2);
+                let det_y = y1_v.iter().zip(y2_v.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+
+                let (dx1, dg1) = fused_rmsnorm_bwd(dy_g.clone(), x_g.clone(), inv1.clone(), g_g.clone());
+                let (dx2, dg2) = fused_rmsnorm_bwd(dy_g, x_g, inv1, g_g);
+                let dx1_v = download_f32(dx1);
+                let dx2_v = download_f32(dx2);
+                let dg1_v = download_f32(dg1);
+                let dg2_v = download_f32(dg2);
+                let det_dx = dx1_v.iter().zip(dx2_v.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+                let det_dg = dg1_v.iter().zip(dg2_v.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+
+                // CPU reference check on first 16 rows
+                let mut ref_y = vec![0.0_f32; 16 * d];
+                for r in 0..16 {
+                    let ms: f32 = x_cpu[r * d..(r + 1) * d].iter().map(|v| v * v).sum::<f32>() / d as f32;
+                    let inv = 1.0 / (ms + 1e-6).sqrt();
+                    for c in 0..d {
+                        ref_y[r * d + c] = x_cpu[r * d + c] * inv * g_cpu[c];
+                    }
+                }
+                let rel_y = rel_l2(&y1_v[..16 * d], &ref_y);
+                eprintln!("[diag:norm] {label:<20} rel_y={rel_y:.5e} det_y={det_y:.5e} det_dx={det_dx:.5e} det_dg={det_dg:.5e}");
+            }
+
+            // 3. Test SwiGLU + RoPE + FlashAttn + FusedCE determinism & accuracy
+            {
+                let (n, m) = (512usize, 4352usize);
+                let g_v: Vec<f32> = (0..n * m).map(|i| (((i * 37) % 503) as f32 / 503.0 - 0.5) * 2.0).collect();
+                let u_v: Vec<f32> = (0..n * m).map(|i| (((i * 59) % 509) as f32 / 509.0 - 0.5) * 2.0).collect();
+                let da_v: Vec<f32> = (0..n * m).map(|i| (((i * 83) % 521) as f32 / 521.0 - 0.5) * 0.2).collect();
+                let g_t = upload_f32_1d(&g_v, &dev, dt).reshape([n, m]);
+                let u_t = upload_f32_1d(&u_v, &dev, dt).reshape([n, m]);
+                let da_t = upload_f32_1d(&da_v, &dev, dt).reshape([n, m]);
+                let o1 = download_f32(fused_swiglu_fwd(g_t.clone(), u_t.clone()));
+                let o2 = download_f32(fused_swiglu_fwd(g_t.clone(), u_t.clone()));
+                let (dg1, du1) = fused_swiglu_bwd(g_t.clone(), u_t.clone(), da_t.clone());
+                let (dg2, du2) = fused_swiglu_bwd(g_t, u_t, da_t);
+                let det_o = o1.iter().zip(o2.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+                let det_dg = download_f32(dg1).iter().zip(download_f32(dg2).iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+                let det_du = download_f32(du1).iter().zip(download_f32(du2).iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+                eprintln!("[diag:swiglu] det_o={det_o:.5e} det_dg={det_dg:.5e} det_du={det_du:.5e}");
+            }
+            {
+                let (b, nh, nk, t, hd) = (1usize, 16usize, 4usize, 512usize, 96usize);
+                let q_v: Vec<f32> = (0..b * nh * t * hd).map(|i| (((i * 29) % 499) as f32 / 499.0 - 0.5) * 0.5).collect();
+                let k_v: Vec<f32> = (0..b * nk * t * hd).map(|i| (((i * 43) % 491) as f32 / 491.0 - 0.5) * 0.5).collect();
+                let v_v: Vec<f32> = (0..b * nk * t * hd).map(|i| (((i * 61) % 487) as f32 / 487.0 - 0.5) * 0.5).collect();
+                let do_v: Vec<f32> = (0..b * nh * t * hd).map(|i| (((i * 71) % 479) as f32 / 479.0 - 0.5) * 0.1).collect();
+                let q = upload_f32_1d(&q_v, &dev, DType::F32).reshape([b * nh, t, hd]);
+                let k = upload_f32_1d(&k_v, &dev, DType::F32).reshape([b * nk, t, hd]);
+                let v = upload_f32_1d(&v_v, &dev, DType::F32).reshape([b * nk, t, hd]);
+                let d_o = upload_f32_1d(&do_v, &dev, DType::F32).reshape([b * nh, t, hd]);
+                let (o1, s1) = fused_flash_attn_fwd(q.clone(), k.clone(), v.clone(), nh, nk, 512, dt, true);
+                let (o2, s2) = fused_flash_attn_fwd(q.clone(), k.clone(), v.clone(), nh, nk, 512, dt, true);
+                let o1_v = download_f32(o1);
+                let o2_v = download_f32(o2);
+                let det_o = o1_v.iter().zip(o2_v.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+                let (dq1, dk1, dv1) = fused_flash_attn_bwd(d_o.clone(), s1.unwrap(), 1.0);
+                let (dq2, dk2, dv2) = fused_flash_attn_bwd(d_o, s2.unwrap(), 1.0);
+                let dq1_v = download_f32(dq1);
+                let dk1_v = download_f32(dk1);
+                let dv1_v = download_f32(dv1);
+                let det_dq = dq1_v.iter().zip(download_f32(dq2).iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+                let det_dk = dk1_v.iter().zip(download_f32(dk2).iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+                let det_dv = dv1_v.iter().zip(download_f32(dv2).iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+                let max_dq = dq1_v.iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
+                let max_dk = dk1_v.iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
+                let max_dv = dv1_v.iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
+                let cos = upload_f32_1d(&vec![1.0; t * hd / 2], &dev, DType::F32).reshape([t, hd / 2]);
+                let sin = upload_f32_1d(&vec![0.0; t * hd / 2], &dev, DType::F32).reshape([t, hd / 2]);
+                let r1 = download_f32(fused_interleaved_rope(q, cos, sin, false));
+                let rel_rope = rel_l2(&r1, &q_v);
+                eprintln!("[diag:attn] det_o={det_o:.5e} det_dq={det_dq:.5e} det_dk={det_dk:.5e} det_dv={det_dv:.5e} max_dq={max_dq:.3e} max_dk={max_dk:.3e} max_dv={max_dv:.3e} rel_rope={rel_rope:.3e}");
+            }
+            {
+                let (n, d, v) = (512usize, 1536usize, 65536usize);
+                let h_v: Vec<f32> = (0..n * d).map(|i| (((i * 19) % 467) as f32 / 467.0 - 0.5) * 0.5).collect();
+                let w_v: Vec<f32> = (0..v * d).map(|i| (((i * 23) % 463) as f32 / 463.0 - 0.5) * 0.05).collect();
+                let lbl: Vec<i64> = (0..n).map(|i| ((i * 7919 + 17) % v) as i64).collect();
+                let h_t = upload_f32_1d(&h_v, &dev, DType::F32).reshape([n, d]);
+                let w_t = upload_f32_1d(&w_v, &dev, dt).reshape([v, d]);
+                let l_t = Tensor::<1, Int>::from_data(TensorData::new(lbl, [n]), &dev);
+                let (o1, n1, dh1, dw1) = fused_chunk_ce_fwd_bwd(h_t.clone(), w_t.clone(), l_t.clone(), 1e-4, dt, 1.0);
+                let (o2, n2, dh2, dw2) = fused_chunk_ce_fwd_bwd(h_t, w_t, l_t, 1e-4, dt, 1.0);
+                let o1s = download_f32(o1)[0] / n as f32;
+                let o2s = download_f32(o2)[0] / n as f32;
+                let n1s = download_f32(n1)[0] / n as f32;
+                let n2s = download_f32(n2)[0] / n as f32;
+                let dh1_v = download_f32(dh1);
+                let dw1_v = download_f32(dw1);
+                let det_dh = dh1_v.iter().zip(download_f32(dh2).iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+                let det_dw = dw1_v.iter().zip(download_f32(dw2).iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+                let max_dh = dh1_v.iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
+                let max_dw = dw1_v.iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
+                eprintln!("[diag:ce] obj=({o1s:.6}, {o2s:.6}) nll=({n1s:.6}, {n2s:.6}) det_dh={det_dh:.5e} det_dw={det_dw:.5e} max_dh={max_dh:.3e} max_dw={max_dw:.3e}");
+            }
+            {
+                let (bh, t, hd, cs) = (16usize, 512usize, 96usize, 64usize);
+                let q_v: Vec<f32> = (0..bh * t * hd).map(|i| (((i * 29) % 499) as f32 / 499.0 - 0.5) * 0.2).collect();
+                let k_v: Vec<f32> = (0..bh * t * hd).map(|i| (((i * 43) % 491) as f32 / 491.0 - 0.5) * 0.2).collect();
+                let v_v: Vec<f32> = (0..bh * t * hd).map(|i| (((i * 61) % 487) as f32 / 487.0 - 0.5) * 0.2).collect();
+                let la_v: Vec<f32> = (0..bh * t).map(|i| -0.05 - ((i * 17) % 100) as f32 * 0.002).collect();
+                let bt_v: Vec<f32> = (0..bh * t).map(|i| 0.1 + ((i * 31) % 100) as f32 * 0.004).collect();
+                let dy_v: Vec<f32> = (0..bh * t * hd).map(|i| (((i * 71) % 479) as f32 / 479.0 - 0.5) * 0.1).collect();
+                let q = upload_f32_1d(&q_v, &dev, DType::F32).reshape([bh, t, hd]);
+                let k = upload_f32_1d(&k_v, &dev, DType::F32).reshape([bh, t, hd]);
+                let v = upload_f32_1d(&v_v, &dev, DType::F32).reshape([bh, t, hd]);
+                let la = upload_f32_1d(&la_v, &dev, DType::F32).reshape([bh, t, 1]);
+                let bt = upload_f32_1d(&bt_v, &dev, DType::F32).reshape([bh, t, 1]);
+                let dy = upload_f32_1d(&dy_v, &dev, DType::F32).reshape([bh, t, hd]);
+                let (y1, s1) = fused_chunkwise_wy_fwd(q.clone(), k.clone(), v.clone(), la.clone(), bt.clone(), cs, dt, true);
+                let (y2, s2) = fused_chunkwise_wy_fwd(q, k, v, la, bt, cs, dt, true);
+                let y1_v = download_f32(y1);
+                let y2_v = download_f32(y2);
+                let det_y = y1_v.iter().zip(y2_v.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+                let (dq1, dk1, dv1, dla1, dbt1) = fused_chunkwise_wy_bwd(dy.clone(), s1.unwrap(), 1.0);
+                let (dq2, dk2, dv2, dla2, dbt2) = fused_chunkwise_wy_bwd(dy, s2.unwrap(), 1.0);
+                let det_dq = download_f32(dq1).iter().zip(download_f32(dq2).iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+                let det_dk = download_f32(dk1).iter().zip(download_f32(dk2).iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+                let det_dv = download_f32(dv1).iter().zip(download_f32(dv2).iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+                let det_dla = download_f32(dla1).iter().zip(download_f32(dla2).iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+                let det_dbt = download_f32(dbt1).iter().zip(download_f32(dbt2).iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+                let nf_y = y1_v.iter().filter(|x| !x.is_finite()).count();
+                eprintln!("[diag:dn] det_y={det_y:.5e} nf_y={nf_y} det_dq={det_dq:.5e} det_dk={det_dk:.5e} det_dv={det_dv:.5e} det_dla={det_dla:.5e} det_dbt={det_dbt:.5e}");
+            }
+        }
         Command::Parity {
             fixture,
             device,
@@ -334,6 +587,7 @@ fn main() -> Result<()> {
             attn_tile,
             disable_scaler,
             stream_flush_mb,
+            grad_report,
         } => {
             let mut spec = preset_spec(&preset)?;
             if no_deltanet {
@@ -434,8 +688,50 @@ fn main() -> Result<()> {
             let elapsed = t0.elapsed().as_secs_f64();
             log_vram("after_steps");
 
+            if grad_report {
+                let scale_div = (steps as f64) * f64::from(engine.grad_scaler().scale());
+                let grads = engine.download_gpu_grads_f32();
+                let mut rows: Vec<(String, f64, f32, usize, usize)> = grads
+                    .par_iter()
+                    .map(|(name, v)| {
+                        let mut sq = 0.0_f64;
+                        let mut max_abs = 0.0_f32;
+                        let mut non_finite = 0usize;
+                        for &x in v {
+                            if !x.is_finite() {
+                                non_finite += 1;
+                            } else {
+                                let ax = x.abs();
+                                if ax > max_abs {
+                                    max_abs = ax;
+                                }
+                                let s = f64::from(x) / scale_div;
+                                sq += s * s;
+                            }
+                        }
+                        (name.clone(), sq.sqrt(), max_abs / (scale_div as f32), non_finite, v.len())
+                    })
+                    .collect();
+                rows.sort_by(|a, b| {
+                    b.3.cmp(&a.3)
+                        .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+                });
+                eprintln!("[grad_report] top-15 parameter grad norms (out of {}):", rows.len());
+                for (name, norm, max_a, nf, len) in rows.iter().take(15) {
+                    eprintln!(
+                        "  {name:<48} norm={norm:.4e} max_abs={max_a:.4e} non_finite={nf} len={len}"
+                    );
+                }
+            }
+
+            let mut warm_optim_report = None;
             let optim_report = if include_optim {
-                Some(engine.optimizer_step(1.0 / (steps as f32))?)
+                let cold = engine.optimizer_step(1.0 / (steps as f32))?;
+                // Run 1 extra micro-step + 2nd optimizer_step to measure steady-state warm AdamW
+                // latency cleanly without one-time kernel JIT compilation overhead.
+                let _ = engine.forward_backward_microbatch(&tokens, eff_batch, seq_len)?;
+                warm_optim_report = Some(engine.optimizer_step(1.0)?);
+                Some(cold)
             } else {
                 None
             };
@@ -478,6 +774,7 @@ fn main() -> Result<()> {
                     "grad_scaler_enabled": engine.grad_scaler().is_enabled(),
                     "grad_scale": engine.grad_scaler().scale(),
                     "optimizer_step": optim_report,
+                    "warm_optimizer_step": warm_optim_report,
                 }))?
             );
         }
@@ -538,8 +835,47 @@ fn main() -> Result<()> {
                 .map(|i| ((i * 7919 + 17) % spec.vocab_size) as i64)
                 .collect();
 
+            // Verify exact Crowd-v1.7 SPK3 control layout SHA-256 against canonical parameter order
+            let (spk3_spans, spk3_ctrl_numel, spk3_sha256) = {
+                use sha2::{Digest, Sha256};
+                let layout = cg_model_burn::weights::parameter_layout(&spec);
+                let mut pos: u32 = 0;
+                let mut spans = 0usize;
+                let mut ctrl_numel = 0usize;
+                let mut h = Sha256::new();
+                for (_name, numel, _is_1d) in &layout {
+                    let n = *numel as u32;
+                    if *numel <= 6144 {
+                        h.update(pos.to_le_bytes());
+                        h.update(n.to_le_bytes());
+                        spans += 1;
+                        ctrl_numel += *numel;
+                    }
+                    pos = pos.saturating_add(n);
+                }
+                let digest = h.finalize();
+                let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+                (spans, ctrl_numel, hex)
+            };
+
+            let mut pre_grad_norm = None;
             let pre_step = if verify_step {
                 let rep = engine.forward_backward_microbatch(&tokens, batch, seq_len)?;
+                let grads = engine.download_gpu_grads_f32();
+                let scale = f64::from(engine.grad_scaler().scale().max(1.0));
+                let sq: f64 = grads
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != "engram.table.weight")
+                    .map(|(_, v)| {
+                        v.iter()
+                            .map(|&g| {
+                                let gu = f64::from(g) / scale;
+                                gu * gu
+                            })
+                            .sum::<f64>()
+                    })
+                    .sum();
+                pre_grad_norm = Some(sq.sqrt());
                 engine.zero_grads();
                 Some(rep)
             } else {
@@ -580,10 +916,15 @@ fn main() -> Result<()> {
                     "preset": spec.name,
                     "core_params": spec.core_param_count(),
                     "engram_params": spec.engram_table_param_count(),
+                    "spk3_control_spans": spk3_spans,
+                    "spk3_control_numel": spk3_ctrl_numel,
+                    "spk3_layout_sha256": spk3_sha256,
+                    "spk3_v17_exact_match": spk3_sha256 == "4c422274e2b2d4f754664c1a5d03599ed083872ca3251a007f655e26cd8095ab",
                     "load_ms": (load_ms * 10.0).round() / 10.0,
                     "export_ms": export_ms.map(|v| (v * 10.0).round() / 10.0),
                     "reload_ms": reload_ms.map(|v| (v * 10.0).round() / 10.0),
                     "pre_step": pre_step,
+                    "pre_core_grad_norm": pre_grad_norm,
                     "reload_loss_abs_diff": reload_loss_diff,
                     "capabilities": engine.capabilities(),
                 }))?
@@ -659,6 +1000,59 @@ fn main() -> Result<()> {
                     "ratio_vs_bf16": ((raw_bf16_bytes as f64 / blob.len() as f64) * 100.0).round() / 100.0,
                     "ratio_vs_fp32": ((raw_fp32_bytes as f64 / blob.len() as f64) * 100.0).round() / 100.0,
                     "global_cosine": (cosine * 1_000_000.0).round() / 1_000_000.0,
+                }))?
+            );
+        }
+        Command::Spk3Bench { frac, out } => {
+            use cg_codec::spk3::{
+                SPK3_MODEL_PARAMS, decode_spk3, encode_spk3_flat, spk3_control_ranges_from_sizes,
+            };
+            let spec = ModelSpec::crowd_v1_7();
+            let layout = cg_model_burn::weights::parameter_layout(&spec);
+            let sizes: Vec<usize> = layout.iter().map(|(_, n, _)| *n).collect();
+            let ranges = spk3_control_ranges_from_sizes(&sizes);
+
+            let mut flat = vec![0.0_f32; SPK3_MODEL_PARAMS];
+            flat.par_chunks_mut(65_536)
+                .enumerate()
+                .for_each(|(ci, chunk)| {
+                    let base = ci * 65_536;
+                    for (j, slot) in chunk.iter_mut().enumerate() {
+                        let idx = (base + j) as u64;
+                        let h = idx.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        let s = if (h >> 63) == 0 { 1.0_f32 } else { -1.0_f32 };
+                        let mag = ((h >> 40) as f32 / ((1u32 << 23) as f32)) * 0.01;
+                        *slot = s * mag;
+                    }
+                });
+
+            let t_enc = Instant::now();
+            let (blob, stats) = encode_spk3_flat(&flat, &ranges, frac, None)?;
+            let encode_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+
+            let t_dec = Instant::now();
+            let decoded = decode_spk3(&blob)?;
+            let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+
+            if let Some(p) = &out {
+                fs::write(p, &blob).with_context(|| format!("writing {}", p.display()))?;
+            }
+
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "status": "ok",
+                    "model_params": SPK3_MODEL_PARAMS,
+                    "control_spans": decoded.control_ranges.len(),
+                    "control_params": decoded.controls.len(),
+                    "spk2_chunks": stats.n_chunks,
+                    "spk2_entries": stats.entries,
+                    "spk2_quant_error": (stats.quant_error * 10_000.0).round() / 10_000.0,
+                    "spk3_bytes": blob.len(),
+                    "spk3_mib": ((blob.len() as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0,
+                    "ratio_vs_bf16": (((SPK3_MODEL_PARAMS * 2) as f64 / blob.len() as f64) * 100.0).round() / 100.0,
+                    "encode_ms": (encode_ms * 10.0).round() / 10.0,
+                    "decode_ms": (decode_ms * 10.0).round() / 10.0,
                 }))?
             );
         }

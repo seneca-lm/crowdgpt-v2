@@ -4,6 +4,7 @@
 //! Replaces Burn autodiff over `[N, 65536]` FP32 `log_softmax` + `gather` + `z_loss`,
 //! cutting head memory ~3x and eliminating ~25 unfused backward kernels per chunk.
 
+use crate::kernels::native_blas::{fast_linear_bwd_2d, fast_matmul_2d};
 use burn::tensor::{DType, IndexingUpdateOp, Int, Shape, Tensor as BurnTensor, activation::log_softmax};
 use burn_backend::cubecl::dtype_to_storage_type;
 use burn_cubecl::{
@@ -20,7 +21,7 @@ use cubecl::prelude::*;
 type CubeHandleContainer =
     HandleContainer<<<CubeBackend as FusionBackend>::FusionRuntime as FusionRuntime>::FusionHandle>;
 
-const BLOCK_SIZE: u32 = 256;
+const BLOCK_SIZE: u32 = 512;
 
 /// One cube (256 threads) per token row `r in 0..N`:
 /// - Pass 1: online max + sum_exp in FP32 across vocab `0..V` + shared-memory tree reduction.
@@ -44,7 +45,8 @@ fn fused_ce_zloss_kernel<E: Float, I: Numeric>(
     let bs_rt = CUBE_DIM_X as usize;
     let bs_ct = block_size as usize;
     let v_len = logits.shape(1);
-    let row_base = row * v_len;
+    let l_base = row * logits.stride(0);
+    let dl_base = row * d_logits.stride(0);
 
     let mut s_max = Shared::<[f32]>::new_slice(bs_ct);
     let mut s_sum = Shared::<[f32]>::new_slice(bs_ct);
@@ -54,19 +56,20 @@ fn fused_ce_zloss_kernel<E: Float, I: Numeric>(
     let mut local_max = f32::new(-1.0e30_f32);
     let mut local_sum = zero;
 
-    let mut c = tid;
-    while c < v_len {
-        let x = f32::cast_from(logits[row_base + c]);
-        if local_sum == zero {
-            local_max = x;
-            local_sum = one;
-        } else if x > local_max {
-            local_sum = local_sum * (local_max - x).exp() + one;
-            local_max = x;
-        } else {
-            local_sum = local_sum + (x - local_max).exp();
+    if tid < v_len {
+        local_max = f32::cast_from(logits[l_base + tid]);
+        local_sum = one;
+        let mut c = tid + bs_rt;
+        while c < v_len {
+            let x = f32::cast_from(logits[l_base + c]);
+            if x > local_max {
+                local_sum = local_sum * (local_max - x).exp() + one;
+                local_max = x;
+            } else {
+                local_sum = local_sum + (x - local_max).exp();
+            }
+            c += bs_rt;
         }
-        c += bs_rt;
     }
 
     s_max[tid] = local_max;
@@ -100,27 +103,128 @@ fn fused_ce_zloss_kernel<E: Float, I: Numeric>(
     let m_row = s_max[0];
     let sum_row = s_sum[0];
     let lse = m_row + sum_row.ln();
-    let inv_sum = one / sum_row;
     let tgt = u32::cast_from(targets[row]) as usize;
 
     if tid == 0 {
-        let x_tgt = f32::cast_from(logits[row_base + tgt]);
+        let x_tgt = f32::cast_from(logits[l_base + tgt]);
         let nll = lse - x_tgt;
         out_nll[row] = nll;
         out_obj[row] = nll + z_weight * lse * lse;
     }
 
     let z_factor = one + f32::new(2.0_f32) * z_weight * lse;
+    let coeff = z_factor * grad_scale;
     let mut col = tid;
     while col < v_len {
-        let x = f32::cast_from(logits[row_base + col]);
-        let p = (x - m_row).exp() * inv_sum;
-        let mut g = p * z_factor;
-        if col == tgt {
-            g = g - one;
-        }
-        d_logits[row_base + col] = E::cast_from(g * grad_scale);
+        let x = f32::cast_from(logits[l_base + col]);
+        let g_scaled = (x - lse).exp() * coeff;
+        d_logits[dl_base + col] = E::cast_from(g_scaled);
         col += bs_rt;
+    }
+    sync_cube();
+    if tid == 0 {
+        let x_tgt = f32::cast_from(logits[l_base + tgt]);
+        let g_tgt = (x_tgt - lse).exp() * coeff - grad_scale;
+        d_logits[dl_base + tgt] = E::cast_from(g_tgt);
+    }
+}
+
+/// True zero-allocation in-place CE+ZLoss kernel: overwrites `logits` directly with `d_logits`!
+/// Eliminates the 268 MiB `d_logits` temporary allocation on every CE chunk (`2048 x 65536`).
+#[cube(launch)]
+fn fused_ce_zloss_inplace_kernel<E: Float, I: Numeric>(
+    logits: &mut Tensor<E>,    // [N, V] contiguous (read -> overwritten in-place with d_logits)
+    targets: &Tensor<I>,       // [N] contiguous
+    out_obj: &mut Tensor<f32>, // [N]
+    out_nll: &mut Tensor<f32>, // [N]
+    z_weight: f32,
+    grad_scale: f32,
+    #[comptime] block_size: u32,
+    #[define(E, I)] _dtypes: [ElemType; 2],
+) {
+    let row = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let bs_rt = CUBE_DIM_X as usize;
+    let bs_ct = block_size as usize;
+    let v_len = logits.shape(1);
+    let l_base = row * logits.stride(0);
+
+    let mut s_max = Shared::<[f32]>::new_slice(bs_ct);
+    let mut s_sum = Shared::<[f32]>::new_slice(bs_ct);
+
+    let zero = f32::new(0.0_f32);
+    let one = f32::new(1.0_f32);
+    let mut local_max = f32::new(-1.0e30_f32);
+    let mut local_sum = zero;
+
+    if tid < v_len {
+        local_max = f32::cast_from(logits[l_base + tid]);
+        local_sum = one;
+        let mut c = tid + bs_rt;
+        while c < v_len {
+            let x = f32::cast_from(logits[l_base + c]);
+            if x > local_max {
+                local_sum = local_sum * (local_max - x).exp() + one;
+                local_max = x;
+            } else {
+                local_sum = local_sum + (x - local_max).exp();
+            }
+            c += bs_rt;
+        }
+    }
+
+    s_max[tid] = local_max;
+    s_sum[tid] = local_sum;
+    sync_cube();
+
+    let mut stride = bs_rt / 2;
+    while stride > 0 {
+        if tid < stride {
+            let m_a = s_max[tid];
+            let s_a = s_sum[tid];
+            let m_b = s_max[tid + stride];
+            let s_b = s_sum[tid + stride];
+            if s_b > zero {
+                if s_a == zero {
+                    s_max[tid] = m_b;
+                    s_sum[tid] = s_b;
+                } else if m_a >= m_b {
+                    s_sum[tid] = s_a + s_b * (m_b - m_a).exp();
+                } else {
+                    s_max[tid] = m_b;
+                    s_sum[tid] = s_b + s_a * (m_a - m_b).exp();
+                }
+            }
+        }
+        sync_cube();
+        stride /= 2;
+    }
+
+    let m_row = s_max[0];
+    let sum_row = s_sum[0];
+    let lse = m_row + sum_row.ln();
+    let tgt = u32::cast_from(targets[row]) as usize;
+
+    let mut x_tgt_saved = zero;
+    if tid == 0 {
+        x_tgt_saved = f32::cast_from(logits[l_base + tgt]);
+        let nll = lse - x_tgt_saved;
+        out_nll[row] = nll;
+        out_obj[row] = nll + z_weight * lse * lse;
+    }
+    sync_cube();
+
+    let z_factor = one + f32::new(2.0_f32) * z_weight * lse;
+    let coeff = z_factor * grad_scale;
+    let mut col = tid;
+    while col < v_len {
+        let x = f32::cast_from(logits[l_base + col]);
+        logits[l_base + col] = E::cast_from((x - lse).exp() * coeff);
+        col += bs_rt;
+    }
+    sync_cube();
+    if tid == 0 {
+        logits[l_base + tgt] = E::cast_from((x_tgt_saved - lse).exp() * coeff - grad_scale);
     }
 }
 
@@ -141,76 +245,98 @@ fn fused_ce_logits_and_grad(
     let logits_dtype = logits.dtype();
 
     // Fast path: dispatch directly into CubeCL via Burn Fusion CustomOpIr (zero host sync!)
-    if let Ok(logits_ft) = logits.clone().try_into_primitive::<Cube>() {
-        if let Ok(targets_ft) = targets.clone().try_into_primitive::<Cube>() {
-            let client = logits_ft.client.clone();
-            let stream = StreamId::current();
+    let is_cube = logits.clone().try_into_primitive::<Cube>().is_ok()
+        && targets.clone().try_into_primitive::<Cube>().is_ok();
+    if is_cube {
+        let logits_ft = logits.try_into_primitive::<Cube>().unwrap();
+        let targets_ft = targets.try_into_primitive::<Cube>().unwrap();
+        let client = logits_ft.client.clone();
+        let stream = StreamId::current();
 
-            let logits_ir = logits_ft.into_ir();
-            let targets_ir = targets_ft.into_ir();
+        let logits_ir = logits_ft.into_ir();
+        let targets_ir = targets_ft.into_ir();
 
-            let d_logits_ir = TensorIr::uninit(
-                client.create_empty_handle(),
-                Shape::new([n, v]),
-                logits_dtype,
-            );
-            let obj_ir = TensorIr::uninit(
-                client.create_empty_handle(),
-                Shape::new([n]),
-                DType::F32,
-            );
-            let nll_ir = TensorIr::uninit(
-                client.create_empty_handle(),
-                Shape::new([n]),
-                DType::F32,
-            );
+        let d_logits_ir = TensorIr::uninit(
+            client.create_empty_handle(),
+            Shape::new([n, v]),
+            logits_dtype,
+        );
+        let obj_ir = TensorIr::uninit(
+            client.create_empty_handle(),
+            Shape::new([n]),
+            DType::F32,
+        );
+        let nll_ir = TensorIr::uninit(
+            client.create_empty_handle(),
+            Shape::new([n]),
+            DType::F32,
+        );
 
-            let op_ir = OperationIr::Custom(CustomOpIr::new(
-                "cg_fused_ce_zloss",
-                &[logits_ir.clone(), targets_ir.clone()],
-                &[d_logits_ir.clone(), obj_ir.clone(), nll_ir.clone()],
-            ));
+        let op_ir = OperationIr::Custom(CustomOpIr::new(
+            "cg_fused_ce_zloss",
+            &[logits_ir.clone(), targets_ir.clone()],
+            &[d_logits_ir.clone(), obj_ir.clone(), nll_ir.clone()],
+        ));
 
-            let l_ir = logits_ir;
-            let t_ir = targets_ir;
-            let dl_id = d_logits_ir.id;
-            let o_id = obj_ir.id;
-            let n_id = nll_ir.id;
+        let l_ir = logits_ir;
+        let t_ir = targets_ir;
+        let dl_id = d_logits_ir.id;
+        let o_id = obj_ir.id;
+        let n_id = nll_ir.id;
 
-            let mut outputs = client.register(
-                stream,
-                op_ir,
-                OperationFn(move |handles: &mut CubeHandleContainer| {
-                    let l_cube = into_contiguous(handles.get_float_tensor::<CubeBackend>(&l_ir));
-                    let t_cube = into_contiguous(handles.get_int_tensor::<CubeBackend>(&t_ir));
+        let mut outputs = client.register(
+            stream,
+            op_ir,
+            OperationFn(move |handles: &mut CubeHandleContainer| {
+                let l_cube = into_contiguous(handles.get_float_tensor::<CubeBackend>(&l_ir));
+                let t_cube = into_contiguous(handles.get_int_tensor::<CubeBackend>(&t_ir));
 
-                    let c_client = l_cube.client.clone();
-                    let c_dev = l_cube.device.clone();
-                    let e_dtype = l_cube.dtype;
-                    let i_dtype = t_cube.dtype;
+                let c_client = l_cube.client.clone();
+                let c_dev = l_cube.device.clone();
+                let e_dtype = l_cube.dtype;
+                let i_dtype = t_cube.dtype;
 
+                let obj_cube = empty_device_dtype(
+                    c_client.clone(),
+                    c_dev.clone(),
+                    Shape::new([n]),
+                    DType::F32,
+                );
+                let nll_cube = empty_device_dtype(
+                    c_client.clone(),
+                    c_dev.clone(),
+                    Shape::new([n]),
+                    DType::F32,
+                );
+
+                let cube_count = CubeCount::Static(n as u32, 1, 1);
+                let cube_dim = CubeDim::new_1d(BLOCK_SIZE);
+
+                if l_cube.can_mut() && l_cube.is_contiguous() {
+                    fused_ce_zloss_inplace_kernel::launch(
+                        &c_client,
+                        cube_count,
+                        cube_dim,
+                        l_cube.clone().into_tensor_arg(),
+                        t_cube.into_tensor_arg(),
+                        obj_cube.clone().into_tensor_arg(),
+                        nll_cube.clone().into_tensor_arg(),
+                        z_weight,
+                        grad_scale,
+                        BLOCK_SIZE,
+                        [
+                            dtype_to_storage_type(e_dtype),
+                            dtype_to_storage_type(i_dtype),
+                        ],
+                    );
+                    handles.register_float_tensor::<CubeBackend>(&dl_id, l_cube);
+                } else {
                     let d_logits_cube = empty_device_dtype(
                         c_client.clone(),
-                        c_dev.clone(),
+                        c_dev,
                         Shape::new([n, v]),
                         e_dtype,
                     );
-                    let obj_cube = empty_device_dtype(
-                        c_client.clone(),
-                        c_dev.clone(),
-                        Shape::new([n]),
-                        DType::F32,
-                    );
-                    let nll_cube = empty_device_dtype(
-                        c_client.clone(),
-                        c_dev,
-                        Shape::new([n]),
-                        DType::F32,
-                    );
-
-                    let cube_count = CubeCount::Static(n as u32, 1, 1);
-                    let cube_dim = CubeDim::new_1d(BLOCK_SIZE);
-
                     fused_ce_zloss_kernel::launch(
                         &c_client,
                         cube_count,
@@ -228,19 +354,19 @@ fn fused_ce_logits_and_grad(
                             dtype_to_storage_type(i_dtype),
                         ],
                     );
-
                     handles.register_float_tensor::<CubeBackend>(&dl_id, d_logits_cube);
-                    handles.register_float_tensor::<CubeBackend>(&o_id, obj_cube);
-                    handles.register_float_tensor::<CubeBackend>(&n_id, nll_cube);
-                    Ok(())
-                }),
-            );
+                }
 
-            let nll_t = BurnTensor::<1>::from_primitive::<Cube>(outputs.pop().unwrap());
-            let obj_t = BurnTensor::<1>::from_primitive::<Cube>(outputs.pop().unwrap());
-            let d_logits_t = BurnTensor::<2>::from_primitive::<Cube>(outputs.pop().unwrap());
-            return (d_logits_t, obj_t.sum(), nll_t.sum());
-        }
+                handles.register_float_tensor::<CubeBackend>(&o_id, obj_cube);
+                handles.register_float_tensor::<CubeBackend>(&n_id, nll_cube);
+                Ok(())
+            }),
+        );
+
+        let nll_t = BurnTensor::<1>::from_primitive::<Cube>(outputs.pop().unwrap());
+        let obj_t = BurnTensor::<1>::from_primitive::<Cube>(outputs.pop().unwrap());
+        let d_logits_t = BurnTensor::<2>::from_primitive::<Cube>(outputs.pop().unwrap());
+        return (d_logits_t, obj_t.sum(), nll_t.sum());
     }
 
     // Exact CPU (Burn Flex) fallback: computes identical analytic gradient & losses in FP32.
@@ -298,12 +424,11 @@ pub fn fused_chunk_ce_fwd_bwd(
         wte_2d.cast(compute_dtype)
     };
 
-    let logits = h_c.clone().matmul(w_c.clone().transpose());
+    let logits = fast_matmul_2d(h_c.clone(), w_c.clone().transpose());
     let (d_logits_scaled, obj_sum, nll_sum) =
         fused_ce_logits_and_grad(logits, targets, z_weight, kernel_scale);
 
-    let d_h_scaled = d_logits_scaled.clone().matmul(w_c);
-    let d_wte_scaled = d_logits_scaled.transpose().matmul(h_c);
+    let (d_h_scaled, d_wte_scaled) = fast_linear_bwd_2d(d_logits_scaled, h_c, w_c);
 
     (obj_sum, nll_sum, d_h_scaled, d_wte_scaled)
 }

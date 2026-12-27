@@ -237,19 +237,34 @@ impl HostAdamW {
         self.step_count += 1;
         let t = self.step_count as i32;
 
-        // Global gradient L2 norm (excluding engram table & frozen params, matching v1.7 convention)
+        // Global gradient L2 norm (parallel across AND within large tensors like embed_tokens!)
+        const PAR_CHUNK: usize = 65_536;
+        let grad_scale_f64 = f64::from(grad_scale);
         let norm_sq: f64 = self
             .slots
             .par_iter()
             .filter(|(_, s)| !s.is_engram && !s.frozen)
             .map(|(_, s)| {
-                s.grad
-                    .iter()
-                    .map(|&g| {
-                        let gs = f64::from(g) * f64::from(grad_scale);
-                        gs * gs
-                    })
-                    .sum::<f64>()
+                if s.grad.len() >= PAR_CHUNK * 2 {
+                    s.grad
+                        .par_chunks(PAR_CHUNK)
+                        .map(|chunk| {
+                            let mut acc = 0.0_f64;
+                            for &g in chunk {
+                                let gs = f64::from(g) * grad_scale_f64;
+                                acc += gs * gs;
+                            }
+                            acc
+                        })
+                        .sum::<f64>()
+                } else {
+                    let mut acc = 0.0_f64;
+                    for &g in &s.grad {
+                        let gs = f64::from(g) * grad_scale_f64;
+                        acc += gs * gs;
+                    }
+                    acc
+                }
             })
             .sum();
         let grad_norm = norm_sq.sqrt();
@@ -265,6 +280,60 @@ impl HostAdamW {
         let cfg = self.config;
         let bc1 = 1.0 - cfg.beta1.powi(t);
         let bc2 = 1.0 - cfg.beta2.powi(t);
+        let one_minus_b1 = 1.0 - cfg.beta1;
+        let one_minus_b2 = 1.0 - cfg.beta2;
+
+        #[inline]
+        fn update_dense_slice(
+            master: &mut [f32],
+            m_buf: &mut [f32],
+            v_buf: &mut [f32],
+            grad: &mut [f32],
+            eff_scale: f32,
+            beta1: f32,
+            one_minus_b1: f32,
+            beta2: f32,
+            one_minus_b2: f32,
+            step_size: f32,
+            inv_sqrt_bc2: f32,
+            eps: f32,
+            decay_mul: f32,
+            apply_wd: bool,
+        ) {
+            if apply_wd {
+                for (((w, m_ref), v_ref), g_ref) in master
+                    .iter_mut()
+                    .zip(m_buf.iter_mut())
+                    .zip(v_buf.iter_mut())
+                    .zip(grad.iter_mut())
+                {
+                    let g = *g_ref * eff_scale;
+                    *g_ref = 0.0;
+                    let m = beta1 * *m_ref + one_minus_b1 * g;
+                    let v = beta2 * *v_ref + one_minus_b2 * g * g;
+                    *m_ref = m;
+                    *v_ref = v;
+                    let denom = v.sqrt() * inv_sqrt_bc2 + eps;
+                    *w = *w * decay_mul - step_size * (m / denom);
+                }
+            } else {
+                for (((w, m_ref), v_ref), g_ref) in master
+                    .iter_mut()
+                    .zip(m_buf.iter_mut())
+                    .zip(v_buf.iter_mut())
+                    .zip(grad.iter_mut())
+                {
+                    let g = *g_ref * eff_scale;
+                    *g_ref = 0.0;
+                    let m = beta1 * *m_ref + one_minus_b1 * g;
+                    let v = beta2 * *v_ref + one_minus_b2 * g * g;
+                    *m_ref = m;
+                    *v_ref = v;
+                    let denom = v.sqrt() * inv_sqrt_bc2 + eps;
+                    *w -= step_size * (m / denom);
+                }
+            }
+        }
 
         self.slots.par_iter_mut().for_each(|(_, slot)| {
             if slot.frozen {
@@ -279,24 +348,70 @@ impl HostAdamW {
             let step_size = lr / bc1;
             let inv_sqrt_bc2 = 1.0 / bc2.sqrt();
             let decay_mul = 1.0 - lr * wd;
+            let apply_wd = wd > 0.0;
 
-            for i in 0..slot.master.len() {
-                let g = slot.grad[i] * eff_scale;
-                // Skip untouched sparse engram rows cleanly
-                if slot.is_engram && g == 0.0 && slot.m[i] == 0.0 {
-                    continue;
+            if slot.is_engram {
+                for (((w, m_ref), v_ref), g_ref) in slot
+                    .master
+                    .iter_mut()
+                    .zip(slot.m.iter_mut())
+                    .zip(slot.v.iter_mut())
+                    .zip(slot.grad.iter_mut())
+                {
+                    let g = *g_ref * eff_scale;
+                    *g_ref = 0.0;
+                    if g == 0.0 && *m_ref == 0.0 {
+                        continue;
+                    }
+                    let m = cfg.beta1 * *m_ref + one_minus_b1 * g;
+                    let v = cfg.beta2 * *v_ref + one_minus_b2 * g * g;
+                    *m_ref = m;
+                    *v_ref = v;
+                    let denom = v.sqrt() * inv_sqrt_bc2 + cfg.eps;
+                    let w_dec = if apply_wd { *w * decay_mul } else { *w };
+                    *w = w_dec - step_size * (m / denom);
                 }
-                let m = cfg.beta1 * slot.m[i] + (1.0 - cfg.beta1) * g;
-                let v = cfg.beta2 * slot.v[i] + (1.0 - cfg.beta2) * g * g;
-                slot.m[i] = m;
-                slot.v[i] = v;
-                let denom = v.sqrt() * inv_sqrt_bc2 + cfg.eps;
-                let w = if wd > 0.0 {
-                    slot.master[i] * decay_mul
-                } else {
-                    slot.master[i]
-                };
-                slot.master[i] = w - step_size * (m / denom);
+            } else if slot.master.len() >= PAR_CHUNK * 2 {
+                slot.master
+                    .par_chunks_mut(PAR_CHUNK)
+                    .zip(slot.m.par_chunks_mut(PAR_CHUNK))
+                    .zip(slot.v.par_chunks_mut(PAR_CHUNK))
+                    .zip(slot.grad.par_chunks_mut(PAR_CHUNK))
+                    .for_each(|(((mw, mm), mv), mg)| {
+                        update_dense_slice(
+                            mw,
+                            mm,
+                            mv,
+                            mg,
+                            eff_scale,
+                            cfg.beta1,
+                            one_minus_b1,
+                            cfg.beta2,
+                            one_minus_b2,
+                            step_size,
+                            inv_sqrt_bc2,
+                            cfg.eps,
+                            decay_mul,
+                            apply_wd,
+                        );
+                    });
+            } else {
+                update_dense_slice(
+                    &mut slot.master,
+                    &mut slot.m,
+                    &mut slot.v,
+                    &mut slot.grad,
+                    eff_scale,
+                    cfg.beta1,
+                    one_minus_b1,
+                    cfg.beta2,
+                    one_minus_b2,
+                    step_size,
+                    inv_sqrt_bc2,
+                    cfg.eps,
+                    decay_mul,
+                    apply_wd,
+                );
             }
         });
 

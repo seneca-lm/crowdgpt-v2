@@ -8,8 +8,10 @@ license.workspace = true
 [features]
 default = ["vulkan"]
 rocm = ["cg-model-burn/rocm"]
+rocm-cpp = ["cg-model-burn/rocm-cpp"]
 vulkan = ["cg-model-burn/vulkan"]
 cuda = ["cg-model-burn/cuda"]
+cuda-cpp = ["cg-model-burn/cuda-cpp"]
 metal = ["cg-model-burn/metal"]
 
 [dependencies]
@@ -22,3 +24,4 @@ clap.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true

@@ -61,7 +61,11 @@ impl VramBudgetPlanner {
         //   (effective_layers + 4) * B * T * D * elem_bytes
         // - Single-block backward workspace + chunked CE logits ([ce_chunk, vocab] * 4B)
         let mut micro_batch = requested_batch.max(1);
-        let mut ce_chunk_tokens = spec.chunked_ce_tokens.max(2048).min(2048);
+        let mut ce_chunk_tokens = if vram_limit_bytes >= 20 * 1024 * 1024 * 1024 {
+            spec.chunked_ce_tokens.max(2048).min(4096)
+        } else {
+            spec.chunked_ce_tokens.max(1024).min(2048)
+        };
         let mut attn_tile = if vram_limit_bytes <= 9 * 1024 * 1024 * 1024 {
             256
         } else {

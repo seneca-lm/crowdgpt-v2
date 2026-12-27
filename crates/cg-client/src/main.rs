@@ -23,11 +23,17 @@ use std::time::Duration;
 #[command(
     name = "crowdgpt-client",
     version,
-    about = "CrowdGPT v2 All-in-One Pure-Rust Volunteer Client (CLI, Ratatui TUI, Web-UI, Gaming Pause, Ed25519 Updater)"
+    about = "CrowdGPT v2 All-in-One Pure-Rust Volunteer Client (CLI, Ratatui TUI, Web-UI, Gaming Pause, Ed25519 Updater, v1.7 burn_backend Bridge)"
 )]
 struct Cli {
+    /// Drop-in `crowdgpt-rs` / `rs_release.py` hardware self-check (`--check --device <dev>`).
+    #[arg(long)]
+    check: bool,
+    /// Target device for top-level `--check` (`cuda|rocm|vulkan|metal|cpu|auto`).
+    #[arg(long, default_value = "auto")]
+    device: BackendChoice,
     #[command(subcommand)]
-    cmd: Command,
+    cmd: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -102,6 +108,39 @@ enum Command {
         #[arg(long = "pause-on-proc")]
         pause_on_proc: Vec<String>,
     },
+    /// Drop-in `burn_backend.py` compatible runner (`run --server URL --no-tui --device DEV --layout LAYOUT [--v17] [--vram-gb X] [--rounds N] [--anon] [--state-dir DIR]`).
+    /// Emits exact `[status]`, `[train] step S/T loss=L tps=TPS left=Xm`, and `[progress]` lines.
+    Run {
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        server: String,
+        #[arg(long)]
+        no_tui: bool,
+        #[arg(long, default_value = "auto")]
+        device: BackendChoice,
+        #[arg(long, default_value = "max")]
+        layout: String,
+        #[arg(long, default_value_t = 0)]
+        rounds: usize,
+        #[arg(long, default_value_t = 8.0)]
+        vram_gb: f64,
+        #[arg(long)]
+        v17: bool,
+        #[arg(long)]
+        anon: bool,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Offline local Crowd-v1.7 smoke/benchmark mode using local `model__*.safetensors` (+ optional engram blob).
+        #[arg(long)]
+        offline_v17_model: Option<PathBuf>,
+        #[arg(long)]
+        offline_v17_engram: Option<PathBuf>,
+        #[arg(long, default_value_t = 8)]
+        offline_steps: usize,
+        #[arg(long, default_value_t = 2)]
+        batch: usize,
+        #[arg(long, default_value_t = 2048)]
+        seq_len: usize,
+    },
     /// Check for an Ed25519-signed binary update and optionally apply it atomically.
     Update {
         #[arg(long)]
@@ -148,7 +187,38 @@ fn preset_spec(name: &str) -> Result<ModelSpec> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    match cli.cmd {
+    if cli.check {
+        match BurnComputeEngine::new(
+            ModelSpec::tiny_v1_7_oracle(),
+            cli.device,
+            PrecisionMode::Auto,
+            8 * 1024 * 1024 * 1024,
+            1,
+            32,
+            1,
+        )
+        .and_then(|e| {
+            e.self_check()?;
+            Ok(e)
+        }) {
+            Ok(engine) => {
+                let c = engine.capabilities();
+                println!(
+                    "[check] ok {} ({}, {:?})",
+                    c.device_name, c.backend, c.active_precision
+                );
+                return Ok(());
+            }
+            Err(err) => {
+                println!("[check] fail {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+    let Some(cmd) = cli.cmd else {
+        bail!("no subcommand provided (pass --help, --check, check, bench, train, or run)");
+    };
+    match cmd {
         Command::Check { device, dtype } => {
             let engine = BurnComputeEngine::new(
                 ModelSpec::tiny_v1_7_oracle(),
@@ -343,6 +413,134 @@ async fn main() -> Result<()> {
             if let Some(t) = tui_thread {
                 let _ = t.join();
             }
+        }
+        Command::Run {
+            server,
+            no_tui: _,
+            device,
+            layout,
+            rounds,
+            vram_gb,
+            v17,
+            anon,
+            state_dir: _,
+            offline_v17_model,
+            offline_v17_engram,
+            offline_steps,
+            batch,
+            seq_len,
+        } => {
+            let vram_limit_bytes = (vram_gb.max(4.0) * 1024.0 * 1024.0 * 1024.0) as u64;
+            let spec = if v17 || offline_v17_model.is_some() {
+                ModelSpec::crowd_v1_7()
+            } else {
+                ModelSpec::tiny_v1_7_oracle()
+            };
+
+            // Offline Crowd-v1.7 local training/verification mode (emits exact burn_backend.py protocol!)
+            if let Some(model_blob) = offline_v17_model {
+                println!("[status] preparing");
+                let mut engine = BurnComputeEngine::from_v17_flat_blobs(
+                    spec.clone(),
+                    &model_blob,
+                    offline_v17_engram.as_deref(),
+                    device,
+                    PrecisionMode::Auto,
+                    vram_limit_bytes,
+                    batch,
+                    seq_len,
+                )?;
+                engine.self_check()?;
+                let eff_b = engine.budget_plan().micro_batch;
+                let caps = engine.capabilities().clone();
+                println!(
+                    "Loaded Crowd-v1.7 on {} ({}, {:?}, layout={layout}, batch={eff_b}, seq={seq_len})",
+                    caps.device_name, caps.backend, caps.active_precision
+                );
+                println!("[status] training");
+                let tokens: Vec<i64> = (0..eff_b * (seq_len + 1))
+                    .map(|i| ((i * 7919 + 17) % spec.vocab_size) as i64)
+                    .collect();
+                let target_steps = offline_steps.max(1);
+                let mut ema_tps = 0.0_f64;
+                for s in 1..=target_steps {
+                    let rep = engine.forward_backward_microbatch(&tokens, eff_b, seq_len)?;
+                    let step_tps = (rep.tokens as f64) / (rep.total_ms / 1000.0).max(1e-6);
+                    ema_tps = if ema_tps == 0.0 {
+                        step_tps
+                    } else {
+                        0.7 * ema_tps + 0.3 * step_tps
+                    };
+                    let rem_steps = target_steps.saturating_sub(s);
+                    let left_min = (rem_steps as f64) * (rep.total_ms / 60_000.0);
+                    println!(
+                        "[train] step {s}/{target_steps} loss={:.4} tps={} left={:.2}m",
+                        rep.total_loss,
+                        step_tps.round() as u64,
+                        left_min
+                    );
+                    if s % 4 == 0 || s == target_steps {
+                        let opt = engine.optimizer_step(1.0 / ((s.min(4)) as f32))?;
+                        println!(
+                            "Optimizer step {}: grad_norm={:.4} opt_ms={:.1} pack_ms={:.1} overflow={}",
+                            opt.step, opt.grad_norm, opt.host_optim_ms, opt.weight_sync_ms, opt.skipped_overflow
+                        );
+                    }
+                }
+                println!("[status] idle");
+                println!("Round complete. Next round in 0s...");
+                return Ok(());
+            }
+
+            // Live coordinator mode: connect via VolunteerWorker emitting burn_backend.py status lines
+            let volunteer_id = if anon {
+                format!("anon-{}", unix_now_secs() % 1_000_000)
+            } else {
+                std::env::var("CROWDGPT_VOLUNTEER_ID")
+                    .unwrap_or_else(|_| format!("rust-{}", unix_now_secs() % 1_000_000))
+            };
+            println!("[status] waiting");
+            let mut worker = VolunteerWorker::new(
+                volunteer_id,
+                server,
+                spec,
+                device,
+                PrecisionMode::Auto,
+                vram_limit_bytes,
+                batch,
+                seq_len,
+                4000.0,
+                false,
+            )?;
+            let mut completed = 0usize;
+            loop {
+                if rounds > 0 && completed >= rounds {
+                    break;
+                }
+                completed += 1;
+                println!("Round {completed}");
+                println!("[status] downloading");
+                match worker.run_one_round(None).await {
+                    Ok(rep) => {
+                        println!(
+                            "[train] step {}/{} loss={:.4} tps={} left=0.00m",
+                            rep.local_steps,
+                            rep.local_steps,
+                            rep.mean_train_loss,
+                            rep.observed_tok_s.round() as u64
+                        );
+                        println!("[status] uploading");
+                        println!("Submitted successfully!");
+                        println!("[status] waiting");
+                        println!("Round complete. Next round in 2s...");
+                    }
+                    Err(e) => {
+                        println!("Round failed (1 in a row). Retrying in 5s... ({e})");
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                }
+            }
+            println!("[status] idle");
         }
         Command::Update {
             manifest_url,

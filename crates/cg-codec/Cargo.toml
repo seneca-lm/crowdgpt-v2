@@ -10,7 +10,6 @@ anyhow.workspace = true
 half.workspace = true
 hex.workspace = true
 rayon.workspace = true
-serde.workspace = true
 sha2.workspace = true
 zstd.workspace = true
 

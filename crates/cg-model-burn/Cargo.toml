@@ -7,10 +7,13 @@ license.workspace = true
 
 [features]
 default = ["vulkan"]
-rocm = ["burn/rocm"]
-vulkan = ["burn/vulkan"]
-cuda = ["burn/cuda"]
-metal = ["burn/metal"]
+rocm = ["burn/rocm", "cubecl/hip", "cubecl/persistence"]
+rocm-cpp = ["rocm", "cubecl/hip-cpp"]
+vulkan = ["burn/vulkan", "cubecl/persistence"]
+cuda = ["burn/cuda", "cubecl/cuda", "cubecl/cuda-cpp", "cubecl/persistence"]
+cuda-llvm = ["burn/cuda", "cubecl/cuda", "cubecl/persistence"]
+cuda-cpp = ["cuda"]
+metal = ["burn/metal", "cubecl/persistence"]
 
 [dependencies]
 anyhow.workspace = true
@@ -23,6 +26,7 @@ cubecl.workspace = true
 cg-engine = { path = "../cg-engine" }
 cg-proto = { path = "../cg-proto" }
 half.workspace = true
+libloading.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true

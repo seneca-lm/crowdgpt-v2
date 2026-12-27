@@ -1,5 +1,7 @@
 use anyhow::{Result, bail};
-use burn::tensor::{DType, Device, DeviceKind};
+#[cfg(any(feature = "vulkan", feature = "metal"))]
+use burn::tensor::DeviceKind;
+use burn::tensor::{DType, Device};
 use cg_engine::{BackendChoice, EngineCapabilities, PrecisionMode};
 
 pub fn open_device(
@@ -81,12 +83,35 @@ pub fn open_device(
     };
 
     let is_cpu = device.identity().is_none();
-    let device_name = device
+    #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
+    let mut device_name = device
         .identity()
         .map_or_else(|| "CPU (Burn Flex)".to_string(), |id| id.name);
 
-    let supports_bf16 = !is_cpu && device.supports_dtype(DType::BF16);
-    let supports_f16 = !is_cpu && device.supports_dtype(DType::F16);
+    #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
+    let mut supports_bf16 = !is_cpu && device.supports_dtype(DType::BF16);
+    #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
+    let mut supports_f16 = !is_cpu && device.supports_dtype(DType::F16);
+
+    // NVIDIA CUDA architecture guard (Pascal sm_60 -> Blackwell RTX 50-series sm_120):
+    // - BF16 Tensor Cores require Ampere sm_80+ (RTX 30xx/40xx/50xx, A100/H100).
+    // - Fast FP16 requires Pascal sm_60+ / Turing sm_75+ (GTX 10/16/RTX 20 use F16/F32 cleanly).
+    #[cfg(feature = "cuda")]
+    if let Some(cuda_idx) = match choice {
+        BackendChoice::Cuda(i) => Some(i),
+        BackendChoice::Auto if backend_label.starts_with("burn-cuda:") => Some(0),
+        _ => None,
+    } {
+        if let Some((maj, min)) = crate::kernels::native_blas::cuda_compute_capability(cuda_idx) {
+            if maj < 8 {
+                supports_bf16 = false;
+            }
+            if maj < 6 {
+                supports_f16 = false;
+            }
+            device_name = format!("{device_name} (sm_{maj}{min})");
+        }
+    }
 
     let active_precision = match requested_precision {
         PrecisionMode::Auto => {

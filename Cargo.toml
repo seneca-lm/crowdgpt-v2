@@ -31,6 +31,7 @@ crossterm = "0.28"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 half = "2.7"
 hex = "0.4"
+libloading = "0.8"
 rand = "0.8"
 ratatui = "0.29"
 rayon = "1.11"

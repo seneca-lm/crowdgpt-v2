@@ -19,6 +19,8 @@ use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod spk3;
+
 pub const CGPT2_MAGIC: &[u8; 8] = b"CGPT2\0\0\x01";
 pub const CGPT2_HEADER_LEN: usize = 108;
 

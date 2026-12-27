@@ -9,6 +9,7 @@
 //!
 //! Portability verified: <= 5 storage buffers per kernel, <= 1 KB shared memory.
 
+use crate::kernels::native_blas::{fast_linear_bwd_2d, fast_matmul_2d};
 use burn::tensor::{DType, Shape, Tensor as BurnTensor, activation::sigmoid};
 use burn_backend::cubecl::dtype_to_storage_type;
 use burn_cubecl::{
@@ -68,7 +69,8 @@ fn rmsnorm_fwd_kernel<E: Float>(
     let bs_rt = CUBE_DIM_X as usize;
     let bs_ct = block_size as usize;
     let d_len = x.shape(1);
-    let base = row * d_len;
+    let x_base = row * x.stride(0);
+    let y_base = row * y_out.stride(0);
 
     let mut s_sum = Shared::<[f32]>::new_slice(bs_ct);
     let zero = f32::new(0.0_f32);
@@ -76,7 +78,7 @@ fn rmsnorm_fwd_kernel<E: Float>(
 
     let mut c = tid;
     while c < d_len {
-        let v = x[base + c];
+        let v = x[x_base + c];
         acc = acc + v * v;
         c += bs_rt;
     }
@@ -100,21 +102,21 @@ fn rmsnorm_fwd_kernel<E: Float>(
 
     let mut col = tid;
     while col < d_len {
-        let y = x[base + col] * inv * gain[col];
-        y_out[base + col] = E::cast_from(y);
+        let y = x[x_base + col] * inv * gain[col];
+        y_out[y_base + col] = E::cast_from(y);
         col += bs_rt;
     }
 }
 
 #[cube(launch)]
-fn rmsnorm_bwd_dx_kernel<E: Float>(
-    dy: &Tensor<E>,        // [N, D]
-    x: &Tensor<f32>,       // [N, D]
+fn rmsnorm_bwd_dx_kernel<EDy: Float, EX: Float>(
+    dy: &Tensor<EDy>,      // [N, D]
+    x: &Tensor<EX>,        // [N, D]
     inv_rms: &Tensor<f32>, // [N]
     gain: &Tensor<f32>,    // [D]
     dx: &mut Tensor<f32>,  // [N, D]
     #[comptime] block_size: u32,
-    #[define(E)] _dtype: ElemType,
+    #[define(EDy, EX)] _dtypes: [ElemType; 2],
 ) {
     let row = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
     let n_rows = x.shape(0);
@@ -125,7 +127,9 @@ fn rmsnorm_bwd_dx_kernel<E: Float>(
     let bs_rt = CUBE_DIM_X as usize;
     let bs_ct = block_size as usize;
     let d_len = x.shape(1);
-    let base = row * d_len;
+    let x_base = row * x.stride(0);
+    let dy_base = row * dy.stride(0);
+    let dx_base = row * dx.stride(0);
 
     let mut s_dot = Shared::<[f32]>::new_slice(bs_ct);
     let mut acc = f32::new(0.0_f32);
@@ -133,8 +137,9 @@ fn rmsnorm_bwd_dx_kernel<E: Float>(
     let mut c = tid;
     while c < d_len {
         let g = gain[c];
-        let dy_v = f32::cast_from(dy[base + c]);
-        acc = acc + dy_v * g * x[base + c];
+        let dy_v = f32::cast_from(dy[dy_base + c]);
+        let x_v = f32::cast_from(x[x_base + c]);
+        acc = acc + dy_v * g * x_v;
         c += bs_rt;
     }
     s_dot[tid] = acc;
@@ -154,24 +159,29 @@ fn rmsnorm_bwd_dx_kernel<E: Float>(
 
     let mut col = tid;
     while col < d_len {
-        let dy_v = f32::cast_from(dy[base + col]);
-        dx[base + col] = inv * (dy_v * gain[col] - x[base + col] * scale);
+        let dy_v = f32::cast_from(dy[dy_base + col]);
+        let x_v = f32::cast_from(x[x_base + col]);
+        dx[dx_base + col] = inv * (dy_v * gain[col] - x_v * scale);
         col += bs_rt;
     }
 }
 
-/// Coalesced 2D-tiled reduction across `N` rows for `d_gain[d] = sum_r (dy[r, d] * x[r, d] * inv[r])`.
-/// Each cube owns 32 consecutive columns (`col = tid % 32`, `ry = tid / 32` in `0..8`).
+/// Coalesced 2D Split-K reduction across `N` rows for `d_gain[d] = sum_r (dy[r, d] * x[r, d] * inv[r])`.
+/// `CUBE_POS_X` tiles `D` in 32-column chunks; `CUBE_POS_Y` splits `N` across `n_splits` row slices
+/// so narrow norms (`q_norm`, `k_norm`, `o_norm` with `D = 96`, `N = 65536`) saturate all CUs/SMs
+/// instead of running only 3 workgroups! Writes `[n_splits, D]` (100% deterministic, 0 atomics).
 /// Buffers: 3 in + 1 out = 4 (<= 8). Shared memory: 1 KB.
 #[cube(launch)]
-fn rmsnorm_bwd_dgain_kernel<E: Float>(
-    dy: &Tensor<E>,         // [N, D]
-    x: &Tensor<f32>,        // [N, D]
-    inv_rms: &Tensor<f32>,  // [N]
-    d_gain: &mut Tensor<f32>, // [D]
-    #[define(E)] _dtype: ElemType,
+fn rmsnorm_bwd_dgain_partial_kernel<EDy: Float, EX: Float>(
+    dy: &Tensor<EDy>,          // [N, D]
+    x: &Tensor<EX>,            // [N, D]
+    inv_rms: &Tensor<f32>,     // [N]
+    partial: &mut Tensor<f32>, // [n_splits, D]
+    #[define(EDy, EX)] _dtypes: [ElemType; 2],
 ) {
     let d_base = (CUBE_POS_X as usize) * 32usize;
+    let split = CUBE_POS_Y as usize;
+    let n_splits = CUBE_COUNT_Y as usize;
     let tid = UNIT_POS_X as usize;
     let col = tid % 32usize;
     let ry = tid / 32usize; // 0..8
@@ -179,15 +189,21 @@ fn rmsnorm_bwd_dgain_kernel<E: Float>(
 
     let n_rows = x.shape(0);
     let d_len = x.shape(1);
+    let x_s0 = x.stride(0);
+    let dy_s0 = dy.stride(0);
+    let r_start = (split * n_rows) / n_splits;
+    let r_end = ((split + 1usize) * n_rows) / n_splits;
 
     let mut s_acc = Shared::<[f32]>::new_slice(256usize); // 8 * 32
 
     let mut acc = f32::new(0.0_f32);
     if d_idx < d_len {
-        let mut r = ry;
-        while r < n_rows {
-            let idx = r * d_len + d_idx;
-            acc = acc + f32::cast_from(dy[idx]) * x[idx] * inv_rms[r];
+        let mut r = r_start + ry;
+        while r < r_end {
+            acc = acc
+                + f32::cast_from(dy[r * dy_s0 + d_idx])
+                    * f32::cast_from(x[r * x_s0 + d_idx])
+                    * inv_rms[r];
             r += 8usize;
         }
     }
@@ -199,7 +215,99 @@ fn rmsnorm_bwd_dgain_kernel<E: Float>(
         for k in 0..8usize {
             sum = sum + s_acc[k * 32usize + col];
         }
+        let p_idx = split * partial.stride(0) + d_idx;
+        partial[p_idx] = sum;
+    }
+}
+
+/// Final deterministic reduction `[n_splits, D] -> [D]` for Split-K `rmsnorm_bwd_dgain`.
+#[cube(launch)]
+fn rmsnorm_bwd_dgain_reduce_kernel(
+    partial: &Tensor<f32>,    // [n_splits, D]
+    d_gain: &mut Tensor<f32>, // [D]
+) {
+    let d_idx = (CUBE_POS_X as usize) * 256usize + (UNIT_POS_X as usize);
+    let n_splits = partial.shape(0);
+    let d_len = partial.shape(1);
+    if d_idx < d_len {
+        let p_s0 = partial.stride(0);
+        let mut sum = f32::new(0.0_f32);
+        for s in 0..n_splits {
+            sum = sum + partial[s * p_s0 + d_idx];
+        }
         d_gain[d_idx] = sum;
+    }
+}
+
+/// Fused packed SwiGLU forward directly on concatenated `gate_up [N, 2*M] -> act [N, M]`
+/// (4x per-thread coalesced unroll along contiguous `col`, zero `narrow`/copy overhead!).
+#[cube(launch)]
+fn swiglu_fwd_packed_kernel<E: Float>(
+    gate_up: &Tensor<E>, // [N, 2*M]
+    out: &mut Tensor<E>, // [N, M]
+    #[define(E)] _dtype: ElemType,
+) {
+    let block_id = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
+    let q_idx = block_id * 256usize + (UNIT_POS_X as usize);
+    let m_len = out.shape(1);
+    let col_quads = (m_len + 3usize) / 4usize;
+    let total_quads = out.shape(0) * col_quads;
+    if q_idx < total_quads {
+        let row = q_idx / col_quads;
+        let col0 = (q_idx % col_quads) * 4usize;
+        let gu_base = row * gate_up.stride(0);
+        let out_base = row * out.stride(0);
+        let zero = f32::new(0.0_f32);
+        let one = f32::new(1.0_f32);
+        #[unroll]
+        for k in 0..4usize {
+            let col = col0 + k;
+            if col < m_len {
+                let g = f32::cast_from(gate_up[gu_base + col]);
+                let u = f32::cast_from(gate_up[gu_base + m_len + col]);
+                let s = one / (one + (zero - g).exp());
+                out[out_base + col] = E::cast_from(g * s * u);
+            }
+        }
+    }
+}
+
+/// Fused packed SwiGLU backward directly writing concatenated `d_gate_up [N, 2*M]`
+/// (4x per-thread coalesced unroll along contiguous `col`, zero `cat` copy!).
+#[cube(launch)]
+fn swiglu_bwd_packed_kernel<E: Float>(
+    gate_up: &Tensor<E>,       // [N, 2*M]
+    d_act: &Tensor<E>,         // [N, M]
+    d_gate_up: &mut Tensor<E>, // [N, 2*M]
+    #[define(E)] _dtype: ElemType,
+) {
+    let block_id = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
+    let q_idx = block_id * 256usize + (UNIT_POS_X as usize);
+    let m_len = d_act.shape(1);
+    let col_quads = (m_len + 3usize) / 4usize;
+    let total_quads = d_act.shape(0) * col_quads;
+    if q_idx < total_quads {
+        let row = q_idx / col_quads;
+        let col0 = (q_idx % col_quads) * 4usize;
+        let gu_base = row * gate_up.stride(0);
+        let da_base = row * d_act.stride(0);
+        let dgu_base = row * d_gate_up.stride(0);
+        let zero = f32::new(0.0_f32);
+        let one = f32::new(1.0_f32);
+        #[unroll]
+        for k in 0..4usize {
+            let col = col0 + k;
+            if col < m_len {
+                let g = f32::cast_from(gate_up[gu_base + col]);
+                let u = f32::cast_from(gate_up[gu_base + m_len + col]);
+                let da = f32::cast_from(d_act[da_base + col]);
+                let s = one / (one + (zero - g).exp());
+                let silu_g = g * s;
+                let d_silu = s * (one + g * (one - s));
+                d_gate_up[dgu_base + col] = E::cast_from(da * u * d_silu);
+                d_gate_up[dgu_base + m_len + col] = E::cast_from(da * silu_g);
+            }
+        }
     }
 }
 
@@ -216,13 +324,17 @@ fn swiglu_fwd_kernel<E: Float>(
 ) {
     let block_id = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
     let idx = block_id * 256usize + (UNIT_POS_X as usize);
-    let total = gate.len();
+    let m_len = gate.shape(1);
+    let total = gate.shape(0) * m_len;
     if idx < total {
-        let g = f32::cast_from(gate[idx]);
-        let u = f32::cast_from(up[idx]);
+        let row = idx / m_len;
+        let col = idx % m_len;
+        let g = f32::cast_from(gate[row * gate.stride(0) + col]);
+        let u = f32::cast_from(up[row * up.stride(0) + col]);
         let one = f32::new(1.0_f32);
         let s = one / (one + (f32::new(0.0_f32) - g).exp());
-        out[idx] = E::cast_from(g * s * u);
+        let out_idx = row * out.stride(0) + col;
+        out[out_idx] = E::cast_from(g * s * u);
     }
 }
 
@@ -237,17 +349,22 @@ fn swiglu_bwd_kernel<E: Float>(
 ) {
     let block_id = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
     let idx = block_id * 256usize + (UNIT_POS_X as usize);
-    let total = gate.len();
+    let m_len = gate.shape(1);
+    let total = gate.shape(0) * m_len;
     if idx < total {
-        let g = f32::cast_from(gate[idx]);
-        let u = f32::cast_from(up[idx]);
-        let da = f32::cast_from(d_act[idx]);
+        let row = idx / m_len;
+        let col = idx % m_len;
+        let g = f32::cast_from(gate[row * gate.stride(0) + col]);
+        let u = f32::cast_from(up[row * up.stride(0) + col]);
+        let da = f32::cast_from(d_act[row * d_act.stride(0) + col]);
         let one = f32::new(1.0_f32);
         let s = one / (one + (f32::new(0.0_f32) - g).exp());
         let silu_g = g * s;
         let d_silu = s * (one + g * (one - s));
-        d_up[idx] = E::cast_from(da * silu_g);
-        d_gate[idx] = E::cast_from(da * u * d_silu);
+        let du_idx = row * d_up.stride(0) + col;
+        let dg_idx = row * d_gate.stride(0) + col;
+        d_up[du_idx] = E::cast_from(da * silu_g);
+        d_gate[dg_idx] = E::cast_from(da * u * d_silu);
     }
 }
 
@@ -276,16 +393,874 @@ fn interleaved_rope_kernel<E: Float>(
         let j = pair_idx % half;
         let rem = pair_idx / half;
         let t = rem % seq_len;
-        let base = pair_idx * 2usize;
+        let b_idx = rem / seq_len;
+        let x_base = b_idx * x.stride(0) + t * x.stride(1) + j * 2usize;
+        let o_base = b_idx * out.stride(0) + t * out.stride(1) + j * 2usize;
 
-        let x0 = f32::cast_from(x[base]);
-        let x1 = f32::cast_from(x[base + 1usize]);
-        let cs_idx = t * half + j;
-        let c = cos[cs_idx];
-        let s = sin[cs_idx] * inv_sign;
+        let x0 = f32::cast_from(x[x_base]);
+        let x1 = f32::cast_from(x[x_base + 1usize]);
+        let c = cos[t * cos.stride(0) + j];
+        let s = sin[t * sin.stride(0) + j] * inv_sign;
 
-        out[base] = E::cast_from(x0 * c - x1 * s);
-        out[base + 1usize] = E::cast_from(x0 * s + x1 * c);
+        out[o_base] = E::cast_from(x0 * c - x1 * s);
+        out[o_base + 1usize] = E::cast_from(x0 * s + x1 * c);
+    }
+}
+
+// ============================================================================
+// 4. Fused DeltaNet Pre-Scan Forward + Backward (Transpose + L2-Norm Q/K + SiLU G)
+// ============================================================================
+
+/// Single-launch fused DeltaNet pre-scan forward directly from packed `qkvg [B*T, 4*nh*hd]`:
+/// produces L2-normalized `q`, `k` (with inverse norms `q_inv`, `k_inv`), transposed `v`,
+/// and `g_out = silu(g)` in `[B*nh, T, hd]` FP32.
+/// Buffers: 1 in + 6 out = 7 (<= 8). SMEM: 1 KB. Works for `hd <= 128`.
+#[cube(launch)]
+fn dn_pre_fwd_kernel<E: Float>(
+    qkvg: &Tensor<E>,         // [B*T, 4*nh*hd]
+    q_out: &mut Tensor<f32>,  // [B*nh, T, hd]
+    q_inv: &mut Tensor<f32>,  // [B*nh, T]
+    k_out: &mut Tensor<f32>,  // [B*nh, T, hd]
+    k_inv: &mut Tensor<f32>,  // [B*nh, T]
+    v_out: &mut Tensor<f32>,  // [B*nh, T, hd]
+    g_out: &mut Tensor<f32>,  // [B*nh, T, hd]
+    nh: u32,
+    seq_len: u32,
+    hd: u32,
+    #[define(E)] _dtype: ElemType,
+) {
+    let row_id = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
+    let bh = q_out.shape(0);
+    let t_len = seq_len as usize;
+    let total_rows = bh * t_len;
+    if row_id >= total_rows {
+        terminate!();
+    }
+
+    let tid = UNIT_POS_X as usize;
+    let hd_u = hd as usize;
+    let nh_u = nh as usize;
+    let bh_idx = row_id / t_len;
+    let t_idx = row_id % t_len;
+    let b_idx = bh_idx / nh_u;
+    let h_idx = bh_idx % nh_u;
+    let n_idx = b_idx * t_len + t_idx;
+    let q_dim = nh_u * hd_u;
+
+    let mut s_q = Shared::<[f32]>::new_slice(128usize);
+    let mut s_k = Shared::<[f32]>::new_slice(128usize);
+
+    let zero = f32::new(0.0_f32);
+    let one = f32::new(1.0_f32);
+    let mut qr = zero;
+    let mut kr = zero;
+    let mut vr = zero;
+    let mut gr = zero;
+
+    if tid < hd_u {
+        let base = n_idx * qkvg.stride(0) + h_idx * hd_u + tid;
+        qr = f32::cast_from(qkvg[base]);
+        kr = f32::cast_from(qkvg[base + q_dim]);
+        vr = f32::cast_from(qkvg[base + 2usize * q_dim]);
+        gr = f32::cast_from(qkvg[base + 3usize * q_dim]);
+    }
+    s_q[tid] = qr * qr;
+    s_k[tid] = kr * kr;
+    sync_cube();
+
+    let mut stride = 64usize;
+    while stride > 0 {
+        if tid < stride {
+            s_q[tid] = s_q[tid] + s_q[tid + stride];
+            s_k[tid] = s_k[tid] + s_k[tid + stride];
+        }
+        sync_cube();
+        stride /= 2usize;
+    }
+
+    let eps = f32::new(1.0e-12_f32);
+    let sq_q = if s_q[0] > eps { s_q[0] } else { eps };
+    let sq_k = if s_k[0] > eps { s_k[0] } else { eps };
+    let qi = one / sq_q.sqrt();
+    let ki = one / sq_k.sqrt();
+
+    if tid == 0 {
+        let qi_idx = bh_idx * q_inv.stride(0) + t_idx;
+        let ki_idx = bh_idx * k_inv.stride(0) + t_idx;
+        q_inv[qi_idx] = qi;
+        k_inv[ki_idx] = ki;
+    }
+
+    if tid < hd_u {
+        let qo_idx = bh_idx * q_out.stride(0) + t_idx * q_out.stride(1) + tid;
+        let ko_idx = bh_idx * k_out.stride(0) + t_idx * k_out.stride(1) + tid;
+        let vo_idx = bh_idx * v_out.stride(0) + t_idx * v_out.stride(1) + tid;
+        let go_idx = bh_idx * g_out.stride(0) + t_idx * g_out.stride(1) + tid;
+        let sig = one / (one + (zero - gr).exp());
+        q_out[qo_idx] = qr * qi;
+        k_out[ko_idx] = kr * ki;
+        v_out[vo_idx] = vr;
+        g_out[go_idx] = gr * sig;
+    }
+}
+
+/// Single-launch fused DeltaNet pre-scan backward directly writing packed `d_qkvg [B*T, 4*nh*hd]`:
+/// fuses L2-norm backward for Q & K, SiLU backward for G, and 4x head-to-token transpose + concat!
+/// Buffers: 7 in + 1 out = 8 (<= 8). SMEM: 2 KB. Works for `hd <= 128`.
+#[cube(launch)]
+fn dn_pre_bwd_kernel<E: Float>(
+    qkvg: &Tensor<E>,        // [B*T, 4*nh*hd]
+    q_inv: &Tensor<f32>,     // [B*nh, T]
+    k_inv: &Tensor<f32>,     // [B*nh, T]
+    d_q: &Tensor<f32>,       // [B*nh, T, hd]
+    d_k: &Tensor<f32>,       // [B*nh, T, hd]
+    d_v: &Tensor<f32>,       // [B*nh, T, hd]
+    d_g_out: &Tensor<f32>,   // [B*nh, T, hd]
+    d_qkvg: &mut Tensor<E>,  // [B*T, 4*nh*hd]
+    nh: u32,
+    seq_len: u32,
+    hd: u32,
+    #[define(E)] _dtype: ElemType,
+) {
+    let row_id = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
+    let bh = d_q.shape(0);
+    let t_len = seq_len as usize;
+    let total_rows = bh * t_len;
+    if row_id >= total_rows {
+        terminate!();
+    }
+
+    let tid = UNIT_POS_X as usize;
+    let hd_u = hd as usize;
+    let nh_u = nh as usize;
+    let bh_idx = row_id / t_len;
+    let t_idx = row_id % t_len;
+    let b_idx = bh_idx / nh_u;
+    let h_idx = bh_idx % nh_u;
+    let n_idx = b_idx * t_len + t_idx;
+    let q_dim = nh_u * hd_u;
+
+    let mut s_qsq = Shared::<[f32]>::new_slice(128usize);
+    let mut s_qdot = Shared::<[f32]>::new_slice(128usize);
+    let mut s_ksq = Shared::<[f32]>::new_slice(128usize);
+    let mut s_kdot = Shared::<[f32]>::new_slice(128usize);
+
+    let zero = f32::new(0.0_f32);
+    let one = f32::new(1.0_f32);
+    let qi = q_inv[bh_idx * q_inv.stride(0) + t_idx];
+    let ki = k_inv[bh_idx * k_inv.stride(0) + t_idx];
+
+    let mut qr = zero;
+    let mut kr = zero;
+    let mut gr = zero;
+    let mut dq_v = zero;
+    let mut dk_v = zero;
+    let mut dv_v = zero;
+    let mut dg_v = zero;
+
+    if tid < hd_u {
+        let base = n_idx * qkvg.stride(0) + h_idx * hd_u + tid;
+        qr = f32::cast_from(qkvg[base]);
+        kr = f32::cast_from(qkvg[base + q_dim]);
+        gr = f32::cast_from(qkvg[base + 3usize * q_dim]);
+        dq_v = d_q[bh_idx * d_q.stride(0) + t_idx * d_q.stride(1) + tid];
+        dk_v = d_k[bh_idx * d_k.stride(0) + t_idx * d_k.stride(1) + tid];
+        dv_v = d_v[bh_idx * d_v.stride(0) + t_idx * d_v.stride(1) + tid];
+        dg_v = d_g_out[bh_idx * d_g_out.stride(0) + t_idx * d_g_out.stride(1) + tid];
+    }
+
+    let qn = qr * qi;
+    let kn = kr * ki;
+    s_qsq[tid] = qr * qr;
+    s_qdot[tid] = dq_v * qn;
+    s_ksq[tid] = kr * kr;
+    s_kdot[tid] = dk_v * kn;
+    sync_cube();
+
+    let mut stride = 64usize;
+    while stride > 0 {
+        if tid < stride {
+            s_qsq[tid] = s_qsq[tid] + s_qsq[tid + stride];
+            s_qdot[tid] = s_qdot[tid] + s_qdot[tid + stride];
+            s_ksq[tid] = s_ksq[tid] + s_ksq[tid + stride];
+            s_kdot[tid] = s_kdot[tid] + s_kdot[tid + stride];
+        }
+        sync_cube();
+        stride /= 2usize;
+    }
+
+    if tid < hd_u {
+        let eps = f32::new(1.0e-12_f32);
+        let unc_q = if s_qsq[0] > eps { one } else { zero };
+        let unc_k = if s_ksq[0] > eps { one } else { zero };
+        let dq_raw = qi * (dq_v - qn * s_qdot[0] * unc_q);
+        let dk_raw = ki * (dk_v - kn * s_kdot[0] * unc_k);
+        let sig = one / (one + (zero - gr).exp());
+        let dg_raw = dg_v * sig * (one + gr * (one - sig));
+
+        let out_base = n_idx * d_qkvg.stride(0) + h_idx * hd_u + tid;
+        d_qkvg[out_base] = E::cast_from(dq_raw);
+        d_qkvg[out_base + q_dim] = E::cast_from(dk_raw);
+        d_qkvg[out_base + 2usize * q_dim] = E::cast_from(dv_v);
+        d_qkvg[out_base + 3usize * q_dim] = E::cast_from(dg_raw);
+    }
+}
+
+// ============================================================================
+// 5. Fused DeltaNet Output RMSNorm + Gate + Transpose (Fwd + Bwd)
+// ============================================================================
+
+/// Single-launch fused DeltaNet output: `out_2d[b*t, h*hd+d] = EO(rmsnorm(EY(y), gain) * g_out)`.
+/// Eliminates `y_norm` / `y_norm_c` allocation + separate transpose + `y -> F32` cast round-trip!
+/// Buffers: 3 in + 2 out = 5 (<= 8). SMEM: 512 B. Works for `hd <= 128`.
+#[cube(launch)]
+fn dn_out_fwd_kernel<EY: Float, EO: Float>(
+    y: &Tensor<EY>,          // [B*nh, T, hd]
+    g_out: &Tensor<f32>,     // [B*nh, T, hd]
+    gain: &Tensor<f32>,      // [hd]
+    out_2d: &mut Tensor<EO>, // [B*T, nh*hd]
+    o_inv: &mut Tensor<f32>, // [B*nh, T]
+    nh: u32,
+    seq_len: u32,
+    hd: u32,
+    eps: f32,
+    #[define(EY, EO)] _dtypes: [ElemType; 2],
+) {
+    let row_id = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
+    let bh = y.shape(0);
+    let t_len = seq_len as usize;
+    let total_rows = bh * t_len;
+    if row_id >= total_rows {
+        terminate!();
+    }
+
+    let tid = UNIT_POS_X as usize;
+    let hd_u = hd as usize;
+    let nh_u = nh as usize;
+    let bh_idx = row_id / t_len;
+    let t_idx = row_id % t_len;
+    let b_idx = bh_idx / nh_u;
+    let h_idx = bh_idx % nh_u;
+    let n_idx = b_idx * t_len + t_idx;
+
+    let mut s_sq = Shared::<[f32]>::new_slice(128usize);
+    let zero = f32::new(0.0_f32);
+    let mut yv = zero;
+    if tid < hd_u {
+        yv = f32::cast_from(y[bh_idx * y.stride(0) + t_idx * y.stride(1) + tid]);
+    }
+    s_sq[tid] = yv * yv;
+    sync_cube();
+
+    let mut stride = 64usize;
+    while stride > 0 {
+        if tid < stride {
+            s_sq[tid] = s_sq[tid] + s_sq[tid + stride];
+        }
+        sync_cube();
+        stride /= 2usize;
+    }
+
+    let mean_sq = s_sq[0] / f32::cast_from(hd);
+    let inv = f32::new(1.0_f32) / (mean_sq + eps).sqrt();
+    if tid == 0 {
+        let oi = bh_idx * o_inv.stride(0) + t_idx;
+        o_inv[oi] = inv;
+    }
+
+    if tid < hd_u {
+        let gv = g_out[bh_idx * g_out.stride(0) + t_idx * g_out.stride(1) + tid];
+        let out_idx = n_idx * out_2d.stride(0) + h_idx * hd_u + tid;
+        out_2d[out_idx] = EO::cast_from(yv * inv * gain[tid] * gv);
+    }
+}
+
+/// Fused DeltaNet Output Backward (`d_y` + `d_g_out`) reading `d_out_2d`/`g_out_c` in `ED` and
+/// `y_c` directly in `EY` (zero FP32 casts, zero transpose kernels, zero `y_norm_c`!).
+/// Buffers: 5 in + 2 out = 7 (<= 8). SMEM: 512 B. Works for `hd <= 128`.
+#[cube(launch)]
+fn dn_out_bwd_dx_kernel<ED: Float, EY: Float>(
+    d_out_2d: &Tensor<ED>,    // [B*T, nh*hd]
+    y_c: &Tensor<EY>,         // [B*nh, T, hd]
+    g_out_c: &Tensor<ED>,     // [B*nh, T, hd]
+    o_inv: &Tensor<f32>,      // [B*nh, T]
+    gain: &Tensor<f32>,       // [hd]
+    d_y: &mut Tensor<f32>,    // [B*nh, T, hd]
+    d_g_out: &mut Tensor<f32>,// [B*nh, T, hd]
+    nh: u32,
+    seq_len: u32,
+    hd: u32,
+    #[define(ED, EY)] _dtypes: [ElemType; 2],
+) {
+    let row_id = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
+    let bh = y_c.shape(0);
+    let t_len = seq_len as usize;
+    let total_rows = bh * t_len;
+    if row_id >= total_rows {
+        terminate!();
+    }
+
+    let tid = UNIT_POS_X as usize;
+    let hd_u = hd as usize;
+    let nh_u = nh as usize;
+    let bh_idx = row_id / t_len;
+    let t_idx = row_id % t_len;
+    let b_idx = bh_idx / nh_u;
+    let h_idx = bh_idx % nh_u;
+    let n_idx = b_idx * t_len + t_idx;
+
+    let mut s_dot = Shared::<[f32]>::new_slice(128usize);
+    let zero = f32::new(0.0_f32);
+    let inv = o_inv[bh_idx * o_inv.stride(0) + t_idx];
+    let mut dn = zero;
+    let mut yv = zero;
+    let mut w = zero;
+    let mut dy_norm = zero;
+
+    if tid < hd_u {
+        dn = f32::cast_from(d_out_2d[n_idx * d_out_2d.stride(0) + h_idx * hd_u + tid]);
+        yv = f32::cast_from(y_c[bh_idx * y_c.stride(0) + t_idx * y_c.stride(1) + tid]);
+        let gv =
+            f32::cast_from(g_out_c[bh_idx * g_out_c.stride(0) + t_idx * g_out_c.stride(1) + tid]);
+        w = gain[tid];
+        dy_norm = dn * gv;
+    }
+    s_dot[tid] = dy_norm * w * yv;
+    sync_cube();
+
+    let mut stride = 64usize;
+    while stride > 0 {
+        if tid < stride {
+            s_dot[tid] = s_dot[tid] + s_dot[tid + stride];
+        }
+        sync_cube();
+        stride /= 2usize;
+    }
+
+    if tid < hd_u {
+        let scale = (s_dot[0] / f32::cast_from(hd)) * inv * inv;
+        let dy_idx = bh_idx * d_y.stride(0) + t_idx * d_y.stride(1) + tid;
+        let dg_idx = bh_idx * d_g_out.stride(0) + t_idx * d_g_out.stride(1) + tid;
+        d_y[dy_idx] = inv * (dy_norm * w - yv * scale);
+        d_g_out[dg_idx] = dn * (yv * inv * w);
+    }
+}
+
+/// Deterministic 2D Split-K reduction for DeltaNet `o_norm.weight` gradient directly from `ED`/`EY`.
+/// Buffers: 4 in + 1 out = 5 (<= 8). SMEM: 1 KB.
+#[cube(launch)]
+fn dn_out_bwd_dgain_partial_kernel<ED: Float, EY: Float>(
+    d_out_2d: &Tensor<ED>,      // [B*T, nh*hd]
+    y_c: &Tensor<EY>,           // [B*nh, T, hd]
+    g_out_c: &Tensor<ED>,       // [B*nh, T, hd]
+    o_inv: &Tensor<f32>,        // [B*nh, T]
+    partial: &mut Tensor<f32>,  // [n_splits, hd]
+    nh: u32,
+    seq_len: u32,
+    hd: u32,
+    #[define(ED, EY)] _dtypes: [ElemType; 2],
+) {
+    let d_base = (CUBE_POS_X as usize) * 32usize;
+    let split = CUBE_POS_Y as usize;
+    let n_splits = CUBE_COUNT_Y as usize;
+    let tid = UNIT_POS_X as usize;
+    let col = tid % 32usize;
+    let ry = tid / 32usize;
+    let d_idx = d_base + col;
+
+    let hd_u = hd as usize;
+    let nh_u = nh as usize;
+    let t_len = seq_len as usize;
+    let total_rows = y_c.shape(0) * t_len;
+    let r_start = (split * total_rows) / n_splits;
+    let r_end = ((split + 1usize) * total_rows) / n_splits;
+
+    let d_s0 = d_out_2d.stride(0);
+    let y_s0 = y_c.stride(0);
+    let y_s1 = y_c.stride(1);
+    let g_s0 = g_out_c.stride(0);
+    let g_s1 = g_out_c.stride(1);
+    let inv_s0 = o_inv.stride(0);
+
+    let mut s_acc = Shared::<[f32]>::new_slice(256usize);
+    let mut acc = f32::new(0.0_f32);
+    if d_idx < hd_u {
+        let mut r = r_start + ry;
+        while r < r_end {
+            let bh_idx = r / t_len;
+            let t_idx = r % t_len;
+            let b_idx = bh_idx / nh_u;
+            let h_idx = bh_idx % nh_u;
+            let n_idx = b_idx * t_len + t_idx;
+            let dn = f32::cast_from(d_out_2d[n_idx * d_s0 + h_idx * hd_u + d_idx]);
+            let yv = f32::cast_from(y_c[bh_idx * y_s0 + t_idx * y_s1 + d_idx]);
+            let gv = f32::cast_from(g_out_c[bh_idx * g_s0 + t_idx * g_s1 + d_idx]);
+            let inv = o_inv[bh_idx * inv_s0 + t_idx];
+            acc = acc + dn * gv * yv * inv;
+            r += 8usize;
+        }
+    }
+    s_acc[ry * 32usize + col] = acc;
+    sync_cube();
+
+    if ry == 0 && d_idx < hd_u {
+        let mut sum = f32::new(0.0_f32);
+        for k in 0..8usize {
+            sum = sum + s_acc[k * 32usize + col];
+        }
+        let p_idx = split * partial.stride(0) + d_idx;
+        partial[p_idx] = sum;
+    }
+}
+
+// ============================================================================
+// 6. Fused GQA QK-Norm + Interleaved RoPE + Head Transpose (Fwd + Bwd)
+// ============================================================================
+
+/// Single-launch fused GQA Q or K prep directly from packed `qkv_c [B*T, total_dim]`:
+/// reads slice at `col_offset`, applies RMSNorm + Interleaved RoPE in FP32, writes
+/// head-major `out_c [B*heads, T, hd]` in `E` and `inv_out [B*heads, T]` in FP32.
+/// Buffers: 4 in + 2 out = 6 (<= 8). SMEM: 1 KB. Works for even `hd <= 128`.
+#[cube(launch)]
+fn gqa_qk_norm_rope_fwd_kernel<E: Float>(
+    qkv_c: &Tensor<E>,        // [B*T, total_dim]
+    gain: &Tensor<f32>,       // [hd]
+    cos: &Tensor<f32>,        // [T, hd/2]
+    sin: &Tensor<f32>,        // [T, hd/2]
+    out_c: &mut Tensor<E>,    // [B*heads, T, hd]
+    inv_out: &mut Tensor<f32>,// [B*heads, T]
+    heads: u32,
+    seq_len: u32,
+    hd: u32,
+    col_offset: u32,
+    eps: f32,
+    #[define(E)] _dtype: ElemType,
+) {
+    let row_id = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
+    let bh = out_c.shape(0);
+    let t_len = seq_len as usize;
+    let total_rows = bh * t_len;
+    if row_id >= total_rows {
+        terminate!();
+    }
+
+    let tid = UNIT_POS_X as usize;
+    let hd_u = hd as usize;
+    let half = hd_u / 2usize;
+    let heads_u = heads as usize;
+    let off = col_offset as usize;
+    let bh_idx = row_id / t_len;
+    let t_idx = row_id % t_len;
+    let b_idx = bh_idx / heads_u;
+    let h_idx = bh_idx % heads_u;
+    let n_idx = b_idx * t_len + t_idx;
+
+    let mut s_sq = Shared::<[f32]>::new_slice(128usize);
+    let mut s_x = Shared::<[f32]>::new_slice(128usize);
+    let zero = f32::new(0.0_f32);
+    let mut xv = zero;
+    if tid < hd_u {
+        xv = f32::cast_from(qkv_c[n_idx * qkv_c.stride(0) + off + h_idx * hd_u + tid]);
+    }
+    s_sq[tid] = xv * xv;
+    sync_cube();
+
+    let mut stride = 64usize;
+    while stride > 0 {
+        if tid < stride {
+            s_sq[tid] = s_sq[tid] + s_sq[tid + stride];
+        }
+        sync_cube();
+        stride /= 2usize;
+    }
+
+    let mean_sq = s_sq[0] / f32::cast_from(hd);
+    let inv = f32::new(1.0_f32) / (mean_sq + eps).sqrt();
+    if tid == 0 {
+        let oi = bh_idx * inv_out.stride(0) + t_idx;
+        inv_out[oi] = inv;
+    }
+
+    if tid < hd_u {
+        s_x[tid] = xv * inv * gain[tid];
+    }
+    sync_cube();
+
+    if tid < half {
+        let x0 = s_x[tid * 2usize];
+        let x1 = s_x[tid * 2usize + 1usize];
+        let c = cos[t_idx * cos.stride(0) + tid];
+        let s = sin[t_idx * sin.stride(0) + tid];
+        let ob = bh_idx * out_c.stride(0) + t_idx * out_c.stride(1) + tid * 2usize;
+        out_c[ob] = E::cast_from(x0 * c - x1 * s);
+        out_c[ob + 1usize] = E::cast_from(x0 * s + x1 * c);
+    }
+}
+
+/// Single-launch fused GQA Backward for Q or K: Inverse RoPE + RMSNorm `dx` + Head-to-Token
+/// transpose writing directly into packed `d_qkv [B*T, total_dim]` at `col_offset` in `E`.
+/// Buffers: 6 in + 1 out = 7 (<= 8). SMEM: 1 KB. Works for even `hd <= 128`.
+#[cube(launch)]
+fn gqa_rope_norm_bwd_dx_kernel<E: Float>(
+    d_out: &Tensor<f32>,    // [B*heads, T, hd]
+    qkv_c: &Tensor<E>,      // [B*T, total_dim]
+    inv_in: &Tensor<f32>,   // [B*heads, T]
+    gain: &Tensor<f32>,     // [hd]
+    cos: &Tensor<f32>,      // [T, hd/2]
+    sin: &Tensor<f32>,      // [T, hd/2]
+    d_qkv: &mut Tensor<E>,  // [B*T, total_dim]
+    heads: u32,
+    seq_len: u32,
+    hd: u32,
+    col_offset: u32,
+    #[define(E)] _dtype: ElemType,
+) {
+    let row_id = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
+    let bh = d_out.shape(0);
+    let t_len = seq_len as usize;
+    let total_rows = bh * t_len;
+    if row_id >= total_rows {
+        terminate!();
+    }
+
+    let tid = UNIT_POS_X as usize;
+    let hd_u = hd as usize;
+    let half = hd_u / 2usize;
+    let heads_u = heads as usize;
+    let off = col_offset as usize;
+    let bh_idx = row_id / t_len;
+    let t_idx = row_id % t_len;
+    let b_idx = bh_idx / heads_u;
+    let h_idx = bh_idx % heads_u;
+    let n_idx = b_idx * t_len + t_idx;
+
+    let mut s_dy = Shared::<[f32]>::new_slice(128usize);
+    let mut s_dot = Shared::<[f32]>::new_slice(128usize);
+    let zero = f32::new(0.0_f32);
+
+    if tid < half {
+        let db = bh_idx * d_out.stride(0) + t_idx * d_out.stride(1) + tid * 2usize;
+        let dy0 = d_out[db];
+        let dy1 = d_out[db + 1usize];
+        let c = cos[t_idx * cos.stride(0) + tid];
+        let s = sin[t_idx * sin.stride(0) + tid];
+        s_dy[tid * 2usize] = dy0 * c + dy1 * s;
+        s_dy[tid * 2usize + 1usize] = dy1 * c - dy0 * s;
+    }
+    sync_cube();
+
+    let mut dy_n = zero;
+    let mut xv = zero;
+    let mut w = zero;
+    if tid < hd_u {
+        dy_n = s_dy[tid];
+        xv = f32::cast_from(qkv_c[n_idx * qkv_c.stride(0) + off + h_idx * hd_u + tid]);
+        w = gain[tid];
+    }
+    s_dot[tid] = dy_n * w * xv;
+    sync_cube();
+
+    let mut stride = 64usize;
+    while stride > 0 {
+        if tid < stride {
+            s_dot[tid] = s_dot[tid] + s_dot[tid + stride];
+        }
+        sync_cube();
+        stride /= 2usize;
+    }
+
+    if tid < hd_u {
+        let inv = inv_in[bh_idx * inv_in.stride(0) + t_idx];
+        let scale = (s_dot[0] / f32::cast_from(hd)) * inv * inv;
+        let out_idx = n_idx * d_qkv.stride(0) + off + h_idx * hd_u + tid;
+        d_qkv[out_idx] = E::cast_from(inv * (dy_n * w - xv * scale));
+    }
+}
+
+/// Deterministic 2D Split-K reduction for GQA `q_norm.weight` / `k_norm.weight` gradient
+/// directly fusing Inverse RoPE + `qkv_c` (E) read without materializing FP32 intermediates.
+/// Buffers: 5 in + 1 out = 6 (<= 8). SMEM: 1 KB.
+#[cube(launch)]
+fn gqa_rope_norm_bwd_dgain_partial_kernel<E: Float>(
+    d_out: &Tensor<f32>,       // [B*heads, T, hd]
+    qkv_c: &Tensor<E>,         // [B*T, total_dim]
+    inv_in: &Tensor<f32>,      // [B*heads, T]
+    cos: &Tensor<f32>,         // [T, hd/2]
+    sin: &Tensor<f32>,         // [T, hd/2]
+    partial: &mut Tensor<f32>, // [n_splits, hd]
+    heads: u32,
+    seq_len: u32,
+    hd: u32,
+    col_offset: u32,
+    #[define(E)] _dtype: ElemType,
+) {
+    let d_base = (CUBE_POS_X as usize) * 32usize;
+    let split = CUBE_POS_Y as usize;
+    let n_splits = CUBE_COUNT_Y as usize;
+    let tid = UNIT_POS_X as usize;
+    let col = tid % 32usize;
+    let ry = tid / 32usize;
+    let d_idx = d_base + col;
+
+    let hd_u = hd as usize;
+    let heads_u = heads as usize;
+    let t_len = seq_len as usize;
+    let off = col_offset as usize;
+    let total_rows = d_out.shape(0) * t_len;
+    let r_start = (split * total_rows) / n_splits;
+    let r_end = ((split + 1usize) * total_rows) / n_splits;
+
+    let do_s0 = d_out.stride(0);
+    let do_s1 = d_out.stride(1);
+    let q_s0 = qkv_c.stride(0);
+    let inv_s0 = inv_in.stride(0);
+    let c_s0 = cos.stride(0);
+    let s_s0 = sin.stride(0);
+    let pair = d_idx / 2usize;
+    let is_odd = d_idx % 2usize;
+
+    let mut s_acc = Shared::<[f32]>::new_slice(256usize);
+    let mut acc = f32::new(0.0_f32);
+    if d_idx < hd_u {
+        let mut r = r_start + ry;
+        while r < r_end {
+            let bh_idx = r / t_len;
+            let t_idx = r % t_len;
+            let b_idx = bh_idx / heads_u;
+            let h_idx = bh_idx % heads_u;
+            let n_idx = b_idx * t_len + t_idx;
+
+            let db = bh_idx * do_s0 + t_idx * do_s1 + pair * 2usize;
+            let dy0 = d_out[db];
+            let dy1 = d_out[db + 1usize];
+            let c = cos[t_idx * c_s0 + pair];
+            let s = sin[t_idx * s_s0 + pair];
+            let dy_n = if is_odd == 0usize {
+                dy0 * c + dy1 * s
+            } else {
+                dy1 * c - dy0 * s
+            };
+            let xv = f32::cast_from(qkv_c[n_idx * q_s0 + off + h_idx * hd_u + d_idx]);
+            let inv = inv_in[bh_idx * inv_s0 + t_idx];
+            acc = acc + dy_n * xv * inv;
+            r += 8usize;
+        }
+    }
+    s_acc[ry * 32usize + col] = acc;
+    sync_cube();
+
+    if ry == 0 && d_idx < hd_u {
+        let mut sum = f32::new(0.0_f32);
+        for k in 0..8usize {
+            sum = sum + s_acc[k * 32usize + col];
+        }
+        let p_idx = split * partial.stride(0) + d_idx;
+        partial[p_idx] = sum;
+    }
+}
+
+/// Copies `[B*heads, T, hd]` FP32 directly into packed `d_qkv [B*T, total_dim]` at `col_offset`
+/// in `E`, eliminating `from_heads` + `Tensor::cat` for `d_v_raw` in GQA backward.
+/// Buffers: 1 in + 1 out = 2 (<= 8). SMEM: 0 B.
+#[cube(launch)]
+fn heads_to_packed_col_kernel<E: Float>(
+    src: &Tensor<f32>,      // [B*heads, T, hd]
+    dst: &mut Tensor<E>,    // [B*T, total_dim]
+    heads: u32,
+    seq_len: u32,
+    hd: u32,
+    col_offset: u32,
+    #[define(E)] _dtype: ElemType,
+) {
+    let block_id = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
+    let idx = block_id * 256usize + (UNIT_POS_X as usize);
+    let bh = src.shape(0);
+    let t_len = seq_len as usize;
+    let hd_u = hd as usize;
+    let total = bh * t_len * hd_u;
+    if idx < total {
+        let d_idx = idx % hd_u;
+        let rem = idx / hd_u;
+        let t_idx = rem % t_len;
+        let bh_idx = rem / t_len;
+        let heads_u = heads as usize;
+        let b_idx = bh_idx / heads_u;
+        let h_idx = bh_idx % heads_u;
+        let n_idx = b_idx * t_len + t_idx;
+        let v = src[bh_idx * src.stride(0) + t_idx * src.stride(1) + d_idx];
+        let out_idx = n_idx * dst.stride(0) + (col_offset as usize) + h_idx * hd_u + d_idx;
+        dst[out_idx] = E::cast_from(v);
+    }
+}
+
+/// Fused mixed-precision gradient accumulation: `out_f32[i] = prev_f32[i] + f32(g_e[i])`.
+/// Eliminates allocating a full FP32 cast temporary (`~2.64 GiB/microbatch` for Crowd-v1.7)
+/// when accumulating `BF16`/`F16` gradients into GPU-resident FP32 accumulators.
+/// Buffers: 2 in + 1 out = 3 (<= 8). SMEM: 0 B.
+#[cube(launch)]
+fn grad_accum_f32_kernel<E: Float>(
+    prev: &Tensor<f32>,    // [N]
+    grad: &Tensor<E>,      // [N]
+    out: &mut Tensor<f32>, // [N]
+    #[define(E)] _dtype: ElemType,
+) {
+    let block_id = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
+    let idx = block_id * 256usize + (UNIT_POS_X as usize);
+    let len = prev.shape(0);
+    if idx < len {
+        out[idx] = prev[idx] + f32::cast_from(grad[idx]);
+    }
+}
+
+/// True zero-allocation in-place mixed-precision gradient accumulation: `acc[i] += f32(grad[i])`
+/// with 4x unrolled coalesced loads/stores.
+/// Buffers: 2 (<= 8). SMEM: 0 B.
+#[cube(launch)]
+fn grad_accum_f32_inplace_kernel<E: Float>(
+    acc: &mut Tensor<f32>, // [N]
+    grad: &Tensor<E>,      // [N]
+    #[define(E)] _dtype: ElemType,
+) {
+    let block_id = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
+    let base = (block_id * 256usize + (UNIT_POS_X as usize)) * 4usize;
+    let len = acc.shape(0);
+    #[unroll]
+    for k in 0..4usize {
+        let idx = base + k;
+        if idx < len {
+            acc[idx] = acc[idx] + f32::cast_from(grad[idx]);
+        }
+    }
+}
+
+/// Zero-atomic deterministic in-place Embedding backward scatter-add directly onto `wte_grad [V*D]`.
+/// Eliminates allocating a 402 MiB zeroed FP32 embedding gradient tensor + 1.61 GiB of HBM traffic!
+/// One cube per unique token ID `u in 0..U`; threads tile `D` coalesced.
+/// Buffers: 4 in + 1 inout = 5 (<= 8). SMEM: 0 B.
+#[cube(launch)]
+fn embedding_bwd_scatter_add_kernel<I: Numeric>(
+    wte_grad: &mut Tensor<f32>, // [V * D]
+    d_emb: &Tensor<f32>,        // [N, D]
+    unique_ids: &Tensor<I>,     // [U]
+    offsets: &Tensor<I>,        // [U + 1]
+    src_rows: &Tensor<I>,       // [N]
+    #[define(I)] _itype: ElemType,
+) {
+    let u_idx = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
+    let n_uniq = unique_ids.shape(0);
+    if u_idx >= n_uniq {
+        terminate!();
+    }
+    let tid = UNIT_POS_X as usize;
+    let d_len = d_emb.shape(1);
+    let de_s0 = d_emb.stride(0);
+    let tok = u32::cast_from(unique_ids[u_idx]) as usize;
+    let beg = u32::cast_from(offsets[u_idx]) as usize;
+    let end = u32::cast_from(offsets[u_idx + 1usize]) as usize;
+    let w_base = tok * d_len;
+
+    let mut col = tid;
+    while col < d_len {
+        let mut acc = f32::new(0.0_f32);
+        let mut k = beg;
+        while k < end {
+            let r = u32::cast_from(src_rows[k]) as usize;
+            acc = acc + d_emb[r * de_s0 + col];
+            k += 1usize;
+        }
+        let w_idx = w_base + col;
+        wte_grad[w_idx] = wte_grad[w_idx] + acc;
+        col += 256usize;
+    }
+}
+
+/// Single-launch fused DeltaNet alpha/beta gate forward:
+/// `ab_raw [B*T, 2*nh] + biases -> (sig_a, log_a, beta) [B*nh, T, 1]` (replaces 14 Burn ops!).
+/// Buffers: 3 in + 3 out = 6 (<= 8). SMEM: 0 B.
+#[cube(launch)]
+fn dn_ab_gates_fwd_kernel(
+    ab_raw: &Tensor<f32>,    // [B*T, 2*nh]
+    a_bias: &Tensor<f32>,    // [nh]
+    b_bias: &Tensor<f32>,    // [nh]
+    sig_a: &mut Tensor<f32>, // [B*nh, T, 1]
+    log_a: &mut Tensor<f32>, // [B*nh, T, 1]
+    beta: &mut Tensor<f32>,  // [B*nh, T, 1]
+    nh: u32,
+    seq_len: u32,
+) {
+    let block_id = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
+    let idx = block_id * 256usize + (UNIT_POS_X as usize);
+    let n_rows = ab_raw.shape(0);
+    let nh_u = nh as usize;
+    let t_len = seq_len as usize;
+    let total = n_rows * nh_u;
+    if idx < total {
+        let n_idx = idx / nh_u;
+        let h_idx = idx % nh_u;
+        let b_idx = n_idx / t_len;
+        let t_idx = n_idx % t_len;
+        let bh_idx = b_idx * nh_u + h_idx;
+
+        let ab_base = n_idx * ab_raw.stride(0);
+        let a_in = ab_raw[ab_base + h_idx] + a_bias[h_idx];
+        let b_in = ab_raw[ab_base + nh_u + h_idx] + b_bias[h_idx];
+
+        let zero = f32::new(0.0_f32);
+        let one = f32::new(1.0_f32);
+        let sa = one / (one + (zero - a_in).exp());
+        let min_a = f32::new(-8.0_f32).exp();
+        let sa_clamped = if sa < min_a { min_a } else { sa };
+        let la = sa_clamped.ln();
+        let bt = one / (one + (zero - b_in).exp());
+
+        let sa_idx = bh_idx * sig_a.stride(0) + t_idx * sig_a.stride(1);
+        let la_idx = bh_idx * log_a.stride(0) + t_idx * log_a.stride(1);
+        let bt_idx = bh_idx * beta.stride(0) + t_idx * beta.stride(1);
+        sig_a[sa_idx] = sa;
+        log_a[la_idx] = la;
+        beta[bt_idx] = bt;
+    }
+}
+
+/// Single-launch fused DeltaNet alpha/beta gate backward:
+/// `(d_log_a, d_beta, sig_a, beta) [B*nh, T, 1] -> packed d_ab [B*T, 2*nh]` (replaces 12 ops + cat!).
+/// Buffers: 4 in + 1 out = 5 (<= 8). SMEM: 0 B.
+#[cube(launch)]
+fn dn_ab_gates_bwd_kernel(
+    d_log_a: &Tensor<f32>, // [B*nh, T, 1]
+    d_beta: &Tensor<f32>,  // [B*nh, T, 1]
+    sig_a: &Tensor<f32>,   // [B*nh, T, 1]
+    beta: &Tensor<f32>,    // [B*nh, T, 1]
+    d_ab: &mut Tensor<f32>,// [B*T, 2*nh]
+    nh: u32,
+    seq_len: u32,
+) {
+    let block_id = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
+    let idx = block_id * 256usize + (UNIT_POS_X as usize);
+    let n_rows = d_ab.shape(0);
+    let nh_u = nh as usize;
+    let t_len = seq_len as usize;
+    let total = n_rows * nh_u;
+    if idx < total {
+        let n_idx = idx / nh_u;
+        let h_idx = idx % nh_u;
+        let b_idx = n_idx / t_len;
+        let t_idx = n_idx % t_len;
+        let bh_idx = b_idx * nh_u + h_idx;
+
+        let dla = d_log_a[bh_idx * d_log_a.stride(0) + t_idx * d_log_a.stride(1)];
+        let dbt = d_beta[bh_idx * d_beta.stride(0) + t_idx * d_beta.stride(1)];
+        let sa = sig_a[bh_idx * sig_a.stride(0) + t_idx * sig_a.stride(1)];
+        let bt = beta[bh_idx * beta.stride(0) + t_idx * beta.stride(1)];
+
+        let one = f32::new(1.0_f32);
+        let min_a = f32::new(-8.0_f32).exp();
+        let da = if sa > min_a { dla * (one - sa) } else { f32::new(0.0_f32) };
+        let db = dbt * bt * (one - bt);
+
+        let out_base = n_idx * d_ab.stride(0);
+        d_ab[out_base + h_idx] = da;
+        d_ab[out_base + nh_u + h_idx] = db;
     }
 }
 
@@ -372,8 +1347,8 @@ pub fn fused_rmsnorm_fwd(
     (cast_to(y, out_dtype), inv.reshape([n]))
 }
 
-/// Fused RMSNorm Backward: `(dy [N, D] in E, x [N, D] f32, inv_rms [N] f32, gain [D] f32)`
-/// -> `(dx [N, D] f32, d_gain [D] f32)`.
+/// Fused RMSNorm Backward: `(dy [N, D] in EDy, x [N, D] in EX, inv_rms [N] f32, gain [D] f32)`
+/// -> `(dx [N, D] f32, d_gain [D] f32)`. Reads BOTH `dy` and `x` natively without FP32 cast copies!
 pub fn fused_rmsnorm_bwd(
     dy_2d: BurnTensor<2>,
     x_2d: BurnTensor<2>,
@@ -382,12 +1357,12 @@ pub fn fused_rmsnorm_bwd(
 ) -> (BurnTensor<2>, BurnTensor<1>) {
     let [n, d] = x_2d.dims();
     let dy_dt = dy_2d.dtype();
-    let x32 = cast_to(x_2d, DType::F32);
+    let x_dt = x_2d.dtype();
     let g32 = cast_to(gain, DType::F32);
 
     if let (Ok(dy_ft), Ok(x_ft), Ok(inv_ft), Ok(g_ft)) = (
         dy_2d.clone().try_into_primitive::<Cube>(),
-        x32.clone().try_into_primitive::<Cube>(),
+        x_2d.clone().try_into_primitive::<Cube>(),
         inv_rms.clone().try_into_primitive::<Cube>(),
         g32.clone().try_into_primitive::<Cube>(),
     ) {
@@ -422,7 +1397,8 @@ pub fn fused_rmsnorm_bwd(
                 let c_dev = x_c.device.clone();
 
                 let dx_c = empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new([n, d]), DType::F32);
-                let dg_c = empty_device_dtype(c_client.clone(), c_dev, Shape::new([d]), DType::F32);
+                let dg_c = empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new([d]), DType::F32);
+                let dtypes = [dtype_to_storage_type(dy_dt), dtype_to_storage_type(x_dt)];
 
                 rmsnorm_bwd_dx_kernel::launch(
                     &c_client,
@@ -434,20 +1410,67 @@ pub fn fused_rmsnorm_bwd(
                     g_c.into_tensor_arg(),
                     dx_c.clone().into_tensor_arg(),
                     NORM_BLOCK,
-                    dtype_to_storage_type(dy_dt),
+                    dtypes,
                 );
 
                 let d_blocks = ((d + 31) / 32) as u32;
-                rmsnorm_bwd_dgain_kernel::launch(
-                    &c_client,
-                    CubeCount::Static(d_blocks, 1, 1),
-                    CubeDim::new_1d(256),
-                    dy_c.into_tensor_arg(),
-                    x_c.into_tensor_arg(),
-                    inv_c.into_tensor_arg(),
-                    dg_c.clone().into_tensor_arg(),
-                    dtype_to_storage_type(dy_dt),
-                );
+                let row_splits: usize = if n >= 1024 {
+                    ((128usize + d_blocks as usize - 1) / (d_blocks as usize).max(1))
+                        .clamp(1, 32)
+                        .min(n / 256)
+                        .max(1)
+                } else {
+                    1
+                };
+                if row_splits == 1 {
+                    let dg_2d = empty_device_dtype(
+                        c_client.clone(),
+                        c_dev.clone(),
+                        Shape::new([1, d]),
+                        DType::F32,
+                    );
+                    rmsnorm_bwd_dgain_partial_kernel::launch(
+                        &c_client,
+                        CubeCount::Static(d_blocks, 1, 1),
+                        CubeDim::new_1d(256),
+                        dy_c.into_tensor_arg(),
+                        x_c.into_tensor_arg(),
+                        inv_c.into_tensor_arg(),
+                        dg_2d.clone().into_tensor_arg(),
+                        dtypes,
+                    );
+                    rmsnorm_bwd_dgain_reduce_kernel::launch(
+                        &c_client,
+                        CubeCount::Static(((d + 255) / 256) as u32, 1, 1),
+                        CubeDim::new_1d(256),
+                        dg_2d.into_tensor_arg(),
+                        dg_c.clone().into_tensor_arg(),
+                    );
+                } else {
+                    let partial_c = empty_device_dtype(
+                        c_client.clone(),
+                        c_dev,
+                        Shape::new([row_splits, d]),
+                        DType::F32,
+                    );
+                    rmsnorm_bwd_dgain_partial_kernel::launch(
+                        &c_client,
+                        CubeCount::Static(d_blocks, row_splits as u32, 1),
+                        CubeDim::new_1d(256),
+                        dy_c.into_tensor_arg(),
+                        x_c.into_tensor_arg(),
+                        inv_c.into_tensor_arg(),
+                        partial_c.clone().into_tensor_arg(),
+                        dtypes,
+                    );
+                    rmsnorm_bwd_dgain_reduce_kernel::launch(
+                        &c_client,
+                        CubeCount::Static(((d + 255) / 256) as u32, 1, 1),
+                        CubeDim::new_1d(256),
+                        partial_c.into_tensor_arg(),
+                        dg_c.clone().into_tensor_arg(),
+                    );
+                }
 
                 handles.register_float_tensor::<CubeBackend>(&dx_id, dx_c);
                 handles.register_float_tensor::<CubeBackend>(&dg_id, dg_c);
@@ -461,6 +1484,7 @@ pub fn fused_rmsnorm_bwd(
     }
 
     // Exact CPU fallback
+    let x32 = cast_to(x_2d, DType::F32);
     let dy32 = cast_to(dy_2d, DType::F32);
     let inv2 = inv_rms.reshape([n, 1]);
     let d_gain = dy32
@@ -606,6 +1630,113 @@ pub fn fused_swiglu_bwd(
     (cast_to(d_gate, dt), cast_to(d_up, dt))
 }
 
+/// Fused packed SwiGLU Forward on concatenated `[N, 2*M]` (`[gate | up]`) -> `act [N, M]`.
+pub fn fused_swiglu_fwd_packed(gate_up: BurnTensor<2>) -> BurnTensor<2> {
+    let [n, two_m] = gate_up.dims();
+    let m = two_m / 2;
+    let dt = gate_up.dtype();
+
+    if let Ok(gu_ft) = gate_up.clone().try_into_primitive::<Cube>() {
+        let client = gu_ft.client.clone();
+        let stream = StreamId::current();
+        let gu_ir = gu_ft.into_ir();
+        let out_ir = TensorIr::uninit(client.create_empty_handle(), Shape::new([n, m]), dt);
+        let out_id = out_ir.id;
+
+        let op_ir = OperationIr::Custom(CustomOpIr::new(
+            "cg_swiglu_fwd_packed",
+            &[gu_ir.clone()],
+            &[out_ir],
+        ));
+
+        let mut outputs = client.register(
+            stream,
+            op_ir,
+            OperationFn(move |handles: &mut CubeHandleContainer| {
+                let gu_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&gu_ir));
+                let c_client = gu_c.client.clone();
+                let c_dev = gu_c.device.clone();
+
+                let out_c = empty_device_dtype(c_client.clone(), c_dev, Shape::new([n, m]), dt);
+                let col_quads = (m + 3) / 4;
+                let blocks = ((n * col_quads) + 255) / 256;
+                swiglu_fwd_packed_kernel::launch(
+                    &c_client,
+                    grid_2d(blocks),
+                    CubeDim::new_1d(256),
+                    gu_c.into_tensor_arg(),
+                    out_c.clone().into_tensor_arg(),
+                    dtype_to_storage_type(dt),
+                );
+                handles.register_float_tensor::<CubeBackend>(&out_id, out_c);
+                Ok(())
+            }),
+        );
+        return BurnTensor::<2>::from_primitive::<Cube>(outputs.pop().unwrap());
+    }
+
+    let g = gate_up.clone().narrow(1, 0, m);
+    let u = gate_up.narrow(1, m, m);
+    fused_swiglu_fwd(g, u)
+}
+
+/// Fused packed SwiGLU Backward: `(gate_up [N, 2*M], d_act [N, M])` -> `d_gate_up [N, 2*M]`.
+pub fn fused_swiglu_bwd_packed(gate_up: BurnTensor<2>, d_act: BurnTensor<2>) -> BurnTensor<2> {
+    let [n, m] = d_act.dims();
+    let dt = gate_up.dtype();
+
+    if let (Ok(gu_ft), Ok(da_ft)) = (
+        gate_up.clone().try_into_primitive::<Cube>(),
+        d_act.clone().try_into_primitive::<Cube>(),
+    ) {
+        let client = gu_ft.client.clone();
+        let stream = StreamId::current();
+        let gu_ir = gu_ft.into_ir();
+        let da_ir = da_ft.into_ir();
+        let dgu_ir = TensorIr::uninit(client.create_empty_handle(), Shape::new([n, 2 * m]), dt);
+        let dgu_id = dgu_ir.id;
+
+        let op_ir = OperationIr::Custom(CustomOpIr::new(
+            "cg_swiglu_bwd_packed",
+            &[gu_ir.clone(), da_ir.clone()],
+            &[dgu_ir],
+        ));
+
+        let mut outputs = client.register(
+            stream,
+            op_ir,
+            OperationFn(move |handles: &mut CubeHandleContainer| {
+                let gu_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&gu_ir));
+                let da_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&da_ir));
+                let c_client = gu_c.client.clone();
+                let c_dev = gu_c.device.clone();
+
+                let dgu_c =
+                    empty_device_dtype(c_client.clone(), c_dev, Shape::new([n, 2 * m]), dt);
+                let col_quads = (m + 3) / 4;
+                let blocks = ((n * col_quads) + 255) / 256;
+                swiglu_bwd_packed_kernel::launch(
+                    &c_client,
+                    grid_2d(blocks),
+                    CubeDim::new_1d(256),
+                    gu_c.into_tensor_arg(),
+                    da_c.into_tensor_arg(),
+                    dgu_c.clone().into_tensor_arg(),
+                    dtype_to_storage_type(dt),
+                );
+                handles.register_float_tensor::<CubeBackend>(&dgu_id, dgu_c);
+                Ok(())
+            }),
+        );
+        return BurnTensor::<2>::from_primitive::<Cube>(outputs.pop().unwrap());
+    }
+
+    let g = gate_up.clone().narrow(1, 0, m);
+    let u = gate_up.narrow(1, m, m);
+    let (dg, du) = fused_swiglu_bwd(g, u, d_act);
+    BurnTensor::cat(vec![dg, du], 1)
+}
+
 /// Fused Interleaved RoPE (`inv = false` for Forward, `inv = true` for exact Backward).
 /// Inputs: `x [BH, T, H]`, `cos [T, H/2]` f32, `sin [T, H/2]` f32 -> `[BH, T, H]` in `x.dtype()`.
 pub fn fused_interleaved_rope(
@@ -699,7 +1830,7 @@ pub fn linear_2d_fwd(
     let out_d = w_flat.dims()[0] / in_d;
     let x_t = cast_to(x_c, compute_dtype);
     let w_t = cast_to(w_flat, compute_dtype).reshape([out_d, in_d]);
-    x_t.matmul(w_t.transpose())
+    fast_matmul_2d(x_t, w_t.transpose())
 }
 
 /// Pure 2D Tensor-Core Linear Backward (NO Burn autodiff, NO 3D batched sum!):
@@ -718,7 +1849,1375 @@ pub fn linear_2d_bwd(
     let x_t = cast_to(x_c, compute_dtype);
     let w_2d = cast_to(w_flat, compute_dtype).reshape([out_d, in_d]);
 
-    let dx_c = dy_t.clone().matmul(w_2d);
-    let dw_flat = dy_t.transpose().matmul(x_t).reshape([out_d * in_d]);
-    (dx_c, dw_flat)
+    let (dx_c, dw_2d) = fast_linear_bwd_2d(dy_t, x_t, w_2d);
+    (dx_c, dw_2d.reshape([out_d * in_d]))
+}
+
+/// Fused DeltaNet Pre-Scan Forward directly from packed `qkvg [B*T, 4*nh*hd]`.
+/// Returns `(q, q_inv, k, k_inv, v, g_out)` in FP32 with shapes `[B*nh, T, hd]` and `[B*nh, T]`.
+pub fn fused_dn_pre_fwd(
+    qkvg: BurnTensor<2>,
+    b: usize,
+    t: usize,
+    nh: usize,
+    hd: usize,
+) -> (
+    BurnTensor<3>,
+    BurnTensor<2>,
+    BurnTensor<3>,
+    BurnTensor<2>,
+    BurnTensor<3>,
+    BurnTensor<3>,
+) {
+    let bh = b * nh;
+    let dt = qkvg.dtype();
+
+    if hd <= 128 {
+        if let Ok(qkvg_ft) = qkvg.clone().try_into_primitive::<Cube>() {
+            let client = qkvg_ft.client.clone();
+            let stream = StreamId::current();
+            let qkvg_ir = qkvg_ft.into_ir();
+
+            let q_ir = TensorIr::uninit(client.create_empty_handle(), Shape::new([bh, t, hd]), DType::F32);
+            let qi_ir = TensorIr::uninit(client.create_empty_handle(), Shape::new([bh, t]), DType::F32);
+            let k_ir = TensorIr::uninit(client.create_empty_handle(), Shape::new([bh, t, hd]), DType::F32);
+            let ki_ir = TensorIr::uninit(client.create_empty_handle(), Shape::new([bh, t]), DType::F32);
+            let v_ir = TensorIr::uninit(client.create_empty_handle(), Shape::new([bh, t, hd]), DType::F32);
+            let g_ir = TensorIr::uninit(client.create_empty_handle(), Shape::new([bh, t, hd]), DType::F32);
+
+            let op_ir = OperationIr::Custom(CustomOpIr::new(
+                "cg_dn_pre_fwd",
+                &[qkvg_ir.clone()],
+                &[
+                    q_ir.clone(),
+                    qi_ir.clone(),
+                    k_ir.clone(),
+                    ki_ir.clone(),
+                    v_ir.clone(),
+                    g_ir.clone(),
+                ],
+            ));
+            let (q_id, qi_id, k_id, ki_id, v_id, g_id) =
+                (q_ir.id, qi_ir.id, k_ir.id, ki_ir.id, v_ir.id, g_ir.id);
+
+            let mut outputs = client.register(
+                stream,
+                op_ir,
+                OperationFn(move |handles: &mut CubeHandleContainer| {
+                    let qkvg_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&qkvg_ir));
+                    let c_client = qkvg_c.client.clone();
+                    let c_dev = qkvg_c.device.clone();
+
+                    let q_c = empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new([bh, t, hd]), DType::F32);
+                    let qi_c = empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new([bh, t]), DType::F32);
+                    let k_c = empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new([bh, t, hd]), DType::F32);
+                    let ki_c = empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new([bh, t]), DType::F32);
+                    let v_c = empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new([bh, t, hd]), DType::F32);
+                    let g_c = empty_device_dtype(c_client.clone(), c_dev, Shape::new([bh, t, hd]), DType::F32);
+
+                    dn_pre_fwd_kernel::launch(
+                        &c_client,
+                        grid_2d(bh * t),
+                        CubeDim::new_1d(128),
+                        qkvg_c.into_tensor_arg(),
+                        q_c.clone().into_tensor_arg(),
+                        qi_c.clone().into_tensor_arg(),
+                        k_c.clone().into_tensor_arg(),
+                        ki_c.clone().into_tensor_arg(),
+                        v_c.clone().into_tensor_arg(),
+                        g_c.clone().into_tensor_arg(),
+                        nh as u32,
+                        t as u32,
+                        hd as u32,
+                        dtype_to_storage_type(dt),
+                    );
+
+                    handles.register_float_tensor::<CubeBackend>(&q_id, q_c);
+                    handles.register_float_tensor::<CubeBackend>(&qi_id, qi_c);
+                    handles.register_float_tensor::<CubeBackend>(&k_id, k_c);
+                    handles.register_float_tensor::<CubeBackend>(&ki_id, ki_c);
+                    handles.register_float_tensor::<CubeBackend>(&v_id, v_c);
+                    handles.register_float_tensor::<CubeBackend>(&g_id, g_c);
+                    Ok(())
+                }),
+            );
+
+            let g_t = BurnTensor::<3>::from_primitive::<Cube>(outputs.pop().unwrap());
+            let v_t = BurnTensor::<3>::from_primitive::<Cube>(outputs.pop().unwrap());
+            let ki_t = BurnTensor::<2>::from_primitive::<Cube>(outputs.pop().unwrap());
+            let k_t = BurnTensor::<3>::from_primitive::<Cube>(outputs.pop().unwrap());
+            let qi_t = BurnTensor::<2>::from_primitive::<Cube>(outputs.pop().unwrap());
+            let q_t = BurnTensor::<3>::from_primitive::<Cube>(outputs.pop().unwrap());
+            return (q_t, qi_t, k_t, ki_t, v_t, g_t);
+        }
+    }
+
+    // Exact CPU fallback
+    let q_dim = nh * hd;
+    let to_heads = |y: BurnTensor<2>| -> BurnTensor<3> {
+        cast_to(y, DType::F32)
+            .reshape([b, t, nh, hd])
+            .swap_dims(1, 2)
+            .reshape([bh, t, hd])
+    };
+    let q_raw = to_heads(qkvg.clone().narrow(1, 0, q_dim));
+    let k_raw = to_heads(qkvg.clone().narrow(1, q_dim, q_dim));
+    let v = to_heads(qkvg.clone().narrow(1, 2 * q_dim, q_dim));
+    let g_raw = to_heads(qkvg.narrow(1, 3 * q_dim, q_dim));
+
+    let q_inv3 = q_raw.clone().mul(q_raw.clone()).sum_dim(2).clamp_min(1.0e-12).sqrt().recip();
+    let k_inv3 = k_raw.clone().mul(k_raw.clone()).sum_dim(2).clamp_min(1.0e-12).sqrt().recip();
+    let q = q_raw.mul(q_inv3.clone());
+    let k = k_raw.mul(k_inv3.clone());
+    let g_sig = sigmoid(g_raw.clone());
+    let g_out = g_raw.mul(g_sig);
+    (q, q_inv3.reshape([bh, t]), k, k_inv3.reshape([bh, t]), v, g_out)
+}
+
+/// Fused DeltaNet Pre-Scan Backward directly writing packed `d_qkvg [B*T, 4*nh*hd]` in `qkvg.dtype()`.
+#[allow(clippy::too_many_arguments)]
+pub fn fused_dn_pre_bwd(
+    qkvg: BurnTensor<2>,
+    q_inv: BurnTensor<2>,
+    k_inv: BurnTensor<2>,
+    d_q: BurnTensor<3>,
+    d_k: BurnTensor<3>,
+    d_v: BurnTensor<3>,
+    d_g_out: BurnTensor<3>,
+    b: usize,
+    t: usize,
+    nh: usize,
+    hd: usize,
+) -> BurnTensor<2> {
+    let n = b * t;
+    let q_dim = nh * hd;
+    let dt = qkvg.dtype();
+
+    if hd <= 128 {
+        if let (
+            Ok(qkvg_ft),
+            Ok(qi_ft),
+            Ok(ki_ft),
+            Ok(dq_ft),
+            Ok(dk_ft),
+            Ok(dv_ft),
+            Ok(dg_ft),
+        ) = (
+            qkvg.clone().try_into_primitive::<Cube>(),
+            q_inv.clone().try_into_primitive::<Cube>(),
+            k_inv.clone().try_into_primitive::<Cube>(),
+            d_q.clone().try_into_primitive::<Cube>(),
+            d_k.clone().try_into_primitive::<Cube>(),
+            d_v.clone().try_into_primitive::<Cube>(),
+            d_g_out.clone().try_into_primitive::<Cube>(),
+        ) {
+            let client = qkvg_ft.client.clone();
+            let stream = StreamId::current();
+            let qkvg_ir = qkvg_ft.into_ir();
+            let qi_ir = qi_ft.into_ir();
+            let ki_ir = ki_ft.into_ir();
+            let dq_ir = dq_ft.into_ir();
+            let dk_ir = dk_ft.into_ir();
+            let dv_ir = dv_ft.into_ir();
+            let dg_ir = dg_ft.into_ir();
+
+            let out_ir =
+                TensorIr::uninit(client.create_empty_handle(), Shape::new([n, 4 * q_dim]), dt);
+            let out_id = out_ir.id;
+
+            let op_ir = OperationIr::Custom(CustomOpIr::new(
+                "cg_dn_pre_bwd",
+                &[
+                    qkvg_ir.clone(),
+                    qi_ir.clone(),
+                    ki_ir.clone(),
+                    dq_ir.clone(),
+                    dk_ir.clone(),
+                    dv_ir.clone(),
+                    dg_ir.clone(),
+                ],
+                &[out_ir],
+            ));
+
+            let mut outputs = client.register(
+                stream,
+                op_ir,
+                OperationFn(move |handles: &mut CubeHandleContainer| {
+                    let qkvg_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&qkvg_ir));
+                    let qi_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&qi_ir));
+                    let ki_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&ki_ir));
+                    let dq_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&dq_ir));
+                    let dk_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&dk_ir));
+                    let dv_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&dv_ir));
+                    let dg_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&dg_ir));
+                    let c_client = qkvg_c.client.clone();
+                    let c_dev = qkvg_c.device.clone();
+
+                    let out_c = empty_device_dtype(
+                        c_client.clone(),
+                        c_dev,
+                        Shape::new([n, 4 * q_dim]),
+                        dt,
+                    );
+                    dn_pre_bwd_kernel::launch(
+                        &c_client,
+                        grid_2d(b * nh * t),
+                        CubeDim::new_1d(128),
+                        qkvg_c.into_tensor_arg(),
+                        qi_c.into_tensor_arg(),
+                        ki_c.into_tensor_arg(),
+                        dq_c.into_tensor_arg(),
+                        dk_c.into_tensor_arg(),
+                        dv_c.into_tensor_arg(),
+                        dg_c.into_tensor_arg(),
+                        out_c.clone().into_tensor_arg(),
+                        nh as u32,
+                        t as u32,
+                        hd as u32,
+                        dtype_to_storage_type(dt),
+                    );
+                    handles.register_float_tensor::<CubeBackend>(&out_id, out_c);
+                    Ok(())
+                }),
+            );
+            return BurnTensor::<2>::from_primitive::<Cube>(outputs.pop().unwrap());
+        }
+    }
+
+    // Exact CPU fallback
+    let bh = b * nh;
+    let to_heads = |y: BurnTensor<2>| -> BurnTensor<3> {
+        cast_to(y, DType::F32)
+            .reshape([b, t, nh, hd])
+            .swap_dims(1, 2)
+            .reshape([bh, t, hd])
+    };
+    let from_heads = |y: BurnTensor<3>| -> BurnTensor<2> {
+        cast_to(
+            y.reshape([b, nh, t, hd]).swap_dims(1, 2).reshape([n, q_dim]),
+            dt,
+        )
+    };
+    let q_raw = to_heads(qkvg.clone().narrow(1, 0, q_dim));
+    let k_raw = to_heads(qkvg.clone().narrow(1, q_dim, q_dim));
+    let g_raw = to_heads(qkvg.narrow(1, 3 * q_dim, q_dim));
+
+    let l2_bwd = |raw: BurnTensor<3>, inv2: BurnTensor<2>, dy: BurnTensor<3>| -> BurnTensor<3> {
+        let inv = inv2.reshape([bh, t, 1]);
+        let sq = raw.clone().mul(raw.clone()).sum_dim(2);
+        let unc = sq.greater_elem(1.0e-12_f32).float();
+        let norm_x = raw.mul(inv.clone());
+        let dot = dy.clone().mul(norm_x.clone()).sum_dim(2);
+        inv.mul(dy.sub(norm_x.mul(dot).mul(unc)))
+    };
+    let dq_raw = l2_bwd(q_raw, q_inv, d_q);
+    let dk_raw = l2_bwd(k_raw, k_inv, d_k);
+    let g_sig = sigmoid(g_raw.clone());
+    let one_minus = g_sig.clone().neg().add_scalar(1.0);
+    let dg_raw = d_g_out
+        .mul(g_sig)
+        .mul(g_raw.mul(one_minus).add_scalar(1.0));
+
+    BurnTensor::cat(
+        vec![
+            from_heads(dq_raw),
+            from_heads(dk_raw),
+            from_heads(d_v),
+            from_heads(dg_raw),
+        ],
+        1,
+    )
+}
+
+/// Fused DeltaNet Output Forward: `normed_2d_c [B*T, nh*hd] = E(rmsnorm(y, gain) * g_out)`
+/// and `o_inv [B*nh, T]` (f32). Zero `y_norm` allocation, zero separate transpose!
+#[allow(clippy::too_many_arguments)]
+pub fn fused_dn_out_fwd(
+    y: BurnTensor<3>,
+    g_out: BurnTensor<3>,
+    gain: BurnTensor<1>,
+    b: usize,
+    t: usize,
+    nh: usize,
+    hd: usize,
+    eps: f32,
+    out_dtype: DType,
+) -> (BurnTensor<2>, BurnTensor<2>) {
+    let n = b * t;
+    let bh = b * nh;
+    let y_dt = y.dtype();
+    let g32 = cast_to(g_out, DType::F32);
+    let w32 = cast_to(gain, DType::F32);
+
+    if hd <= 128 {
+        if let (Ok(y_ft), Ok(g_ft), Ok(w_ft)) = (
+            y.clone().try_into_primitive::<Cube>(),
+            g32.clone().try_into_primitive::<Cube>(),
+            w32.clone().try_into_primitive::<Cube>(),
+        ) {
+            let client = y_ft.client.clone();
+            let stream = StreamId::current();
+            let y_ir = y_ft.into_ir();
+            let g_ir = g_ft.into_ir();
+            let w_ir = w_ft.into_ir();
+
+            let out_ir =
+                TensorIr::uninit(client.create_empty_handle(), Shape::new([n, nh * hd]), out_dtype);
+            let inv_ir =
+                TensorIr::uninit(client.create_empty_handle(), Shape::new([bh, t]), DType::F32);
+            let (out_id, inv_id) = (out_ir.id, inv_ir.id);
+
+            let op_ir = OperationIr::Custom(CustomOpIr::new(
+                "cg_dn_out_fwd",
+                &[y_ir.clone(), g_ir.clone(), w_ir.clone()],
+                &[out_ir, inv_ir],
+            ));
+
+            let mut outputs = client.register(
+                stream,
+                op_ir,
+                OperationFn(move |handles: &mut CubeHandleContainer| {
+                    let y_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&y_ir));
+                    let g_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&g_ir));
+                    let w_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&w_ir));
+                    let c_client = y_c.client.clone();
+                    let c_dev = y_c.device.clone();
+
+                    let out_c = empty_device_dtype(
+                        c_client.clone(),
+                        c_dev.clone(),
+                        Shape::new([n, nh * hd]),
+                        out_dtype,
+                    );
+                    let inv_c = empty_device_dtype(
+                        c_client.clone(),
+                        c_dev,
+                        Shape::new([bh, t]),
+                        DType::F32,
+                    );
+                    dn_out_fwd_kernel::launch(
+                        &c_client,
+                        grid_2d(bh * t),
+                        CubeDim::new_1d(128),
+                        y_c.into_tensor_arg(),
+                        g_c.into_tensor_arg(),
+                        w_c.into_tensor_arg(),
+                        out_c.clone().into_tensor_arg(),
+                        inv_c.clone().into_tensor_arg(),
+                        nh as u32,
+                        t as u32,
+                        hd as u32,
+                        eps,
+                        [dtype_to_storage_type(y_dt), dtype_to_storage_type(out_dtype)],
+                    );
+                    handles.register_float_tensor::<CubeBackend>(&out_id, out_c);
+                    handles.register_float_tensor::<CubeBackend>(&inv_id, inv_c);
+                    Ok(())
+                }),
+            );
+            let inv_t = BurnTensor::<2>::from_primitive::<Cube>(outputs.pop().unwrap());
+            let out_t = BurnTensor::<2>::from_primitive::<Cube>(outputs.pop().unwrap());
+            return (out_t, inv_t);
+        }
+    }
+
+    // Exact CPU / large-hd fallback
+    let y32 = cast_to(y, DType::F32);
+    let (y_norm_2d, o_inv_1d) =
+        fused_rmsnorm_fwd(y32.reshape([bh * t, hd]), w32, eps, DType::F32);
+    let y_norm = y_norm_2d.reshape([bh, t, hd]);
+    let normed_2d = cast_to(
+        y_norm
+            .mul(g32)
+            .reshape([b, nh, t, hd])
+            .swap_dims(1, 2)
+            .reshape([n, nh * hd]),
+        out_dtype,
+    );
+    (normed_2d, o_inv_1d.reshape([bh, t]))
+}
+
+/// Fused DeltaNet Output Backward: returns `(d_y [B*nh, T, hd], d_g_out [B*nh, T, hd], dw_o_norm [hd])`
+/// directly in FP32 while reading `d_out_2d`/`g_out_c` in `ED` and `y_c` directly in `EY` (zero casts!).
+#[allow(clippy::too_many_arguments)]
+pub fn fused_dn_out_bwd(
+    d_out_2d: BurnTensor<2>,
+    y_c: BurnTensor<3>,
+    g_out_c: BurnTensor<3>,
+    o_inv: BurnTensor<2>,
+    gain: BurnTensor<1>,
+    b: usize,
+    t: usize,
+    nh: usize,
+    hd: usize,
+) -> (BurnTensor<3>, BurnTensor<3>, BurnTensor<1>) {
+    let bh = b * nh;
+    let dt = d_out_2d.dtype();
+    let y_dt = y_c.dtype();
+    let g_e = cast_to(g_out_c, dt);
+    let w32 = cast_to(gain, DType::F32);
+
+    if hd <= 128 {
+        if let (Ok(d_ft), Ok(y_ft), Ok(g_ft), Ok(inv_ft), Ok(w_ft)) = (
+            d_out_2d.clone().try_into_primitive::<Cube>(),
+            y_c.clone().try_into_primitive::<Cube>(),
+            g_e.clone().try_into_primitive::<Cube>(),
+            o_inv.clone().try_into_primitive::<Cube>(),
+            w32.clone().try_into_primitive::<Cube>(),
+        ) {
+            let client = d_ft.client.clone();
+            let stream = StreamId::current();
+            let d_ir = d_ft.into_ir();
+            let y_ir = y_ft.into_ir();
+            let g_ir = g_ft.into_ir();
+            let inv_ir = inv_ft.into_ir();
+            let w_ir = w_ft.into_ir();
+
+            let dy_ir =
+                TensorIr::uninit(client.create_empty_handle(), Shape::new([bh, t, hd]), DType::F32);
+            let dg_ir =
+                TensorIr::uninit(client.create_empty_handle(), Shape::new([bh, t, hd]), DType::F32);
+            let dw_ir =
+                TensorIr::uninit(client.create_empty_handle(), Shape::new([hd]), DType::F32);
+            let (dy_id, dg_id, dw_id) = (dy_ir.id, dg_ir.id, dw_ir.id);
+
+            let op_ir = OperationIr::Custom(CustomOpIr::new(
+                "cg_dn_out_bwd",
+                &[
+                    d_ir.clone(),
+                    y_ir.clone(),
+                    g_ir.clone(),
+                    inv_ir.clone(),
+                    w_ir.clone(),
+                ],
+                &[dy_ir, dg_ir, dw_ir],
+            ));
+
+            let mut outputs = client.register(
+                stream,
+                op_ir,
+                OperationFn(move |handles: &mut CubeHandleContainer| {
+                    let d_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&d_ir));
+                    let y_ct = into_contiguous(handles.get_float_tensor::<CubeBackend>(&y_ir));
+                    let g_ct = into_contiguous(handles.get_float_tensor::<CubeBackend>(&g_ir));
+                    let inv_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&inv_ir));
+                    let w_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&w_ir));
+                    let c_client = d_c.client.clone();
+                    let c_dev = d_c.device.clone();
+
+                    let dy_c = empty_device_dtype(
+                        c_client.clone(),
+                        c_dev.clone(),
+                        Shape::new([bh, t, hd]),
+                        DType::F32,
+                    );
+                    let dg_c = empty_device_dtype(
+                        c_client.clone(),
+                        c_dev.clone(),
+                        Shape::new([bh, t, hd]),
+                        DType::F32,
+                    );
+                    let dw_c = empty_device_dtype(
+                        c_client.clone(),
+                        c_dev.clone(),
+                        Shape::new([hd]),
+                        DType::F32,
+                    );
+                    let dtypes = [dtype_to_storage_type(dt), dtype_to_storage_type(y_dt)];
+
+                    dn_out_bwd_dx_kernel::launch(
+                        &c_client,
+                        grid_2d(bh * t),
+                        CubeDim::new_1d(128),
+                        d_c.clone().into_tensor_arg(),
+                        y_ct.clone().into_tensor_arg(),
+                        g_ct.clone().into_tensor_arg(),
+                        inv_c.clone().into_tensor_arg(),
+                        w_c.into_tensor_arg(),
+                        dy_c.clone().into_tensor_arg(),
+                        dg_c.clone().into_tensor_arg(),
+                        nh as u32,
+                        t as u32,
+                        hd as u32,
+                        dtypes,
+                    );
+
+                    let d_blocks = ((hd + 31) / 32) as u32;
+                    let total_rows = bh * t;
+                    let row_splits: usize = if total_rows >= 1024 {
+                        ((128usize + d_blocks as usize - 1) / (d_blocks as usize).max(1))
+                            .clamp(1, 32)
+                            .min(total_rows / 256)
+                            .max(1)
+                    } else {
+                        1
+                    };
+                    let partial_c = empty_device_dtype(
+                        c_client.clone(),
+                        c_dev,
+                        Shape::new([row_splits, hd]),
+                        DType::F32,
+                    );
+                    dn_out_bwd_dgain_partial_kernel::launch(
+                        &c_client,
+                        CubeCount::Static(d_blocks, row_splits as u32, 1),
+                        CubeDim::new_1d(256),
+                        d_c.into_tensor_arg(),
+                        y_ct.into_tensor_arg(),
+                        g_ct.into_tensor_arg(),
+                        inv_c.into_tensor_arg(),
+                        partial_c.clone().into_tensor_arg(),
+                        nh as u32,
+                        t as u32,
+                        hd as u32,
+                        dtypes,
+                    );
+                    rmsnorm_bwd_dgain_reduce_kernel::launch(
+                        &c_client,
+                        CubeCount::Static(((hd + 255) / 256) as u32, 1, 1),
+                        CubeDim::new_1d(256),
+                        partial_c.into_tensor_arg(),
+                        dw_c.clone().into_tensor_arg(),
+                    );
+
+                    handles.register_float_tensor::<CubeBackend>(&dy_id, dy_c);
+                    handles.register_float_tensor::<CubeBackend>(&dg_id, dg_c);
+                    handles.register_float_tensor::<CubeBackend>(&dw_id, dw_c);
+                    Ok(())
+                }),
+            );
+            let dw_t = BurnTensor::<1>::from_primitive::<Cube>(outputs.pop().unwrap());
+            let dg_t = BurnTensor::<3>::from_primitive::<Cube>(outputs.pop().unwrap());
+            let dy_t = BurnTensor::<3>::from_primitive::<Cube>(outputs.pop().unwrap());
+            return (dy_t, dg_t, dw_t);
+        }
+    }
+
+    // Exact CPU / large-hd fallback
+    let d_normed = cast_to(d_out_2d, DType::F32)
+        .reshape([b, t, nh, hd])
+        .swap_dims(1, 2)
+        .reshape([bh, t, hd]);
+    let y32 = cast_to(y_c, DType::F32);
+    let g32 = cast_to(g_e, DType::F32);
+    let y_norm = y32
+        .clone()
+        .mul(o_inv.clone().reshape([bh, t, 1]))
+        .mul(w32.clone().reshape([1, 1, hd]));
+    let d_g_out = d_normed.clone().mul(y_norm);
+    let d_y_norm = d_normed.mul(g32);
+    let (dy_2d, dw) = fused_rmsnorm_bwd(
+        d_y_norm.reshape([bh * t, hd]),
+        y32.reshape([bh * t, hd]),
+        o_inv.reshape([bh * t]),
+        w32,
+    );
+    (dy_2d.reshape([bh, t, hd]), d_g_out, dw)
+}
+
+/// Single-launch fused GQA Q or K prep directly from packed `qkv_c [B*T, total_dim]`:
+/// applies RMSNorm + Interleaved RoPE + Head Transpose -> `(out_c [B*heads, T, hd] in E, inv [B*heads, T] f32)`.
+#[allow(clippy::too_many_arguments)]
+pub fn fused_gqa_qk_norm_rope_fwd(
+    qkv_c: BurnTensor<2>,
+    gain: BurnTensor<1>,
+    cos_2d: BurnTensor<2>,
+    sin_2d: BurnTensor<2>,
+    b: usize,
+    t: usize,
+    heads: usize,
+    hd: usize,
+    col_offset: usize,
+    eps: f32,
+) -> (BurnTensor<3>, BurnTensor<2>) {
+    let bh = b * heads;
+    let dt = qkv_c.dtype();
+    let w32 = cast_to(gain, DType::F32);
+
+    if hd <= 128 && hd % 2 == 0 {
+        if let (Ok(q_ft), Ok(w_ft), Ok(c_ft), Ok(s_ft)) = (
+            qkv_c.clone().try_into_primitive::<Cube>(),
+            w32.clone().try_into_primitive::<Cube>(),
+            cos_2d.clone().try_into_primitive::<Cube>(),
+            sin_2d.clone().try_into_primitive::<Cube>(),
+        ) {
+            let client = q_ft.client.clone();
+            let stream = StreamId::current();
+            let q_ir = q_ft.into_ir();
+            let w_ir = w_ft.into_ir();
+            let c_ir = c_ft.into_ir();
+            let s_ir = s_ft.into_ir();
+
+            let out_ir =
+                TensorIr::uninit(client.create_empty_handle(), Shape::new([bh, t, hd]), dt);
+            let inv_ir =
+                TensorIr::uninit(client.create_empty_handle(), Shape::new([bh, t]), DType::F32);
+            let (out_id, inv_id) = (out_ir.id, inv_ir.id);
+
+            let op_ir = OperationIr::Custom(CustomOpIr::new(
+                "cg_gqa_qk_norm_rope_fwd",
+                &[q_ir.clone(), w_ir.clone(), c_ir.clone(), s_ir.clone()],
+                &[out_ir, inv_ir],
+            ));
+
+            let mut outputs = client.register(
+                stream,
+                op_ir,
+                OperationFn(move |handles: &mut CubeHandleContainer| {
+                    let q_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&q_ir));
+                    let w_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&w_ir));
+                    let c_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&c_ir));
+                    let s_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&s_ir));
+                    let c_client = q_c.client.clone();
+                    let c_dev = q_c.device.clone();
+
+                    let out_c = empty_device_dtype(
+                        c_client.clone(),
+                        c_dev.clone(),
+                        Shape::new([bh, t, hd]),
+                        dt,
+                    );
+                    let inv_c = empty_device_dtype(
+                        c_client.clone(),
+                        c_dev,
+                        Shape::new([bh, t]),
+                        DType::F32,
+                    );
+                    gqa_qk_norm_rope_fwd_kernel::launch(
+                        &c_client,
+                        grid_2d(bh * t),
+                        CubeDim::new_1d(128),
+                        q_c.into_tensor_arg(),
+                        w_c.into_tensor_arg(),
+                        c_c.into_tensor_arg(),
+                        s_c.into_tensor_arg(),
+                        out_c.clone().into_tensor_arg(),
+                        inv_c.clone().into_tensor_arg(),
+                        heads as u32,
+                        t as u32,
+                        hd as u32,
+                        col_offset as u32,
+                        eps,
+                        dtype_to_storage_type(dt),
+                    );
+                    handles.register_float_tensor::<CubeBackend>(&out_id, out_c);
+                    handles.register_float_tensor::<CubeBackend>(&inv_id, inv_c);
+                    Ok(())
+                }),
+            );
+            let inv_t = BurnTensor::<2>::from_primitive::<Cube>(outputs.pop().unwrap());
+            let out_t = BurnTensor::<3>::from_primitive::<Cube>(outputs.pop().unwrap());
+            return (out_t, inv_t);
+        }
+    }
+
+    // Exact CPU / large-hd fallback
+    let raw = qkv_c
+        .narrow(1, col_offset, heads * hd)
+        .reshape([b, t, heads, hd])
+        .swap_dims(1, 2)
+        .reshape([bh, t, hd]);
+    let (normed_2d, inv_1d) =
+        fused_rmsnorm_fwd(cast_to(raw, DType::F32).reshape([bh * t, hd]), w32, eps, DType::F32);
+    let roped = fused_interleaved_rope(normed_2d.reshape([bh, t, hd]), cos_2d, sin_2d, false);
+    (cast_to(roped, dt), inv_1d.reshape([bh, t]))
+}
+
+/// Fused GQA QKV Backward Prep: fuses Inverse RoPE (Q & K) + QK-Norm backward (`dx` & `dgain`)
+/// + Head-to-Token transpose directly into ONE packed `d_qkv [B*T, (nh + 2*nk)*hd]` in `E`!
+/// Eliminates separate RoPE bwd, FP32 casts of `q_raw`/`k_raw`, `from_heads`, and `Tensor::cat`.
+#[allow(clippy::too_many_arguments)]
+pub fn fused_gqa_qkv_bwd_prep(
+    qkv_c: BurnTensor<2>,
+    d_q_rope: BurnTensor<3>,
+    d_k_rope: BurnTensor<3>,
+    d_v_raw: BurnTensor<3>,
+    q_inv: BurnTensor<2>,
+    k_inv: BurnTensor<2>,
+    w_qn: BurnTensor<1>,
+    w_kn: BurnTensor<1>,
+    cos_2d: BurnTensor<2>,
+    sin_2d: BurnTensor<2>,
+    b: usize,
+    t: usize,
+    nh: usize,
+    nk: usize,
+    hd: usize,
+) -> (BurnTensor<2>, BurnTensor<1>, BurnTensor<1>) {
+    let n = b * t;
+    let q_dim = nh * hd;
+    let kv_dim = nk * hd;
+    let total_dim = q_dim + 2 * kv_dim;
+    let dt = qkv_c.dtype();
+    let wq32 = cast_to(w_qn, DType::F32);
+    let wk32 = cast_to(w_kn, DType::F32);
+    let dq32 = cast_to(d_q_rope, DType::F32);
+    let dk32 = cast_to(d_k_rope, DType::F32);
+    let dv32 = cast_to(d_v_raw, DType::F32);
+
+    if hd <= 128 && hd % 2 == 0 {
+        if let (
+            Ok(qkv_ft),
+            Ok(dq_ft),
+            Ok(dk_ft),
+            Ok(dv_ft),
+            Ok(qi_ft),
+            Ok(ki_ft),
+            Ok(wq_ft),
+            Ok(wk_ft),
+            Ok(c_ft),
+            Ok(s_ft),
+        ) = (
+            qkv_c.clone().try_into_primitive::<Cube>(),
+            dq32.clone().try_into_primitive::<Cube>(),
+            dk32.clone().try_into_primitive::<Cube>(),
+            dv32.clone().try_into_primitive::<Cube>(),
+            q_inv.clone().try_into_primitive::<Cube>(),
+            k_inv.clone().try_into_primitive::<Cube>(),
+            wq32.clone().try_into_primitive::<Cube>(),
+            wk32.clone().try_into_primitive::<Cube>(),
+            cos_2d.clone().try_into_primitive::<Cube>(),
+            sin_2d.clone().try_into_primitive::<Cube>(),
+        ) {
+            let client = qkv_ft.client.clone();
+            let stream = StreamId::current();
+            let qkv_ir = qkv_ft.into_ir();
+            let dq_ir = dq_ft.into_ir();
+            let dk_ir = dk_ft.into_ir();
+            let dv_ir = dv_ft.into_ir();
+            let qi_ir = qi_ft.into_ir();
+            let ki_ir = ki_ft.into_ir();
+            let wq_ir = wq_ft.into_ir();
+            let wk_ir = wk_ft.into_ir();
+            let c_ir = c_ft.into_ir();
+            let s_ir = s_ft.into_ir();
+
+            let dqkv_ir =
+                TensorIr::uninit(client.create_empty_handle(), Shape::new([n, total_dim]), dt);
+            let dwq_ir =
+                TensorIr::uninit(client.create_empty_handle(), Shape::new([hd]), DType::F32);
+            let dwk_ir =
+                TensorIr::uninit(client.create_empty_handle(), Shape::new([hd]), DType::F32);
+            let (dqkv_id, dwq_id, dwk_id) = (dqkv_ir.id, dwq_ir.id, dwk_ir.id);
+
+            let op_ir = OperationIr::Custom(CustomOpIr::new(
+                "cg_gqa_qkv_bwd_prep",
+                &[
+                    qkv_ir.clone(),
+                    dq_ir.clone(),
+                    dk_ir.clone(),
+                    dv_ir.clone(),
+                    qi_ir.clone(),
+                    ki_ir.clone(),
+                    wq_ir.clone(),
+                    wk_ir.clone(),
+                    c_ir.clone(),
+                    s_ir.clone(),
+                ],
+                &[dqkv_ir, dwq_ir, dwk_ir],
+            ));
+
+            let mut outputs = client.register(
+                stream,
+                op_ir,
+                OperationFn(move |handles: &mut CubeHandleContainer| {
+                    let qkv_ct = into_contiguous(handles.get_float_tensor::<CubeBackend>(&qkv_ir));
+                    let dq_ct = into_contiguous(handles.get_float_tensor::<CubeBackend>(&dq_ir));
+                    let dk_ct = into_contiguous(handles.get_float_tensor::<CubeBackend>(&dk_ir));
+                    let dv_ct = into_contiguous(handles.get_float_tensor::<CubeBackend>(&dv_ir));
+                    let qi_ct = into_contiguous(handles.get_float_tensor::<CubeBackend>(&qi_ir));
+                    let ki_ct = into_contiguous(handles.get_float_tensor::<CubeBackend>(&ki_ir));
+                    let wq_ct = into_contiguous(handles.get_float_tensor::<CubeBackend>(&wq_ir));
+                    let wk_ct = into_contiguous(handles.get_float_tensor::<CubeBackend>(&wk_ir));
+                    let c_ct = into_contiguous(handles.get_float_tensor::<CubeBackend>(&c_ir));
+                    let s_ct = into_contiguous(handles.get_float_tensor::<CubeBackend>(&s_ir));
+                    let c_client = qkv_ct.client.clone();
+                    let c_dev = qkv_ct.device.clone();
+
+                    let dqkv_c = empty_device_dtype(
+                        c_client.clone(),
+                        c_dev.clone(),
+                        Shape::new([n, total_dim]),
+                        dt,
+                    );
+                    let dwq_c = empty_device_dtype(
+                        c_client.clone(),
+                        c_dev.clone(),
+                        Shape::new([hd]),
+                        DType::F32,
+                    );
+                    let dwk_c = empty_device_dtype(
+                        c_client.clone(),
+                        c_dev.clone(),
+                        Shape::new([hd]),
+                        DType::F32,
+                    );
+
+                    // 1. Q dx -> d_qkv[:, 0..q_dim]
+                    gqa_rope_norm_bwd_dx_kernel::launch(
+                        &c_client,
+                        grid_2d(b * nh * t),
+                        CubeDim::new_1d(128),
+                        dq_ct.clone().into_tensor_arg(),
+                        qkv_ct.clone().into_tensor_arg(),
+                        qi_ct.clone().into_tensor_arg(),
+                        wq_ct.into_tensor_arg(),
+                        c_ct.clone().into_tensor_arg(),
+                        s_ct.clone().into_tensor_arg(),
+                        dqkv_c.clone().into_tensor_arg(),
+                        nh as u32,
+                        t as u32,
+                        hd as u32,
+                        0u32,
+                        dtype_to_storage_type(dt),
+                    );
+                    // 2. K dx -> d_qkv[:, q_dim..q_dim+kv_dim]
+                    gqa_rope_norm_bwd_dx_kernel::launch(
+                        &c_client,
+                        grid_2d(b * nk * t),
+                        CubeDim::new_1d(128),
+                        dk_ct.clone().into_tensor_arg(),
+                        qkv_ct.clone().into_tensor_arg(),
+                        ki_ct.clone().into_tensor_arg(),
+                        wk_ct.into_tensor_arg(),
+                        c_ct.clone().into_tensor_arg(),
+                        s_ct.clone().into_tensor_arg(),
+                        dqkv_c.clone().into_tensor_arg(),
+                        nk as u32,
+                        t as u32,
+                        hd as u32,
+                        q_dim as u32,
+                        dtype_to_storage_type(dt),
+                    );
+                    // 3. V copy -> d_qkv[:, q_dim+kv_dim..total_dim]
+                    let v_blocks = ((b * nk * t * hd) + 255) / 256;
+                    heads_to_packed_col_kernel::launch(
+                        &c_client,
+                        grid_2d(v_blocks),
+                        CubeDim::new_1d(256),
+                        dv_ct.into_tensor_arg(),
+                        dqkv_c.clone().into_tensor_arg(),
+                        nk as u32,
+                        t as u32,
+                        hd as u32,
+                        (q_dim + kv_dim) as u32,
+                        dtype_to_storage_type(dt),
+                    );
+
+                    // 4. Split-K Q & K norm dgain reductions
+                    let d_blocks = ((hd + 31) / 32) as u32;
+                    let q_rows = b * nh * t;
+                    let q_splits = if q_rows >= 1024 {
+                        ((128usize + d_blocks as usize - 1) / (d_blocks as usize).max(1))
+                            .clamp(1, 32)
+                            .min(q_rows / 256)
+                            .max(1)
+                    } else {
+                        1
+                    };
+                    let pq_c = empty_device_dtype(
+                        c_client.clone(),
+                        c_dev.clone(),
+                        Shape::new([q_splits, hd]),
+                        DType::F32,
+                    );
+                    gqa_rope_norm_bwd_dgain_partial_kernel::launch(
+                        &c_client,
+                        CubeCount::Static(d_blocks, q_splits as u32, 1),
+                        CubeDim::new_1d(256),
+                        dq_ct.into_tensor_arg(),
+                        qkv_ct.clone().into_tensor_arg(),
+                        qi_ct.into_tensor_arg(),
+                        c_ct.clone().into_tensor_arg(),
+                        s_ct.clone().into_tensor_arg(),
+                        pq_c.clone().into_tensor_arg(),
+                        nh as u32,
+                        t as u32,
+                        hd as u32,
+                        0u32,
+                        dtype_to_storage_type(dt),
+                    );
+                    rmsnorm_bwd_dgain_reduce_kernel::launch(
+                        &c_client,
+                        CubeCount::Static(((hd + 255) / 256) as u32, 1, 1),
+                        CubeDim::new_1d(256),
+                        pq_c.into_tensor_arg(),
+                        dwq_c.clone().into_tensor_arg(),
+                    );
+
+                    let k_rows = b * nk * t;
+                    let k_splits = if k_rows >= 1024 {
+                        ((128usize + d_blocks as usize - 1) / (d_blocks as usize).max(1))
+                            .clamp(1, 32)
+                            .min(k_rows / 256)
+                            .max(1)
+                    } else {
+                        1
+                    };
+                    let pk_c = empty_device_dtype(
+                        c_client.clone(),
+                        c_dev,
+                        Shape::new([k_splits, hd]),
+                        DType::F32,
+                    );
+                    gqa_rope_norm_bwd_dgain_partial_kernel::launch(
+                        &c_client,
+                        CubeCount::Static(d_blocks, k_splits as u32, 1),
+                        CubeDim::new_1d(256),
+                        dk_ct.into_tensor_arg(),
+                        qkv_ct.into_tensor_arg(),
+                        ki_ct.into_tensor_arg(),
+                        c_ct.into_tensor_arg(),
+                        s_ct.into_tensor_arg(),
+                        pk_c.clone().into_tensor_arg(),
+                        nk as u32,
+                        t as u32,
+                        hd as u32,
+                        q_dim as u32,
+                        dtype_to_storage_type(dt),
+                    );
+                    rmsnorm_bwd_dgain_reduce_kernel::launch(
+                        &c_client,
+                        CubeCount::Static(((hd + 255) / 256) as u32, 1, 1),
+                        CubeDim::new_1d(256),
+                        pk_c.into_tensor_arg(),
+                        dwk_c.clone().into_tensor_arg(),
+                    );
+
+                    handles.register_float_tensor::<CubeBackend>(&dqkv_id, dqkv_c);
+                    handles.register_float_tensor::<CubeBackend>(&dwq_id, dwq_c);
+                    handles.register_float_tensor::<CubeBackend>(&dwk_id, dwk_c);
+                    Ok(())
+                }),
+            );
+            let dwk_t = BurnTensor::<1>::from_primitive::<Cube>(outputs.pop().unwrap());
+            let dwq_t = BurnTensor::<1>::from_primitive::<Cube>(outputs.pop().unwrap());
+            let dqkv_t = BurnTensor::<2>::from_primitive::<Cube>(outputs.pop().unwrap());
+            return (dqkv_t, dwq_t, dwk_t);
+        }
+    }
+
+    // Exact CPU / large-hd fallback
+    let d_q_n = fused_interleaved_rope(dq32, cos_2d.clone(), sin_2d.clone(), true);
+    let d_k_n = fused_interleaved_rope(dk32, cos_2d, sin_2d, true);
+    let to_heads = |y: BurnTensor<2>, heads: usize| -> BurnTensor<3> {
+        cast_to(y, DType::F32)
+            .reshape([b, t, heads, hd])
+            .swap_dims(1, 2)
+            .reshape([b * heads, t, hd])
+    };
+    let q_raw = to_heads(qkv_c.clone().narrow(1, 0, q_dim), nh);
+    let k_raw = to_heads(qkv_c.narrow(1, q_dim, kv_dim), nk);
+    let (dq2, dw_qn) = fused_rmsnorm_bwd(
+        d_q_n.reshape([b * nh * t, hd]),
+        q_raw.reshape([b * nh * t, hd]),
+        q_inv.reshape([b * nh * t]),
+        wq32,
+    );
+    let (dk2, dw_kn) = fused_rmsnorm_bwd(
+        d_k_n.reshape([b * nk * t, hd]),
+        k_raw.reshape([b * nk * t, hd]),
+        k_inv.reshape([b * nk * t]),
+        wk32,
+    );
+    let from_heads = |y: BurnTensor<3>, heads: usize| -> BurnTensor<2> {
+        cast_to(
+            y.reshape([b, heads, t, hd])
+                .swap_dims(1, 2)
+                .reshape([n, heads * hd]),
+            dt,
+        )
+    };
+    let dqkv = BurnTensor::cat(
+        vec![
+            from_heads(dq2.reshape([b * nh, t, hd]), nh),
+            from_heads(dk2.reshape([b * nk, t, hd]), nk),
+            from_heads(dv32, nk),
+        ],
+        1,
+    );
+    (dqkv, dw_qn, dw_kn)
+}
+
+/// Fused 1D mixed-precision gradient accumulation: `prev_f32 + f32(grad_e)` in ONE kernel launch
+/// with true zero-allocation in-place mutation when `prev_f32` is uniquely owned (`can_mut()`).
+pub fn fused_grad_accum_f32(prev_f32: BurnTensor<1>, grad: BurnTensor<1>) -> BurnTensor<1> {
+    let len = prev_f32.dims()[0];
+    let g_dt = grad.dtype();
+    if g_dt == DType::F32 {
+        return prev_f32.add(grad);
+    }
+    let is_cube = prev_f32.clone().try_into_primitive::<Cube>().is_ok()
+        && grad.clone().try_into_primitive::<Cube>().is_ok();
+    if is_cube {
+        let p_ft = prev_f32.try_into_primitive::<Cube>().unwrap();
+        let g_ft = grad.try_into_primitive::<Cube>().unwrap();
+        let client = p_ft.client.clone();
+        let stream = StreamId::current();
+        let p_ir = p_ft.into_ir();
+        let g_ir = g_ft.into_ir();
+        let out_ir =
+            TensorIr::uninit(client.create_empty_handle(), Shape::new([len]), DType::F32);
+        let out_id = out_ir.id;
+        let op_ir = OperationIr::Custom(CustomOpIr::new(
+            "cg_grad_accum_f32",
+            &[p_ir.clone(), g_ir.clone()],
+            &[out_ir],
+        ));
+        let mut outputs = client.register(
+            stream,
+            op_ir,
+            OperationFn(move |handles: &mut CubeHandleContainer| {
+                let p_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&p_ir));
+                let g_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&g_ir));
+                let c_client = p_c.client.clone();
+                let c_dev = p_c.device.clone();
+                let blocks = (len + 255) / 256;
+                if p_c.can_mut() && p_c.is_contiguous() {
+                    let blocks_4 = ((len + 3) / 4 + 255) / 256;
+                    grad_accum_f32_inplace_kernel::launch(
+                        &c_client,
+                        grid_2d(blocks_4),
+                        CubeDim::new_1d(256),
+                        p_c.clone().into_tensor_arg(),
+                        g_c.into_tensor_arg(),
+                        dtype_to_storage_type(g_dt),
+                    );
+                    handles.register_float_tensor::<CubeBackend>(&out_id, p_c);
+                } else {
+                    let out_c = empty_device_dtype(
+                        c_client.clone(),
+                        c_dev,
+                        Shape::new([len]),
+                        DType::F32,
+                    );
+                    grad_accum_f32_kernel::launch(
+                        &c_client,
+                        grid_2d(blocks),
+                        CubeDim::new_1d(256),
+                        p_c.into_tensor_arg(),
+                        g_c.into_tensor_arg(),
+                        out_c.clone().into_tensor_arg(),
+                        dtype_to_storage_type(g_dt),
+                    );
+                    handles.register_float_tensor::<CubeBackend>(&out_id, out_c);
+                }
+                Ok(())
+            }),
+        );
+        return BurnTensor::<1>::from_primitive::<Cube>(outputs.pop().unwrap());
+    }
+    prev_f32.add(cast_to(grad, DType::F32))
+}
+
+/// Fused DeltaNet alpha/beta gate forward: `(ab_raw [B*T, 2*nh], a_bias, b_bias)`
+/// -> `(sig_a, log_a, beta)` all `[B*nh, T, 1]` FP32 in ONE kernel launch!
+pub fn fused_dn_ab_gates_fwd(
+    ab_raw: BurnTensor<2>,
+    a_bias: BurnTensor<1>,
+    b_bias: BurnTensor<1>,
+    b: usize,
+    t: usize,
+    nh: usize,
+) -> (BurnTensor<3>, BurnTensor<3>, BurnTensor<3>) {
+    let ab32 = cast_to(ab_raw, DType::F32);
+    let a32 = cast_to(a_bias, DType::F32);
+    let b32 = cast_to(b_bias, DType::F32);
+    let bh = b * nh;
+
+    if let (Ok(ab_ft), Ok(a_ft), Ok(b_ft)) = (
+        ab32.clone().try_into_primitive::<Cube>(),
+        a32.clone().try_into_primitive::<Cube>(),
+        b32.clone().try_into_primitive::<Cube>(),
+    ) {
+        let client = ab_ft.client.clone();
+        let stream = StreamId::current();
+        let (ab_ir, a_ir, b_ir) = (ab_ft.into_ir(), a_ft.into_ir(), b_ft.into_ir());
+        let sa_ir =
+            TensorIr::uninit(client.create_empty_handle(), Shape::new([bh, t, 1]), DType::F32);
+        let la_ir =
+            TensorIr::uninit(client.create_empty_handle(), Shape::new([bh, t, 1]), DType::F32);
+        let bt_ir =
+            TensorIr::uninit(client.create_empty_handle(), Shape::new([bh, t, 1]), DType::F32);
+        let (sa_id, la_id, bt_id) = (sa_ir.id, la_ir.id, bt_ir.id);
+
+        let op_ir = OperationIr::Custom(CustomOpIr::new(
+            "cg_dn_ab_gates_fwd",
+            &[ab_ir.clone(), a_ir.clone(), b_ir.clone()],
+            &[sa_ir, la_ir, bt_ir],
+        ));
+        let mut outputs = client.register(
+            stream,
+            op_ir,
+            OperationFn(move |handles: &mut CubeHandleContainer| {
+                let ab_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&ab_ir));
+                let a_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&a_ir));
+                let b_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&b_ir));
+                let c_client = ab_c.client.clone();
+                let c_dev = ab_c.device.clone();
+
+                let sa_c = empty_device_dtype(
+                    c_client.clone(),
+                    c_dev.clone(),
+                    Shape::new([bh, t, 1]),
+                    DType::F32,
+                );
+                let la_c = empty_device_dtype(
+                    c_client.clone(),
+                    c_dev.clone(),
+                    Shape::new([bh, t, 1]),
+                    DType::F32,
+                );
+                let bt_c = empty_device_dtype(
+                    c_client.clone(),
+                    c_dev,
+                    Shape::new([bh, t, 1]),
+                    DType::F32,
+                );
+                let blocks = (b * t * nh + 255) / 256;
+                dn_ab_gates_fwd_kernel::launch(
+                    &c_client,
+                    grid_2d(blocks),
+                    CubeDim::new_1d(256),
+                    ab_c.into_tensor_arg(),
+                    a_c.into_tensor_arg(),
+                    b_c.into_tensor_arg(),
+                    sa_c.clone().into_tensor_arg(),
+                    la_c.clone().into_tensor_arg(),
+                    bt_c.clone().into_tensor_arg(),
+                    nh as u32,
+                    t as u32,
+                );
+                handles.register_float_tensor::<CubeBackend>(&sa_id, sa_c);
+                handles.register_float_tensor::<CubeBackend>(&la_id, la_c);
+                handles.register_float_tensor::<CubeBackend>(&bt_id, bt_c);
+                Ok(())
+            }),
+        );
+        let bt_t = BurnTensor::<3>::from_primitive::<Cube>(outputs.pop().unwrap());
+        let la_t = BurnTensor::<3>::from_primitive::<Cube>(outputs.pop().unwrap());
+        let sa_t = BurnTensor::<3>::from_primitive::<Cube>(outputs.pop().unwrap());
+        return (sa_t, la_t, bt_t);
+    }
+
+    // Exact CPU fallback
+    let alpha_raw = ab32.clone().narrow(1, 0, nh).add(a32.reshape([1, nh]));
+    let beta_raw = ab32.narrow(1, nh, nh).add(b32.reshape([1, nh]));
+    let sig_a = sigmoid(alpha_raw)
+        .reshape([b, t, nh])
+        .swap_dims(1, 2)
+        .reshape([bh, t, 1]);
+    let log_a = sig_a.clone().clamp_min((-8.0_f32).exp()).log();
+    let beta = sigmoid(beta_raw)
+        .reshape([b, t, nh])
+        .swap_dims(1, 2)
+        .reshape([bh, t, 1]);
+    (sig_a, log_a, beta)
+}
+
+/// Fused DeltaNet alpha/beta gate backward: `(d_log_a, d_beta, sig_a, beta)` `[B*nh, T, 1]`
+/// -> packed `d_ab [B*T, 2*nh]` FP32 in ONE kernel launch!
+pub fn fused_dn_ab_gates_bwd(
+    d_log_a: BurnTensor<3>,
+    d_beta: BurnTensor<3>,
+    sig_a: BurnTensor<3>,
+    beta: BurnTensor<3>,
+    b: usize,
+    t: usize,
+    nh: usize,
+) -> BurnTensor<2> {
+    let n = b * t;
+    if let (Ok(dla_ft), Ok(dbt_ft), Ok(sa_ft), Ok(bt_ft)) = (
+        d_log_a.clone().try_into_primitive::<Cube>(),
+        d_beta.clone().try_into_primitive::<Cube>(),
+        sig_a.clone().try_into_primitive::<Cube>(),
+        beta.clone().try_into_primitive::<Cube>(),
+    ) {
+        let client = dla_ft.client.clone();
+        let stream = StreamId::current();
+        let (dla_ir, dbt_ir, sa_ir, bt_ir) = (
+            dla_ft.into_ir(),
+            dbt_ft.into_ir(),
+            sa_ft.into_ir(),
+            bt_ft.into_ir(),
+        );
+        let out_ir =
+            TensorIr::uninit(client.create_empty_handle(), Shape::new([n, 2 * nh]), DType::F32);
+        let out_id = out_ir.id;
+        let op_ir = OperationIr::Custom(CustomOpIr::new(
+            "cg_dn_ab_gates_bwd",
+            &[dla_ir.clone(), dbt_ir.clone(), sa_ir.clone(), bt_ir.clone()],
+            &[out_ir],
+        ));
+        let mut outputs = client.register(
+            stream,
+            op_ir,
+            OperationFn(move |handles: &mut CubeHandleContainer| {
+                let dla_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&dla_ir));
+                let dbt_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&dbt_ir));
+                let sa_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&sa_ir));
+                let bt_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&bt_ir));
+                let c_client = dla_c.client.clone();
+                let c_dev = dla_c.device.clone();
+
+                let out_c = empty_device_dtype(
+                    c_client.clone(),
+                    c_dev,
+                    Shape::new([n, 2 * nh]),
+                    DType::F32,
+                );
+                let blocks = (n * nh + 255) / 256;
+                dn_ab_gates_bwd_kernel::launch(
+                    &c_client,
+                    grid_2d(blocks),
+                    CubeDim::new_1d(256),
+                    dla_c.into_tensor_arg(),
+                    dbt_c.into_tensor_arg(),
+                    sa_c.into_tensor_arg(),
+                    bt_c.into_tensor_arg(),
+                    out_c.clone().into_tensor_arg(),
+                    nh as u32,
+                    t as u32,
+                );
+                handles.register_float_tensor::<CubeBackend>(&out_id, out_c);
+                Ok(())
+            }),
+        );
+        return BurnTensor::<2>::from_primitive::<Cube>(outputs.pop().unwrap());
+    }
+
+    // Exact CPU fallback
+    let min_a = (-8.0_f32).exp();
+    let in_range = sig_a.clone().greater_elem(min_a).float();
+    let one_minus_sa = sig_a.neg().add_scalar(1.0);
+    let d_alpha_2d = d_log_a
+        .mul(one_minus_sa)
+        .mul(in_range)
+        .reshape([b, nh, t])
+        .swap_dims(1, 2)
+        .reshape([n, nh]);
+    let one_minus_bt = beta.clone().neg().add_scalar(1.0);
+    let d_beta_2d = d_beta
+        .mul(beta)
+        .mul(one_minus_bt)
+        .reshape([b, nh, t])
+        .swap_dims(1, 2)
+        .reshape([n, nh]);
+    BurnTensor::cat(vec![d_alpha_2d, d_beta_2d], 1)
+}
+
+/// Zero-atomic deterministic in-place Embedding backward scatter-add onto `wte_grad_f32 [V * D]`.
+/// Takes ownership of `wte_grad_f32` (`Ok(updated)` on CubeCL GPU with `can_mut() == true`,
+/// `Err(orig)` on CPU/unsupported) so zero 402 MiB copies occur!
+pub fn fused_embedding_bwd_add_f32(
+    wte_grad_f32: BurnTensor<1>,
+    d_emb_2d: BurnTensor<2>,
+    token_ids: &[i64],
+) -> Result<BurnTensor<1>, BurnTensor<1>> {
+    let len = wte_grad_f32.dims()[0];
+    let [n, _d] = d_emb_2d.dims();
+    if n == 0 || token_ids.len() != n || wte_grad_f32.dtype() != DType::F32 {
+        return Err(wte_grad_f32);
+    }
+    let de32 = cast_to(d_emb_2d, DType::F32);
+    let is_cube = wte_grad_f32.clone().try_into_primitive::<Cube>().is_ok()
+        && de32.clone().try_into_primitive::<Cube>().is_ok();
+    if !is_cube {
+        return Err(wte_grad_f32);
+    }
+
+    // Group occurrences by token ID on CPU (~40 us for N=4096) -> 0 atomics, 100% deterministic!
+    let mut pairs: Vec<(i64, i64)> = token_ids
+        .iter()
+        .enumerate()
+        .map(|(r, &tok)| (tok, r as i64))
+        .collect();
+    pairs.sort_unstable_by_key(|&(tok, r)| (tok, r));
+
+    let mut unique_ids: Vec<i64> = Vec::with_capacity(n);
+    let mut offsets: Vec<i64> = Vec::with_capacity(n + 1);
+    let mut src_rows: Vec<i64> = Vec::with_capacity(n);
+    for (tok, r) in pairs {
+        if unique_ids.last().copied() != Some(tok) {
+            unique_ids.push(tok);
+            offsets.push(src_rows.len() as i64);
+        }
+        src_rows.push(r);
+    }
+    offsets.push(src_rows.len() as i64);
+    let u_len = unique_ids.len();
+
+    let dev = wte_grad_f32.device();
+    let uid_t = BurnTensor::<1, burn::tensor::Int>::from_data(
+        burn::tensor::TensorData::new(unique_ids, [u_len]),
+        &dev,
+    );
+    let off_t = BurnTensor::<1, burn::tensor::Int>::from_data(
+        burn::tensor::TensorData::new(offsets, [u_len + 1]),
+        &dev,
+    );
+    let row_t = BurnTensor::<1, burn::tensor::Int>::from_data(
+        burn::tensor::TensorData::new(src_rows, [n]),
+        &dev,
+    );
+
+    let w_ft = wte_grad_f32.try_into_primitive::<Cube>().unwrap();
+    let de_ft = de32.try_into_primitive::<Cube>().unwrap();
+    let uid_ft = uid_t.try_into_primitive::<Cube>().unwrap();
+    let off_ft = off_t.try_into_primitive::<Cube>().unwrap();
+    let row_ft = row_t.try_into_primitive::<Cube>().unwrap();
+
+    let client = w_ft.client.clone();
+    let stream = StreamId::current();
+    let (w_ir, de_ir, uid_ir, off_ir, row_ir) = (
+        w_ft.into_ir(),
+        de_ft.into_ir(),
+        uid_ft.into_ir(),
+        off_ft.into_ir(),
+        row_ft.into_ir(),
+    );
+    let out_ir = TensorIr::uninit(client.create_empty_handle(), Shape::new([len]), DType::F32);
+    let out_id = out_ir.id;
+    let op_ir = OperationIr::Custom(CustomOpIr::new(
+        "cg_emb_bwd_scatter_add",
+        &[
+            w_ir.clone(),
+            de_ir.clone(),
+            uid_ir.clone(),
+            off_ir.clone(),
+            row_ir.clone(),
+        ],
+        &[out_ir],
+    ));
+    let mut outputs = client.register(
+        stream,
+        op_ir,
+        OperationFn(move |handles: &mut CubeHandleContainer| {
+            let mut w_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&w_ir));
+            let de_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&de_ir));
+            let uid_c = into_contiguous(handles.get_int_tensor::<CubeBackend>(&uid_ir));
+            let off_c = into_contiguous(handles.get_int_tensor::<CubeBackend>(&off_ir));
+            let row_c = into_contiguous(handles.get_int_tensor::<CubeBackend>(&row_ir));
+            let c_client = w_c.client.clone();
+            let i_dt = uid_c.dtype;
+
+            if !w_c.can_mut() {
+                w_c = w_c.copy();
+            }
+            embedding_bwd_scatter_add_kernel::launch(
+                &c_client,
+                grid_2d(u_len),
+                CubeDim::new_1d(256),
+                w_c.clone().into_tensor_arg(),
+                de_c.into_tensor_arg(),
+                uid_c.into_tensor_arg(),
+                off_c.into_tensor_arg(),
+                row_c.into_tensor_arg(),
+                dtype_to_storage_type(i_dt),
+            );
+            handles.register_float_tensor::<CubeBackend>(&out_id, w_c);
+            Ok(())
+        }),
+    );
+    Ok(BurnTensor::<1>::from_primitive::<Cube>(outputs.pop().unwrap()))
 }

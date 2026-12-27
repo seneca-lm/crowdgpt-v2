@@ -10,6 +10,7 @@ pub mod safetensors_io;
 pub mod weights;
 
 pub use backend::open_device;
+pub use burn;
 pub use engine::BurnComputeEngine;
 pub use safetensors_io::{
     SaveDType, decode_hf_safetensors_bytes, encode_hf_safetensors_bytes, load_hf_checkpoint,
