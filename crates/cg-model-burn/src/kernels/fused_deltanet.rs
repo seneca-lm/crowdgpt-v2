@@ -15,7 +15,11 @@
 //! 4. `wy_prep_bwd_kernel`: 1-launch fused decay/clamp derivative + reverse cumsum for
 //!    `(d_kk_raw, d_qk_raw, d_lab, d_btb)`.
 
-use crate::kernels::native_blas::fast_matmul_3d;
+use crate::kernels::native_blas::{
+    fast_matmul_3d_dn_final_bwd, fast_matmul_3d_dn_out_bwd, fast_matmul_3d_dn_rec_bwd,
+    fast_matmul_3d_dn_wy_bwd, fast_matmul_3d_pair_shared_a, fast_matmul_3d_pair_shared_b,
+    fast_matmul_3d_sum2,
+};
 use burn::tensor::{DType, Shape, Tensor as BurnTensor};
 use burn_backend::cubecl::dtype_to_storage_type;
 use burn_cubecl::{
@@ -2215,10 +2219,8 @@ pub fn fused_chunkwise_wy_fwd(
     let kb_c = cast_to(kb_f32.clone(), wy_dtype);
     let vb_c = cast_to(vb_f32.clone(), wy_dtype);
 
-    // 1. Batched Tensor-Core GEMMs for intra-chunk K@K^T and Q@K^T
-    let kb_ct = kb_c.clone().swap_dims(1, 2);
-    let kk_raw = fast_matmul_3d(kb_c.clone(), kb_ct.clone());
-    let qk_raw = fast_matmul_3d(qb_c.clone(), kb_ct);
+    // 1. Batched Tensor-Core GEMMs for intra-chunk K@K^T and Q@K^T (1 op, shared K^T!)
+    let (kk_raw, qk_raw) = fast_matmul_3d_pair_shared_b(kb_c.clone(), qb_c.clone(), kb_c.clone(), true);
 
     // 2. Kernel 2A: Fused cumsum + decay + causal QK + forward-substitution (I + L)^{-1}
     let (inv, qk_causal, meta) = dispatch_wy_prep_fwd(
@@ -2265,8 +2267,8 @@ pub fn fused_chunkwise_wy_fwd(
         )
     });
 
-    let w_all = fast_matmul_3d(inv.clone(), kb_scaled.clone());
-    let u_all = fast_matmul_3d(inv.clone(), vb_scaled.clone());
+    let (w_all, u_all) =
+        fast_matmul_3d_pair_shared_a(inv.clone(), kb_scaled.clone(), vb_scaled.clone());
 
     // 4. Kernel 2B: Fused Inter-Chunk Forward Recurrence Scan
     let (h_hist_4, u_adj_4) = dispatch_dn_scan_fwd(
@@ -2288,10 +2290,14 @@ pub fn fused_chunkwise_wy_fwd(
     let h_hist = h_hist_4.reshape([bnc, hd, hd]);
     let u_adj = u_adj_4.reshape([bnc, cs, hd]);
 
-    // 5. Output GEMMs (parallel across all bnc chunks! Stay in `wy_dtype` -> zero F32 round-trip!)
-    let o_all = fast_matmul_3d(q_scaled.clone(), h_hist.clone())
-        .add(fast_matmul_3d(qk_causal.clone(), u_adj.clone()))
-        .reshape([bh, t_pad, hd]);
+    // 5. Fused Output GEMMs (1 op, beta=1.0 accum directly into o_all -> 0 extra buffer & 0 `.add()`!)
+    let o_all = fast_matmul_3d_sum2(
+        q_scaled.clone(),
+        h_hist.clone(),
+        qk_causal.clone(),
+        u_adj.clone(),
+    )
+    .reshape([bh, t_pad, hd]);
     let y = if pad > 0 { o_all.narrow(1, 0, t) } else { o_all };
 
     let saved = if save_for_bwd {
@@ -2371,11 +2377,14 @@ pub fn fused_chunkwise_wy_bwd(
     let dy_p = pad_time_inner(dy_scaled, pad);
     let d_o = cast_to(dy_p.reshape([bnc, cs, hd]), dt);
 
-    // 1. Output GEMM backward (4 batched Tensor-Core GEMMs across all bnc chunks)
-    let d_qs = fast_matmul_3d(d_o.clone(), saved.h_hist.clone().swap_dims(1, 2));
-    let d_qk_causal = fast_matmul_3d(d_o.clone(), saved.u_adj.clone().swap_dims(1, 2));
-    let d_h_from_o = fast_matmul_3d(saved.q_scaled.swap_dims(1, 2), d_o.clone());
-    let d_u_adj_from_o = fast_matmul_3d(saved.qk_causal.swap_dims(1, 2), d_o);
+    // 1. Output GEMM backward (all 4 batched Tensor-Core GEMMs in ONE op, sharing `d_o`!)
+    let (d_qs, d_qk_causal, d_h_from_o, d_u_adj_from_o) = fast_matmul_3d_dn_out_bwd(
+        d_o,
+        saved.h_hist.clone(),
+        saved.u_adj.clone(),
+        saved.q_scaled,
+        saved.qk_causal,
+    );
 
     // 2. Kernel 2C: Fused Inter-Chunk Reverse Recurrence Scan
     let (d_h_next_hist_4, d_u_adj_4) = dispatch_dn_scan_bwd(
@@ -2399,9 +2408,13 @@ pub fn fused_chunkwise_wy_bwd(
     let d_h_next_hist = d_h_next_hist_4.reshape([bnc, hd, hd]);
     let d_u_adj = d_u_adj_4.reshape([bnc, cs, hd]);
 
-    // 3. Recurrence factor grads outside the scan (2 batched GEMMs + fused E-native dot)
-    let d_w = fast_matmul_3d(d_u_adj.clone(), saved.h_hist.clone().swap_dims(1, 2)).neg();
-    let d_kde = fast_matmul_3d(saved.u_adj, d_h_next_hist.clone().swap_dims(1, 2));
+    // 3. Recurrence factor grads outside the scan (2 batched GEMMs in 1 op with alpha=-1.0 + fused dot)
+    let (d_w, d_kde) = fast_matmul_3d_dn_rec_bwd(
+        d_u_adj.clone(),
+        saved.h_hist.clone(),
+        saved.u_adj,
+        d_h_next_hist.clone(),
+    );
     let cd_1d = saved.chunk_decay.reshape([bnc]);
     let d_cd_term = dispatch_dn_bwd_cd_dot(
         saved.h_hist.clone(),
@@ -2421,14 +2434,14 @@ pub fn fused_chunkwise_wy_bwd(
             .repeat_dim(2, cs)
     });
 
-    // 4. WY factors + exact matrix inverse derivative d_L = -(inv^T @ d_inv @ inv^T)
-    let d_u = d_u_adj;
-    let d_inv = fast_matmul_3d(d_w.clone(), saved.kb_scaled.swap_dims(1, 2))
-        .add(fast_matmul_3d(d_u.clone(), saved.vb_scaled.swap_dims(1, 2)));
-    let inv_t = saved.inv.swap_dims(1, 2);
-    let d_kb_scaled = fast_matmul_3d(inv_t.clone(), d_w);
-    let d_vb_scaled = fast_matmul_3d(inv_t.clone(), d_u);
-    let d_l_pos = fast_matmul_3d(fast_matmul_3d(inv_t.clone(), d_inv), inv_t);
+    // 4. WY factors + exact matrix inverse derivative (all 6 GEMMs in ONE op, beta=1.0 accum!)
+    let (d_kb_scaled, d_vb_scaled, d_l_pos) = fast_matmul_3d_dn_wy_bwd(
+        d_w,
+        d_u_adj,
+        saved.kb_scaled,
+        saved.vb_scaled,
+        saved.inv,
+    );
 
     // 5. Fused 4x dot products directly in E + Kernel 2D (wy_prep_bwd_kernel)
     let dots_4 = dispatch_dn_bwd_dots(
@@ -2489,11 +2502,10 @@ pub fn fused_chunkwise_wy_bwd(
         )
     });
 
-    // 6. Final gradients wrt q, k, v, log_a, beta (3 batched GEMMs + 2 fused combine/unscale kernels!)
+    // 6. Final gradients wrt q, k, v, log_a, beta (all 3 GEMMs in ONE op + 2 fused combine/unscale kernels!)
     // `d_kk_sym` is already symmetrized inside `wy_prep_bwd_kernel` (0 extra `swap_dims+add` copy!).
-    let dq_from_qk_e = fast_matmul_3d(d_qk_raw.clone(), saved.kb_c.clone());
-    let dk_from_kk_e = fast_matmul_3d(d_kk_sym, saved.kb_c);
-    let dk_from_qk_e = fast_matmul_3d(d_qk_raw.swap_dims(1, 2), saved.qb_c);
+    let (dq_from_qk_e, dk_from_kk_e, dk_from_qk_e) =
+        fast_matmul_3d_dn_final_bwd(d_qk_raw, d_kk_sym, saved.kb_c.clone(), saved.qb_c.clone());
 
     let inv_scale = 1.0_f32 / dn_scale;
     let (d_qb, d_kb, d_vb) = dispatch_dn_bwd_combine_qkv(

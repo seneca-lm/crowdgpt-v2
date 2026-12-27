@@ -119,6 +119,22 @@ fn native_blas_disabled() -> bool {
     })
 }
 
+#[cfg(any(feature = "rocm", feature = "cuda"))]
+#[derive(Copy, Clone, Debug)]
+struct StridedGemmJob {
+    a_idx: usize,
+    b_idx: usize,
+    c_idx: usize,
+    trans_a: bool,
+    trans_b: bool,
+    batch: usize,
+    m: usize,
+    k: usize,
+    n: usize,
+    alpha: f32,
+    beta: f32,
+}
+
 /// Inspects the inner 2D `[rows, cols]` layout of a `CubeTensor` (rank 2 or 3).
 /// Returns `(prepared_tensor, blas_transposed, ld)` where:
 /// - `blas_transposed == false` means memory stores the row-major matrix `[rows, cols]`
@@ -230,6 +246,23 @@ mod hip_blas {
         _workspace: *mut c_void,
     }
     unsafe impl Send for DeviceCtx {}
+
+    thread_local! {
+        static BOUND_HIP_DEV: core::cell::Cell<c_int> = const { core::cell::Cell::new(-1) };
+    }
+
+    #[inline]
+    unsafe fn ensure_hip_device(api: &HipBlasApi, dev_idx: usize) -> Result<(), String> {
+        let target = dev_idx as c_int;
+        if BOUND_HIP_DEV.with(|c| c.get()) != target {
+            let st = unsafe { (api.hip_set_device)(target) };
+            if st != 0 {
+                return Err(format!("hipSetDevice({dev_idx}) failed: {st}"));
+            }
+            BOUND_HIP_DEV.with(|c| c.set(target));
+        }
+        Ok(())
+    }
 
     struct HipBlasApi {
         _hip_lib: Library,
@@ -385,10 +418,7 @@ mod hip_blas {
 
         let mut guard = api.devices.lock().unwrap();
         unsafe {
-            let st_dev = (api.hip_set_device)(dev_idx as c_int);
-            if st_dev != 0 {
-                return Err(format!("hipSetDevice({dev_idx}) failed: {st_dev}"));
-            }
+            ensure_hip_device(api, dev_idx)?;
             if !guard.contains_key(&dev_idx) {
                 let mut stream: *mut c_void = core::ptr::null_mut();
                 let st = (api.hip_stream_create)(&mut stream, HIP_STREAM_NON_BLOCKING);
@@ -561,10 +591,7 @@ mod hip_blas {
 
         let mut guard = api.devices.lock().unwrap();
         unsafe {
-            let st_dev = (api.hip_set_device)(dev_idx as c_int);
-            if st_dev != 0 {
-                return Err(format!("hipSetDevice({dev_idx}) failed: {st_dev}"));
-            }
+            ensure_hip_device(api, dev_idx)?;
             if !guard.contains_key(&dev_idx) {
                 let mut stream: *mut c_void = core::ptr::null_mut();
                 let st = (api.hip_stream_create)(&mut stream, HIP_STREAM_NON_BLOCKING);
@@ -678,6 +705,177 @@ mod hip_blas {
         drop(dy_res);
         Ok(())
     }
+
+    /// Executes an ordered batch of 3D strided-batched GEMMs on CubeCL's active HIP stream
+    /// under ONE mutex lock, ONE device check, and ZERO host syncs (each shared input tensor
+    /// is resolved via `get_resource` ONCE across the entire batch).
+    pub fn exec_gemm_batch_3d(
+        dev_idx: usize,
+        inputs: &[CubeTensor],
+        outputs: &[CubeTensor],
+        jobs: &[StridedGemmJob],
+    ) -> Result<(), String> {
+        if jobs.is_empty() || outputs.is_empty() {
+            return Ok(());
+        }
+        let api = get_api().ok_or_else(|| "hipBLAS unavailable".to_string())?;
+        let dt_code =
+            hip_dtype(outputs[0].dtype).ok_or_else(|| format!("unsupported dtype {:?}", outputs[0].dtype))?;
+        let client = outputs[0].client.clone();
+
+        let mut prep_tensors: Vec<CubeTensor> = Vec::with_capacity(inputs.len());
+        let mut res_guards = Vec::with_capacity(inputs.len() + outputs.len());
+        let mut bufs: Vec<(*mut c_void, bool, usize, i64)> =
+            Vec::with_capacity(inputs.len() + outputs.len());
+
+        for t in inputs {
+            let dims = t.meta.shape();
+            let (pt, mem_t, ld) = prepare_blas_operand(t.clone(), dims[1], dims[2]);
+            let stride = pt.meta.strides()[0] as i64;
+            let res = client
+                .get_resource::<HipServer>(pt.handle.clone())
+                .map_err(|e| format!("hip batch in_res: {e:?}"))?;
+            let ptr = res.resource().ptr as *mut c_void;
+            bufs.push((ptr, mem_t, ld, stride));
+            res_guards.push(res);
+            prep_tensors.push(pt);
+        }
+
+        let mut cubecl_stream: *mut c_void = core::ptr::null_mut();
+        let mut all_same_stream = true;
+        for (i, t) in outputs.iter().enumerate() {
+            let dims = t.meta.shape();
+            let strides = t.meta.strides();
+            let ld = strides[1].max(dims[2]).max(1);
+            let stride = strides[0] as i64;
+            let res = client
+                .get_resource::<HipServer>(t.handle.clone())
+                .map_err(|e| format!("hip batch out_res: {e:?}"))?;
+            let s = res.resource().stream;
+            if i == 0 {
+                cubecl_stream = s;
+            } else if s != cubecl_stream {
+                all_same_stream = false;
+            }
+            let ptr = res.resource().ptr as *mut c_void;
+            bufs.push((ptr, false, ld, stride));
+            res_guards.push(res);
+        }
+
+        let use_zero_sync = !native_blas_force_sync() && !cubecl_stream.is_null() && all_same_stream;
+        if !use_zero_sync {
+            cubecl::future::block_on(client.sync()).map_err(|e| format!("hip sync: {e:?}"))?;
+        }
+
+        let mut guard = api.devices.lock().unwrap();
+        unsafe {
+            ensure_hip_device(api, dev_idx)?;
+            if !guard.contains_key(&dev_idx) {
+                let mut stream: *mut c_void = core::ptr::null_mut();
+                let st = (api.hip_stream_create)(&mut stream, HIP_STREAM_NON_BLOCKING);
+                if st != 0 {
+                    return Err(format!("hipStreamCreateWithFlags failed: {st}"));
+                }
+                let mut handle: *mut c_void = core::ptr::null_mut();
+                let st = (api.blas_create)(&mut handle);
+                if st != 0 {
+                    return Err(format!("hipblasCreate failed: {st}"));
+                }
+                let st = (api.blas_set_stream)(handle, stream);
+                if st != 0 {
+                    return Err(format!("hipblasSetStream failed: {st}"));
+                }
+                let mut ws: *mut c_void = core::ptr::null_mut();
+                if let Some(set_ws) = api.blas_set_workspace {
+                    if (api.hip_malloc)(&mut ws, WORKSPACE_BYTES) == 0 && !ws.is_null() {
+                        let _ = set_ws(handle, ws, WORKSPACE_BYTES);
+                    }
+                }
+                guard.insert(
+                    dev_idx,
+                    DeviceCtx {
+                        handle,
+                        fallback_stream: stream,
+                        active_stream: stream,
+                        _workspace: ws,
+                    },
+                );
+            }
+            let ctx = guard.get_mut(&dev_idx).unwrap();
+            let target_stream = if use_zero_sync {
+                cubecl_stream
+            } else {
+                ctx.fallback_stream
+            };
+            if ctx.active_stream != target_stream {
+                if !ctx.active_stream.is_null() {
+                    let _ = (api.hip_stream_sync)(ctx.active_stream);
+                }
+                let st = (api.blas_set_stream)(ctx.handle, target_stream);
+                if st != 0 {
+                    return Err(format!("hipblasSetStream failed: {st}"));
+                }
+                ctx.active_stream = target_stream;
+            }
+
+            for job in jobs {
+                let (a_ptr, a_mem_t, lda, stride_a) = bufs[job.a_idx];
+                let (b_ptr, b_mem_t, ldb, stride_b) = bufs[job.b_idx];
+                let (c_ptr, _, ldc, stride_c) = bufs[job.c_idx];
+                let trans1 = if b_mem_t ^ job.trans_b {
+                    HIPBLAS_OP_T
+                } else {
+                    HIPBLAS_OP_N
+                };
+                let trans2 = if a_mem_t ^ job.trans_a {
+                    HIPBLAS_OP_T
+                } else {
+                    HIPBLAS_OP_N
+                };
+                let alpha = job.alpha;
+                let beta = job.beta;
+                let st = (api.gemm_strided_batched_ex)(
+                    ctx.handle,
+                    trans1,
+                    trans2,
+                    job.n as c_int,
+                    job.m as c_int,
+                    job.k as c_int,
+                    (&alpha as *const f32).cast(),
+                    b_ptr as *const c_void,
+                    dt_code,
+                    ldb as c_int,
+                    stride_b,
+                    a_ptr as *const c_void,
+                    dt_code,
+                    lda as c_int,
+                    stride_a,
+                    (&beta as *const f32).cast(),
+                    c_ptr,
+                    dt_code,
+                    ldc as c_int,
+                    stride_c,
+                    job.batch as c_int,
+                    HIPBLAS_COMPUTE_32F,
+                    HIPBLAS_GEMM_DEFAULT,
+                );
+                if st != 0 {
+                    return Err(format!("hipblasGemmStridedBatchedEx(batch) failed: {st}"));
+                }
+            }
+
+            if !use_zero_sync {
+                let st_sync = (api.hip_stream_sync)(target_stream);
+                if st_sync != 0 {
+                    return Err(format!("hipStreamSynchronize failed: {st_sync}"));
+                }
+            }
+        }
+        drop(guard);
+        drop(res_guards);
+        drop(prep_tensors);
+        Ok(())
+    }
 }
 
 // ============================================================================
@@ -770,6 +968,26 @@ mod cuda_blas {
         _workspace: u64,
     }
     unsafe impl Send for DeviceCtx {}
+
+    thread_local! {
+        static BOUND_CUDA_CTX: core::cell::Cell<*mut c_void> = const { core::cell::Cell::new(core::ptr::null_mut()) };
+    }
+
+    #[inline]
+    unsafe fn ensure_cuda_ctx(
+        api: &CudaBlasApi,
+        dev_idx: usize,
+        cu_ctx: *mut c_void,
+    ) -> Result<(), String> {
+        if BOUND_CUDA_CTX.with(|c| c.get()) != cu_ctx {
+            let st = unsafe { (api.cu_ctx_set_current)(cu_ctx) };
+            if st != 0 {
+                return Err(format!("cuCtxSetCurrent({dev_idx}) failed: {st}"));
+            }
+            BOUND_CUDA_CTX.with(|c| c.set(cu_ctx));
+        }
+        Ok(())
+    }
 
     struct CudaBlasApi {
         _cu_lib: Library,
@@ -1014,10 +1232,7 @@ mod cuda_blas {
                 );
             }
             let ctx = guard.get_mut(&dev_idx).unwrap();
-            let st = (api.cu_ctx_set_current)(ctx.cu_ctx);
-            if st != 0 {
-                return Err(format!("cuCtxSetCurrent({dev_idx}) failed: {st}"));
-            }
+            ensure_cuda_ctx(api, dev_idx, ctx.cu_ctx)?;
             let target_stream = if use_zero_sync {
                 cubecl_stream
             } else {
@@ -1205,10 +1420,7 @@ mod cuda_blas {
                 );
             }
             let ctx = guard.get_mut(&dev_idx).unwrap();
-            let st = (api.cu_ctx_set_current)(ctx.cu_ctx);
-            if st != 0 {
-                return Err(format!("cuCtxSetCurrent({dev_idx}) failed: {st}"));
-            }
+            ensure_cuda_ctx(api, dev_idx, ctx.cu_ctx)?;
             let target_stream = if use_zero_sync {
                 cubecl_stream
             } else {
@@ -1288,6 +1500,189 @@ mod cuda_blas {
         drop(w_res);
         drop(x_res);
         drop(dy_res);
+        Ok(())
+    }
+
+    /// Executes an ordered batch of 3D strided-batched GEMMs on CubeCL's active CUDA stream
+    /// under ONE mutex lock, cached TLS context, and ZERO host syncs (each shared input tensor
+    /// is resolved via `get_resource` ONCE across the entire batch).
+    pub fn exec_gemm_batch_3d(
+        dev_idx: usize,
+        inputs: &[CubeTensor],
+        outputs: &[CubeTensor],
+        jobs: &[StridedGemmJob],
+    ) -> Result<(), String> {
+        if jobs.is_empty() || outputs.is_empty() {
+            return Ok(());
+        }
+        let api = get_api().ok_or_else(|| "cuBLAS unavailable".to_string())?;
+        let dt = outputs[0].dtype;
+        let dt_code = cuda_dtype(dt).ok_or_else(|| format!("unsupported dtype {:?}", dt))?;
+        let compute_type = if dt == DType::F32 && api.allow_tf32 {
+            CUBLAS_COMPUTE_32F_FAST_TF32
+        } else {
+            CUBLAS_COMPUTE_32F
+        };
+        let client = outputs[0].client.clone();
+
+        let mut prep_tensors: Vec<CubeTensor> = Vec::with_capacity(inputs.len());
+        let mut res_guards = Vec::with_capacity(inputs.len() + outputs.len());
+        let mut bufs: Vec<(*mut c_void, bool, usize, i64)> =
+            Vec::with_capacity(inputs.len() + outputs.len());
+
+        for t in inputs {
+            let dims = t.meta.shape();
+            let (pt, mem_t, ld) = prepare_blas_operand(t.clone(), dims[1], dims[2]);
+            let stride = pt.meta.strides()[0] as i64;
+            let res = client
+                .get_resource::<CudaServer>(pt.handle.clone())
+                .map_err(|e| format!("cuda batch in_res: {e:?}"))?;
+            let ptr = res.resource().ptr as usize as *mut c_void;
+            bufs.push((ptr, mem_t, ld, stride));
+            res_guards.push(res);
+            prep_tensors.push(pt);
+        }
+
+        let mut cubecl_stream: *mut c_void = core::ptr::null_mut();
+        let mut all_same_stream = true;
+        for (i, t) in outputs.iter().enumerate() {
+            let dims = t.meta.shape();
+            let strides = t.meta.strides();
+            let ld = strides[1].max(dims[2]).max(1);
+            let stride = strides[0] as i64;
+            let res = client
+                .get_resource::<CudaServer>(t.handle.clone())
+                .map_err(|e| format!("cuda batch out_res: {e:?}"))?;
+            let s = res.resource().stream;
+            if i == 0 {
+                cubecl_stream = s;
+            } else if s != cubecl_stream {
+                all_same_stream = false;
+            }
+            let ptr = res.resource().ptr as usize as *mut c_void;
+            bufs.push((ptr, false, ld, stride));
+            res_guards.push(res);
+        }
+
+        let use_zero_sync = !native_blas_force_sync() && !cubecl_stream.is_null() && all_same_stream;
+        if !use_zero_sync {
+            cubecl::future::block_on(client.sync()).map_err(|e| format!("cuda sync: {e:?}"))?;
+        }
+
+        let mut guard = api.devices.lock().unwrap();
+        unsafe {
+            if !guard.contains_key(&dev_idx) {
+                let mut cu_ctx: *mut c_void = core::ptr::null_mut();
+                let st = (api.cu_primary_ctx_retain)(&mut cu_ctx, dev_idx as c_int);
+                if st != 0 {
+                    return Err(format!("cuDevicePrimaryCtxRetain({dev_idx}) failed: {st}"));
+                }
+                ensure_cuda_ctx(api, dev_idx, cu_ctx)?;
+                let mut stream: *mut c_void = core::ptr::null_mut();
+                let st = (api.cu_stream_create)(&mut stream, CU_STREAM_NON_BLOCKING);
+                if st != 0 {
+                    return Err(format!("cuStreamCreate failed: {st}"));
+                }
+                let mut handle: *mut c_void = core::ptr::null_mut();
+                let st = (api.blas_create)(&mut handle);
+                if st != 0 {
+                    return Err(format!("cublasCreate_v2 failed: {st}"));
+                }
+                let st = (api.blas_set_stream)(handle, stream);
+                if st != 0 {
+                    return Err(format!("cublasSetStream_v2 failed: {st}"));
+                }
+                let mut ws: u64 = 0;
+                if let Some(set_ws) = api.blas_set_workspace {
+                    if (api.cu_mem_alloc)(&mut ws, WORKSPACE_BYTES) == 0 && ws != 0 {
+                        let _ = set_ws(handle, ws as usize as *mut c_void, WORKSPACE_BYTES);
+                    }
+                }
+                guard.insert(
+                    dev_idx,
+                    DeviceCtx {
+                        cu_ctx,
+                        handle,
+                        fallback_stream: stream,
+                        active_stream: stream,
+                        _workspace: ws,
+                    },
+                );
+            }
+            let ctx = guard.get_mut(&dev_idx).unwrap();
+            ensure_cuda_ctx(api, dev_idx, ctx.cu_ctx)?;
+            let target_stream = if use_zero_sync {
+                cubecl_stream
+            } else {
+                ctx.fallback_stream
+            };
+            if ctx.active_stream != target_stream {
+                if !ctx.active_stream.is_null() {
+                    let _ = (api.cu_stream_sync)(ctx.active_stream);
+                }
+                let st = (api.blas_set_stream)(ctx.handle, target_stream);
+                if st != 0 {
+                    return Err(format!("cublasSetStream_v2 failed: {st}"));
+                }
+                ctx.active_stream = target_stream;
+            }
+
+            for job in jobs {
+                let (a_ptr, a_mem_t, lda, stride_a) = bufs[job.a_idx];
+                let (b_ptr, b_mem_t, ldb, stride_b) = bufs[job.b_idx];
+                let (c_ptr, _, ldc, stride_c) = bufs[job.c_idx];
+                let trans1 = if b_mem_t ^ job.trans_b {
+                    CUBLAS_OP_T
+                } else {
+                    CUBLAS_OP_N
+                };
+                let trans2 = if a_mem_t ^ job.trans_a {
+                    CUBLAS_OP_T
+                } else {
+                    CUBLAS_OP_N
+                };
+                let alpha = job.alpha;
+                let beta = job.beta;
+                let st = (api.gemm_strided_batched_ex)(
+                    ctx.handle,
+                    trans1,
+                    trans2,
+                    job.n as c_int,
+                    job.m as c_int,
+                    job.k as c_int,
+                    (&alpha as *const f32).cast(),
+                    b_ptr as *const c_void,
+                    dt_code,
+                    ldb as c_int,
+                    stride_b,
+                    a_ptr as *const c_void,
+                    dt_code,
+                    lda as c_int,
+                    stride_a,
+                    (&beta as *const f32).cast(),
+                    c_ptr,
+                    dt_code,
+                    ldc as c_int,
+                    stride_c,
+                    job.batch as c_int,
+                    compute_type,
+                    CUBLAS_GEMM_DEFAULT,
+                );
+                if st != 0 {
+                    return Err(format!("cublasGemmStridedBatchedEx(batch) failed: {st}"));
+                }
+            }
+
+            if !use_zero_sync {
+                let st_sync = (api.cu_stream_sync)(target_stream);
+                if st_sync != 0 {
+                    return Err(format!("cuStreamSynchronize failed: {st_sync}"));
+                }
+            }
+        }
+        drop(guard);
+        drop(res_guards);
+        drop(prep_tensors);
         Ok(())
     }
 }
@@ -1782,4 +2177,820 @@ pub fn fast_linear_bwd_2d(
     let dx = dy.clone().matmul(w);
     let dw = dy.transpose().matmul(x);
     (dx, dw)
+}
+
+#[cfg(any(feature = "rocm", feature = "cuda"))]
+fn dispatch_native_gemm_batch_3d(
+    op_name: &'static str,
+    inputs: Vec<BurnTensor<3>>,
+    out_shapes: Vec<[usize; 3]>,
+    return_out_indices: Vec<usize>,
+    jobs: Vec<StridedGemmJob>,
+) -> Option<Vec<BurnTensor<3>>> {
+    if native_blas_mode() != NativeBlasMode::All || !any_native_blas_loaded() || inputs.is_empty() {
+        return None;
+    }
+    let dt = inputs[0].dtype();
+    if !matches!(dt, DType::BF16 | DType::F16 | DType::F32)
+        || inputs.iter().any(|t| t.dtype() != dt)
+    {
+        return None;
+    }
+    if jobs.iter().any(|j| j.batch == 0 || j.m == 0 || j.k == 0 || j.n == 0) {
+        return None;
+    }
+
+    let mut fts = Vec::with_capacity(inputs.len());
+    for t in inputs {
+        fts.push(t.try_into_primitive::<Cube>().ok()?);
+    }
+    let client = fts[0].client.clone();
+    let stream = StreamId::current();
+    let in_irs: Vec<TensorIr> = fts.into_iter().map(|ft| ft.into_ir()).collect();
+    let mut out_irs = Vec::with_capacity(return_out_indices.len());
+    let mut out_ids = Vec::with_capacity(return_out_indices.len());
+    for &idx in &return_out_indices {
+        let ir = TensorIr::uninit(client.create_empty_handle(), Shape::new(out_shapes[idx]), dt);
+        out_ids.push(ir.id);
+        out_irs.push(ir);
+    }
+
+    let op_ir = OperationIr::Custom(CustomOpIr::new(op_name, &in_irs, &out_irs));
+    let outputs = client.register(
+        stream,
+        op_ir,
+        OperationFn(move |handles: &mut CubeHandleContainer| {
+            let in_c: Vec<CubeTensor> = in_irs
+                .iter()
+                .map(|ir| handles.get_float_tensor::<CubeBackend>(ir))
+                .collect();
+            let c_client = in_c[0].client.clone();
+            let c_dev = in_c[0].device.clone();
+            let mut out_c: Vec<CubeTensor> = out_shapes
+                .iter()
+                .map(|&sh| empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new(sh), dt))
+                .collect();
+
+            let res = match &c_dev {
+                #[cfg(feature = "rocm")]
+                cubecl::Device::Hip(amd) => {
+                    hip_blas::exec_gemm_batch_3d(amd.index, &in_c, &out_c, &jobs)
+                }
+                #[cfg(feature = "cuda")]
+                cubecl::Device::Cuda(cu) => {
+                    cuda_blas::exec_gemm_batch_3d(cu.index, &in_c, &out_c, &jobs)
+                }
+                _ => Err("not a native BLAS device".to_string()),
+            };
+
+            if let Err(err) = res {
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!("[native_blas] batch fallback to CubeCL matmul: {err}");
+                }
+                let n_in = in_c.len();
+                let mut slots: Vec<CubeTensor> = Vec::with_capacity(n_in + out_c.len());
+                slots.extend(in_c.iter().cloned());
+                slots.extend(out_c.iter().cloned());
+                for job in &jobs {
+                    let a = if job.trans_a {
+                        CubeBackend::float_swap_dims(slots[job.a_idx].clone(), 1, 2)
+                    } else {
+                        slots[job.a_idx].clone()
+                    };
+                    let b = if job.trans_b {
+                        CubeBackend::float_swap_dims(slots[job.b_idx].clone(), 1, 2)
+                    } else {
+                        slots[job.b_idx].clone()
+                    };
+                    let mut prod = burn_cubecl::kernel::matmul::matmul(
+                        a,
+                        b,
+                        None,
+                        burn_cubecl::kernel::matmul::MatmulStrategy::default(),
+                        dt,
+                    )
+                    .expect("CubeCL batch matmul fallback");
+                    if (job.alpha - 1.0).abs() > 1e-6 {
+                        prod = CubeBackend::float_mul_scalar(prod, job.alpha.into());
+                    }
+                    if job.beta != 0.0 {
+                        let prev = if (job.beta - 1.0).abs() > 1e-6 {
+                            CubeBackend::float_mul_scalar(slots[job.c_idx].clone(), job.beta.into())
+                        } else {
+                            slots[job.c_idx].clone()
+                        };
+                        prod = CubeBackend::float_add(prev, prod);
+                    }
+                    slots[job.c_idx] = prod;
+                }
+                out_c = slots.split_off(n_in);
+            }
+
+            let mut out_opts: Vec<Option<CubeTensor>> = out_c.into_iter().map(Some).collect();
+            for (ret_pos, &slot_idx) in return_out_indices.iter().enumerate() {
+                let tensor = out_opts[slot_idx].take().expect("unique return slot");
+                handles.register_float_tensor::<CubeBackend>(&out_ids[ret_pos], tensor);
+            }
+            Ok(())
+        }),
+    );
+
+    Some(
+        outputs
+            .into_iter()
+            .map(|ft| BurnTensor::<3>::from_primitive::<Cube>(ft))
+            .collect(),
+    )
+}
+
+/// Batched `(a0 @ b^T, a1 @ b^T)` (or `b` untransposed) in ONE `CustomOpIr` + ONE BLAS lock.
+#[inline]
+pub fn fast_matmul_3d_pair_shared_b(
+    a0: BurnTensor<3>,
+    a1: BurnTensor<3>,
+    b: BurnTensor<3>,
+    trans_b: bool,
+) -> (BurnTensor<3>, BurnTensor<3>) {
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
+    {
+        let [ba0, m0, k0] = a0.dims();
+        let [ba1, m1, k1] = a1.dims();
+        let [bb, br, bc] = b.dims();
+        let (bk, n) = if trans_b { (bc, br) } else { (br, bc) };
+        if ba0 == bb && ba1 == bb && k0 == bk && k1 == bk {
+            let jobs = vec![
+                StridedGemmJob {
+                    a_idx: 0,
+                    b_idx: 2,
+                    c_idx: 3,
+                    trans_a: false,
+                    trans_b,
+                    batch: bb,
+                    m: m0,
+                    k: k0,
+                    n,
+                    alpha: 1.0,
+                    beta: 0.0,
+                },
+                StridedGemmJob {
+                    a_idx: 1,
+                    b_idx: 2,
+                    c_idx: 4,
+                    trans_a: false,
+                    trans_b,
+                    batch: bb,
+                    m: m1,
+                    k: k1,
+                    n,
+                    alpha: 1.0,
+                    beta: 0.0,
+                },
+            ];
+            if let Some(mut out) = dispatch_native_gemm_batch_3d(
+                "cg_native_gemm3d_pair_sb",
+                vec![a0.clone(), a1.clone(), b.clone()],
+                vec![[bb, m0, n], [bb, m1, n]],
+                vec![0, 1],
+                jobs,
+            ) {
+                let o1 = out.pop().unwrap();
+                let o0 = out.pop().unwrap();
+                return (o0, o1);
+            }
+        }
+    }
+    let bt = if trans_b { b.swap_dims(1, 2) } else { b };
+    (a0.matmul(bt.clone()), a1.matmul(bt))
+}
+
+/// Batched `(a @ b0, a @ b1)` in ONE `CustomOpIr` + ONE BLAS lock.
+#[inline]
+pub fn fast_matmul_3d_pair_shared_a(
+    a: BurnTensor<3>,
+    b0: BurnTensor<3>,
+    b1: BurnTensor<3>,
+) -> (BurnTensor<3>, BurnTensor<3>) {
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
+    {
+        let [ba, m, k] = a.dims();
+        let [bb0, bk0, n0] = b0.dims();
+        let [bb1, bk1, n1] = b1.dims();
+        if ba == bb0 && ba == bb1 && k == bk0 && k == bk1 {
+            let jobs = vec![
+                StridedGemmJob {
+                    a_idx: 0,
+                    b_idx: 1,
+                    c_idx: 3,
+                    trans_a: false,
+                    trans_b: false,
+                    batch: ba,
+                    m,
+                    k,
+                    n: n0,
+                    alpha: 1.0,
+                    beta: 0.0,
+                },
+                StridedGemmJob {
+                    a_idx: 0,
+                    b_idx: 2,
+                    c_idx: 4,
+                    trans_a: false,
+                    trans_b: false,
+                    batch: ba,
+                    m,
+                    k,
+                    n: n1,
+                    alpha: 1.0,
+                    beta: 0.0,
+                },
+            ];
+            if let Some(mut out) = dispatch_native_gemm_batch_3d(
+                "cg_native_gemm3d_pair_sa",
+                vec![a.clone(), b0.clone(), b1.clone()],
+                vec![[ba, m, n0], [ba, m, n1]],
+                vec![0, 1],
+                jobs,
+            ) {
+                let o1 = out.pop().unwrap();
+                let o0 = out.pop().unwrap();
+                return (o0, o1);
+            }
+        }
+    }
+    (a.clone().matmul(b0), a.matmul(b1))
+}
+
+/// Fused `a0 @ b0 + a1 @ b1` directly via BLAS `beta = 1.0` (0 intermediate buffer, 0 `.add()` kernel!).
+#[inline]
+pub fn fast_matmul_3d_sum2(
+    a0: BurnTensor<3>,
+    b0: BurnTensor<3>,
+    a1: BurnTensor<3>,
+    b1: BurnTensor<3>,
+) -> BurnTensor<3> {
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
+    {
+        let [ba0, m0, k0] = a0.dims();
+        let [bb0, bk0, n0] = b0.dims();
+        let [ba1, m1, k1] = a1.dims();
+        let [bb1, bk1, n1] = b1.dims();
+        if ba0 == bb0 && ba0 == ba1 && ba0 == bb1 && k0 == bk0 && k1 == bk1 && m0 == m1 && n0 == n1
+        {
+            let jobs = vec![
+                StridedGemmJob {
+                    a_idx: 0,
+                    b_idx: 1,
+                    c_idx: 4,
+                    trans_a: false,
+                    trans_b: false,
+                    batch: ba0,
+                    m: m0,
+                    k: k0,
+                    n: n0,
+                    alpha: 1.0,
+                    beta: 0.0,
+                },
+                StridedGemmJob {
+                    a_idx: 2,
+                    b_idx: 3,
+                    c_idx: 4,
+                    trans_a: false,
+                    trans_b: false,
+                    batch: ba0,
+                    m: m1,
+                    k: k1,
+                    n: n1,
+                    alpha: 1.0,
+                    beta: 1.0,
+                },
+            ];
+            if let Some(mut out) = dispatch_native_gemm_batch_3d(
+                "cg_native_gemm3d_sum2",
+                vec![a0.clone(), b0.clone(), a1.clone(), b1.clone()],
+                vec![[ba0, m0, n0]],
+                vec![0],
+                jobs,
+            ) {
+                return out.pop().unwrap();
+            }
+        }
+    }
+    a0.matmul(b0).add(a1.matmul(b1))
+}
+
+/// Batched DeltaNet output backward: 4 GEMMs in ONE `CustomOpIr` sharing `d_o` (`0` `.swap_dims` ops!).
+/// Returns `(d_qs = d_o @ h^T, d_qk_causal = d_o @ u_adj^T, d_h = q_s^T @ d_o, d_u_adj = qk_c^T @ d_o)`.
+#[inline]
+pub fn fast_matmul_3d_dn_out_bwd(
+    d_o: BurnTensor<3>,
+    h_hist: BurnTensor<3>,
+    u_adj: BurnTensor<3>,
+    q_scaled: BurnTensor<3>,
+    qk_causal: BurnTensor<3>,
+) -> (BurnTensor<3>, BurnTensor<3>, BurnTensor<3>, BurnTensor<3>) {
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
+    {
+        let [b, cs, hd] = d_o.dims();
+        let jobs = vec![
+            // 0: d_qs [b, cs, hd] = d_o [b, cs, hd] @ h_hist^T [b, hd, hd]
+            StridedGemmJob {
+                a_idx: 0,
+                b_idx: 1,
+                c_idx: 5,
+                trans_a: false,
+                trans_b: true,
+                batch: b,
+                m: cs,
+                k: hd,
+                n: hd,
+                alpha: 1.0,
+                beta: 0.0,
+            },
+            // 1: d_qk_causal [b, cs, cs] = d_o [b, cs, hd] @ u_adj^T [b, hd, cs]
+            StridedGemmJob {
+                a_idx: 0,
+                b_idx: 2,
+                c_idx: 6,
+                trans_a: false,
+                trans_b: true,
+                batch: b,
+                m: cs,
+                k: hd,
+                n: cs,
+                alpha: 1.0,
+                beta: 0.0,
+            },
+            // 2: d_h_from_o [b, hd, hd] = q_scaled^T [b, hd, cs] @ d_o [b, cs, hd]
+            StridedGemmJob {
+                a_idx: 3,
+                b_idx: 0,
+                c_idx: 7,
+                trans_a: true,
+                trans_b: false,
+                batch: b,
+                m: hd,
+                k: cs,
+                n: hd,
+                alpha: 1.0,
+                beta: 0.0,
+            },
+            // 3: d_u_adj_from_o [b, cs, hd] = qk_causal^T [b, cs, cs] @ d_o [b, cs, hd]
+            StridedGemmJob {
+                a_idx: 4,
+                b_idx: 0,
+                c_idx: 8,
+                trans_a: true,
+                trans_b: false,
+                batch: b,
+                m: cs,
+                k: cs,
+                n: hd,
+                alpha: 1.0,
+                beta: 0.0,
+            },
+        ];
+        if let Some(mut out) = dispatch_native_gemm_batch_3d(
+            "cg_native_dn_out_bwd4",
+            vec![
+                d_o.clone(),
+                h_hist.clone(),
+                u_adj.clone(),
+                q_scaled.clone(),
+                qk_causal.clone(),
+            ],
+            vec![[b, cs, hd], [b, cs, cs], [b, hd, hd], [b, cs, hd]],
+            vec![0, 1, 2, 3],
+            jobs,
+        ) {
+            let o3 = out.pop().unwrap();
+            let o2 = out.pop().unwrap();
+            let o1 = out.pop().unwrap();
+            let o0 = out.pop().unwrap();
+            return (o0, o1, o2, o3);
+        }
+    }
+    let d_qs = d_o.clone().matmul(h_hist.swap_dims(1, 2));
+    let d_qk_causal = d_o.clone().matmul(u_adj.swap_dims(1, 2));
+    let d_h_from_o = q_scaled.swap_dims(1, 2).matmul(d_o.clone());
+    let d_u_adj_from_o = qk_causal.swap_dims(1, 2).matmul(d_o);
+    (d_qs, d_qk_causal, d_h_from_o, d_u_adj_from_o)
+}
+
+/// Batched DeltaNet recurrence backward: `(d_w = -(d_u_adj @ h_hist^T), d_kde = u_adj @ d_h_next^T)`
+/// in ONE `CustomOpIr` using BLAS `alpha = -1.0` (0 `.neg()` kernel!).
+#[inline]
+pub fn fast_matmul_3d_dn_rec_bwd(
+    d_u_adj: BurnTensor<3>,
+    h_hist: BurnTensor<3>,
+    u_adj: BurnTensor<3>,
+    d_h_next_hist: BurnTensor<3>,
+) -> (BurnTensor<3>, BurnTensor<3>) {
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
+    {
+        let [b, cs, hd] = d_u_adj.dims();
+        let jobs = vec![
+            StridedGemmJob {
+                a_idx: 0,
+                b_idx: 1,
+                c_idx: 4,
+                trans_a: false,
+                trans_b: true,
+                batch: b,
+                m: cs,
+                k: hd,
+                n: hd,
+                alpha: -1.0,
+                beta: 0.0,
+            },
+            StridedGemmJob {
+                a_idx: 2,
+                b_idx: 3,
+                c_idx: 5,
+                trans_a: false,
+                trans_b: true,
+                batch: b,
+                m: cs,
+                k: hd,
+                n: hd,
+                alpha: 1.0,
+                beta: 0.0,
+            },
+        ];
+        if let Some(mut out) = dispatch_native_gemm_batch_3d(
+            "cg_native_dn_rec_bwd2",
+            vec![
+                d_u_adj.clone(),
+                h_hist.clone(),
+                u_adj.clone(),
+                d_h_next_hist.clone(),
+            ],
+            vec![[b, cs, hd], [b, cs, hd]],
+            vec![0, 1],
+            jobs,
+        ) {
+            let o1 = out.pop().unwrap();
+            let o0 = out.pop().unwrap();
+            return (o0, o1);
+        }
+    }
+    let d_w = d_u_adj.matmul(h_hist.swap_dims(1, 2)).neg();
+    let d_kde = u_adj.matmul(d_h_next_hist.swap_dims(1, 2));
+    (d_w, d_kde)
+}
+
+/// Batched 6-GEMM DeltaNet WY inverse backward in ONE `CustomOpIr` (0 `.add()`, 0 intermediate IR handles!):
+/// computes `(d_kb_scaled = inv^T @ d_w, d_vb_scaled = inv^T @ d_u, d_l_pos = inv^T @ (d_w@kb_s^T + d_u@vb_s^T) @ inv^T)`.
+#[inline]
+pub fn fast_matmul_3d_dn_wy_bwd(
+    d_w: BurnTensor<3>,
+    d_u: BurnTensor<3>,
+    kb_scaled: BurnTensor<3>,
+    vb_scaled: BurnTensor<3>,
+    inv: BurnTensor<3>,
+) -> (BurnTensor<3>, BurnTensor<3>, BurnTensor<3>) {
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
+    {
+        let [b, cs, hd] = d_w.dims();
+        // Inputs:  0=d_w, 1=d_u, 2=kb_scaled, 3=vb_scaled, 4=inv
+        // Outputs: 5=d_inv (scratch), 6=d_kb_scaled, 7=d_vb_scaled, 8=tmp (scratch), 9=d_l_pos
+        let jobs = vec![
+            // d_inv = d_w @ kb_scaled^T
+            StridedGemmJob {
+                a_idx: 0,
+                b_idx: 2,
+                c_idx: 5,
+                trans_a: false,
+                trans_b: true,
+                batch: b,
+                m: cs,
+                k: hd,
+                n: cs,
+                alpha: 1.0,
+                beta: 0.0,
+            },
+            // d_inv += d_u @ vb_scaled^T (beta=1.0 -> zero `.add()` kernel!)
+            StridedGemmJob {
+                a_idx: 1,
+                b_idx: 3,
+                c_idx: 5,
+                trans_a: false,
+                trans_b: true,
+                batch: b,
+                m: cs,
+                k: hd,
+                n: cs,
+                alpha: 1.0,
+                beta: 1.0,
+            },
+            // d_kb_scaled = inv^T @ d_w
+            StridedGemmJob {
+                a_idx: 4,
+                b_idx: 0,
+                c_idx: 6,
+                trans_a: true,
+                trans_b: false,
+                batch: b,
+                m: cs,
+                k: cs,
+                n: hd,
+                alpha: 1.0,
+                beta: 0.0,
+            },
+            // d_vb_scaled = inv^T @ d_u
+            StridedGemmJob {
+                a_idx: 4,
+                b_idx: 1,
+                c_idx: 7,
+                trans_a: true,
+                trans_b: false,
+                batch: b,
+                m: cs,
+                k: cs,
+                n: hd,
+                alpha: 1.0,
+                beta: 0.0,
+            },
+            // tmp = inv^T @ d_inv
+            StridedGemmJob {
+                a_idx: 4,
+                b_idx: 5,
+                c_idx: 8,
+                trans_a: true,
+                trans_b: false,
+                batch: b,
+                m: cs,
+                k: cs,
+                n: cs,
+                alpha: 1.0,
+                beta: 0.0,
+            },
+            // d_l_pos = tmp @ inv^T
+            StridedGemmJob {
+                a_idx: 8,
+                b_idx: 4,
+                c_idx: 9,
+                trans_a: false,
+                trans_b: true,
+                batch: b,
+                m: cs,
+                k: cs,
+                n: cs,
+                alpha: 1.0,
+                beta: 0.0,
+            },
+        ];
+        if let Some(mut out) = dispatch_native_gemm_batch_3d(
+            "cg_native_dn_wy_bwd6",
+            vec![
+                d_w.clone(),
+                d_u.clone(),
+                kb_scaled.clone(),
+                vb_scaled.clone(),
+                inv.clone(),
+            ],
+            vec![
+                [b, cs, cs], // 0 -> slot 5 (scratch d_inv)
+                [b, cs, hd], // 1 -> slot 6 (d_kb_scaled)
+                [b, cs, hd], // 2 -> slot 7 (d_vb_scaled)
+                [b, cs, cs], // 3 -> slot 8 (scratch tmp)
+                [b, cs, cs], // 4 -> slot 9 (d_l_pos)
+            ],
+            vec![1, 2, 4],
+            jobs,
+        ) {
+            let d_l_pos = out.pop().unwrap();
+            let d_vb_scaled = out.pop().unwrap();
+            let d_kb_scaled = out.pop().unwrap();
+            return (d_kb_scaled, d_vb_scaled, d_l_pos);
+        }
+    }
+    let d_inv = d_w
+        .clone()
+        .matmul(kb_scaled.swap_dims(1, 2))
+        .add(d_u.clone().matmul(vb_scaled.swap_dims(1, 2)));
+    let inv_t = inv.swap_dims(1, 2);
+    let d_kb_scaled = inv_t.clone().matmul(d_w);
+    let d_vb_scaled = inv_t.clone().matmul(d_u);
+    let d_l_pos = inv_t.clone().matmul(d_inv).matmul(inv_t);
+    (d_kb_scaled, d_vb_scaled, d_l_pos)
+}
+
+/// Batched 3-GEMM DeltaNet final Q/K backward in ONE `CustomOpIr`:
+/// `(dq_from_qk = d_qk_raw @ kb, dk_from_kk = d_kk_sym @ kb, dk_from_qk = d_qk_raw^T @ qb)`.
+#[inline]
+pub fn fast_matmul_3d_dn_final_bwd(
+    d_qk_raw: BurnTensor<3>,
+    d_kk_sym: BurnTensor<3>,
+    kb_c: BurnTensor<3>,
+    qb_c: BurnTensor<3>,
+) -> (BurnTensor<3>, BurnTensor<3>, BurnTensor<3>) {
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
+    {
+        let [b, cs, hd] = kb_c.dims();
+        let jobs = vec![
+            StridedGemmJob {
+                a_idx: 0,
+                b_idx: 2,
+                c_idx: 4,
+                trans_a: false,
+                trans_b: false,
+                batch: b,
+                m: cs,
+                k: cs,
+                n: hd,
+                alpha: 1.0,
+                beta: 0.0,
+            },
+            StridedGemmJob {
+                a_idx: 1,
+                b_idx: 2,
+                c_idx: 5,
+                trans_a: false,
+                trans_b: false,
+                batch: b,
+                m: cs,
+                k: cs,
+                n: hd,
+                alpha: 1.0,
+                beta: 0.0,
+            },
+            StridedGemmJob {
+                a_idx: 0,
+                b_idx: 3,
+                c_idx: 6,
+                trans_a: true,
+                trans_b: false,
+                batch: b,
+                m: cs,
+                k: cs,
+                n: hd,
+                alpha: 1.0,
+                beta: 0.0,
+            },
+        ];
+        if let Some(mut out) = dispatch_native_gemm_batch_3d(
+            "cg_native_dn_final_bwd3",
+            vec![
+                d_qk_raw.clone(),
+                d_kk_sym.clone(),
+                kb_c.clone(),
+                qb_c.clone(),
+            ],
+            vec![[b, cs, hd], [b, cs, hd], [b, cs, hd]],
+            vec![0, 1, 2],
+            jobs,
+        ) {
+            let dk_from_qk = out.pop().unwrap();
+            let dk_from_kk = out.pop().unwrap();
+            let dq_from_qk = out.pop().unwrap();
+            return (dq_from_qk, dk_from_kk, dk_from_qk);
+        }
+    }
+    let dq_from_qk = d_qk_raw.clone().matmul(kb_c.clone());
+    let dk_from_kk = d_kk_sym.matmul(kb_c);
+    let dk_from_qk = d_qk_raw.swap_dims(1, 2).matmul(qb_c);
+    (dq_from_qk, dk_from_kk, dk_from_qk)
+}
+
+/// Batched `(a0 @ b0^T, a1 @ b1^T)` in ONE `CustomOpIr` (FlashAttention backward `S` + `dP`).
+#[inline]
+pub fn fast_matmul_3d_pair_nt(
+    a0: BurnTensor<3>,
+    b0: BurnTensor<3>,
+    a1: BurnTensor<3>,
+    b1: BurnTensor<3>,
+) -> (BurnTensor<3>, BurnTensor<3>) {
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
+    {
+        let [ba0, m0, k0] = a0.dims();
+        let [bb0, n0, bk0] = b0.dims();
+        let [ba1, m1, k1] = a1.dims();
+        let [bb1, n1, bk1] = b1.dims();
+        if ba0 == bb0 && ba0 == ba1 && ba0 == bb1 && k0 == bk0 && k1 == bk1 {
+            let jobs = vec![
+                StridedGemmJob {
+                    a_idx: 0,
+                    b_idx: 1,
+                    c_idx: 4,
+                    trans_a: false,
+                    trans_b: true,
+                    batch: ba0,
+                    m: m0,
+                    k: k0,
+                    n: n0,
+                    alpha: 1.0,
+                    beta: 0.0,
+                },
+                StridedGemmJob {
+                    a_idx: 2,
+                    b_idx: 3,
+                    c_idx: 5,
+                    trans_a: false,
+                    trans_b: true,
+                    batch: ba0,
+                    m: m1,
+                    k: k1,
+                    n: n1,
+                    alpha: 1.0,
+                    beta: 0.0,
+                },
+            ];
+            if let Some(mut out) = dispatch_native_gemm_batch_3d(
+                "cg_native_gemm3d_pair_nt",
+                vec![a0.clone(), b0.clone(), a1.clone(), b1.clone()],
+                vec![[ba0, m0, n0], [ba0, m1, n1]],
+                vec![0, 1],
+                jobs,
+            ) {
+                let o1 = out.pop().unwrap();
+                let o0 = out.pop().unwrap();
+                return (o0, o1);
+            }
+        }
+    }
+    (a0.matmul(b0.swap_dims(1, 2)), a1.matmul(b1.swap_dims(1, 2)))
+}
+
+/// Batched 3-GEMM FlashAttention backward `(dQ = dS @ K, dK = dS^T @ Q, dV = P^T @ dO)` in ONE `CustomOpIr`.
+#[inline]
+pub fn fast_matmul_3d_attn_bwd_dqkv(
+    ds_g: BurnTensor<3>,
+    p_g: BurnTensor<3>,
+    k_pref: BurnTensor<3>,
+    q_tile_g: BurnTensor<3>,
+    do_tile_g: BurnTensor<3>,
+) -> (BurnTensor<3>, BurnTensor<3>, BurnTensor<3>) {
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
+    {
+        let [b, gn, end] = ds_g.dims();
+        let hd = k_pref.dims()[2];
+        let jobs = vec![
+            // dQ [b, gn, hd] = dS [b, gn, end] @ K [b, end, hd]
+            StridedGemmJob {
+                a_idx: 0,
+                b_idx: 2,
+                c_idx: 5,
+                trans_a: false,
+                trans_b: false,
+                batch: b,
+                m: gn,
+                k: end,
+                n: hd,
+                alpha: 1.0,
+                beta: 0.0,
+            },
+            // dK [b, end, hd] = dS^T [b, end, gn] @ Q [b, gn, hd]
+            StridedGemmJob {
+                a_idx: 0,
+                b_idx: 3,
+                c_idx: 6,
+                trans_a: true,
+                trans_b: false,
+                batch: b,
+                m: end,
+                k: gn,
+                n: hd,
+                alpha: 1.0,
+                beta: 0.0,
+            },
+            // dV [b, end, hd] = P^T [b, end, gn] @ dO [b, gn, hd]
+            StridedGemmJob {
+                a_idx: 1,
+                b_idx: 4,
+                c_idx: 7,
+                trans_a: true,
+                trans_b: false,
+                batch: b,
+                m: end,
+                k: gn,
+                n: hd,
+                alpha: 1.0,
+                beta: 0.0,
+            },
+        ];
+        if let Some(mut out) = dispatch_native_gemm_batch_3d(
+            "cg_native_attn_bwd_dqkv3",
+            vec![
+                ds_g.clone(),
+                p_g.clone(),
+                k_pref.clone(),
+                q_tile_g.clone(),
+                do_tile_g.clone(),
+            ],
+            vec![[b, gn, hd], [b, end, hd], [b, end, hd]],
+            vec![0, 1, 2],
+            jobs,
+        ) {
+            let dv = out.pop().unwrap();
+            let dk = out.pop().unwrap();
+            let dq = out.pop().unwrap();
+            return (dq, dk, dv);
+        }
+    }
+    let dq = ds_g.clone().matmul(k_pref);
+    let dk = ds_g.swap_dims(1, 2).matmul(q_tile_g);
+    let dv = p_g.swap_dims(1, 2).matmul(do_tile_g);
+    (dq, dk, dv)
 }

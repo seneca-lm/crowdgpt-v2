@@ -393,9 +393,11 @@ function Invoke-TrackedProcess {
                     $sp = ("$sample").Split(",")
                     if ($sp.Count -ge 3) {
                         $m = 0.0; $t = 0.0; $pw = 0.0
-                        if ([double]::TryParse(("$($sp[0])").Trim(), [System.Globalization.CultureInfo]::InvariantCulture, [ref]$m) -and [int][Math]::Round($m) -gt $peakMem) { $peakMem = [int][Math]::Round($m) }
-                        if ([double]::TryParse(("$($sp[1])").Trim(), [System.Globalization.CultureInfo]::InvariantCulture, [ref]$t) -and [int][Math]::Round($t) -gt $peakTemp) { $peakTemp = [int][Math]::Round($t) }
-                        if ([double]::TryParse(("$($sp[2])").Trim(), [System.Globalization.CultureInfo]::InvariantCulture, [ref]$pw) -and $pw -gt $peakPwr) { $peakPwr = $pw }
+                        $numStyle = [System.Globalization.NumberStyles]::Float
+                        $invCult  = [System.Globalization.CultureInfo]::InvariantCulture
+                        if ([double]::TryParse(("$($sp[0])").Trim(), $numStyle, $invCult, [ref]$m) -and [int][Math]::Round($m) -gt $peakMem) { $peakMem = [int][Math]::Round($m) }
+                        if ([double]::TryParse(("$($sp[1])").Trim(), $numStyle, $invCult, [ref]$t) -and [int][Math]::Round($t) -gt $peakTemp) { $peakTemp = [int][Math]::Round($t) }
+                        if ([double]::TryParse(("$($sp[2])").Trim(), $numStyle, $invCult, [ref]$pw) -and $pw -gt $peakPwr) { $peakPwr = $pw }
                     }
                 }
             } catch {}

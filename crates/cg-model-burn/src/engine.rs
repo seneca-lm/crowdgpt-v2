@@ -2235,9 +2235,9 @@ impl BurnComputeEngine {
         let main_denom = (batch * seq_len) as f32;
         let main_post_scale = loss_scale / (main_denom * kernel_scale);
         let direct_wte_f32 = self.grad_dtype == DType::F32;
-        // Batch 4 WTE chunks per FP32 accumulation on >=16 GiB GPUs (cuts 402 MiB FP32 WTE
-        // read+write traffic 4x: -9.7 GiB/step at ce_chunk=512; 8-12 GB stays at 1 = zero extra VRAM!).
-        let wte_batch_cap = if direct_wte_f32 && self.budget.vram_limit_bytes >= 16 * 1024 * 1024 * 1024 {
+        // Batch 4 WTE chunks per FP32 accumulation on >=14 GiB GPUs (16 GB cards have ~15.39 GiB budget;
+        // cuts 402 MiB FP32 WTE read+write traffic 4x: -9.7 GiB/step! 8-12 GB stays at 1 = zero extra VRAM!).
+        let wte_batch_cap = if direct_wte_f32 && self.budget.vram_limit_bytes >= 14 * 1024 * 1024 * 1024 {
             4usize
         } else {
             1usize

@@ -61,11 +61,23 @@ impl VramBudgetPlanner {
         //   (effective_layers + 4) * B * T * D * elem_bytes
         // - Single-block backward workspace + chunked CE logits ([ce_chunk, vocab] * 4B)
         let mut micro_batch = requested_batch.max(1);
-        // For large vocabularies (e.g. Crowd-v1.7 V=65,536), `ce_chunk_tokens = 512` makes the
-        // `[512, 65536] * 2B = 64 MiB` logits tile fit cleanly inside R9700 Infinity Cache (64 MiB)
-        // and RTX 4090/5090 L2 cache (72-96 MiB), beating 2048 while saving 201 MiB VRAM on ALL GPUs!
-        let mut ce_chunk_tokens = if spec.vocab_size >= 32768 {
-            512
+        // For large vocabularies (e.g. Crowd-v1.7 V=65,536):
+        // - >=14 GiB GPUs (RTX 4080/5080 16GB, RTX 4090/5090, R9700): `ce_chunk_tokens = 1024`
+        //   halves the 201 MiB `embed_tokens` weight re-reads across LM+MTP heads for only +128 MiB VRAM!
+        // - 8-12 GiB GPUs stay at `512` to preserve strict VRAM headroom.
+        // Optional `CG_CE_CHUNK` env override lets benchmarks test 512/1024/2048 directly.
+        let mut ce_chunk_tokens = if let Some(ov) = std::env::var("CG_CE_CHUNK")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&v| v >= 128)
+        {
+            ov
+        } else if spec.vocab_size >= 32768 {
+            if vram_limit_bytes >= 14 * 1024 * 1024 * 1024 {
+                1024
+            } else {
+                512
+            }
         } else if vram_limit_bytes >= 20 * 1024 * 1024 * 1024 {
             spec.chunked_ce_tokens.max(2048).min(4096)
         } else {

@@ -919,9 +919,15 @@ mod imp {
             );
         }
         let ctx = guard.get_mut(&dev_idx).unwrap();
-        let st = (api.cu_ctx_set_current)(ctx.cu_ctx);
-        if st != 0 {
-            return Err(format!("cuCtxSetCurrent({dev_idx}) failed: {st}"));
+        thread_local! {
+            static BOUND_CUDNN_CTX: core::cell::Cell<*mut c_void> = const { core::cell::Cell::new(core::ptr::null_mut()) };
+        }
+        if BOUND_CUDNN_CTX.with(|c| c.get()) != ctx.cu_ctx {
+            let st = (api.cu_ctx_set_current)(ctx.cu_ctx);
+            if st != 0 {
+                return Err(format!("cuCtxSetCurrent({dev_idx}) failed: {st}"));
+            }
+            BOUND_CUDNN_CTX.with(|c| c.set(ctx.cu_ctx));
         }
         Ok(ctx)
     }

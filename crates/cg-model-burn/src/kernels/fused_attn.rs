@@ -14,7 +14,9 @@
 //!   sentinel (WGSL/Vulkan safe), and FP16 underflow-proof `ds_scale` for `dS` GEMMs.
 
 use crate::kernels::cudnn_sdpa::{try_cudnn_sdpa_bwd, try_cudnn_sdpa_fwd};
-use crate::kernels::native_blas::fast_matmul_3d;
+use crate::kernels::native_blas::{
+    fast_matmul_3d, fast_matmul_3d_attn_bwd_dqkv, fast_matmul_3d_pair_nt,
+};
 use burn::tensor::{DType, Shape, Tensor as BurnTensor, activation::softmax};
 use burn_backend::cubecl::dtype_to_storage_type;
 use burn_cubecl::{
@@ -1066,9 +1068,13 @@ pub fn fused_flash_attn_bwd(
             d_all.clone().narrow(1, start, n)
         };
 
-        // 2 Grouped Tensor-Core GEMMs: S = Q@K^T and dP = dO@V^T (no KV repeat!)
-        let scores_g = fast_matmul_3d(q_tile_g.clone(), k_pref.clone().swap_dims(1, 2));
-        let dp_g = fast_matmul_3d(do_tile_g.clone(), v_pref.swap_dims(1, 2));
+        // 2 Grouped Tensor-Core GEMMs in ONE op: S = Q@K^T and dP = dO@V^T (no KV repeat!)
+        let (scores_g, dp_g) = fast_matmul_3d_pair_nt(
+            q_tile_g.clone(),
+            k_pref.clone(),
+            do_tile_g.clone(),
+            v_pref,
+        );
         let scores = if group_size == 1 {
             scores_g
         } else {
@@ -1105,8 +1111,10 @@ pub fn fused_flash_attn_bwd(
             p_c.reshape([b_nk, group_size * n, end])
         };
 
-        // 3 Grouped Tensor-Core GEMMs: dQ, GQA-folded dK_prefix, GQA-folded dV_prefix
-        let dq_tile_g = cast_to(fast_matmul_3d(ds_g.clone(), k_pref), DType::F32);
+        // 3 Grouped Tensor-Core GEMMs in ONE op: dQ, GQA-folded dK_prefix, GQA-folded dV_prefix
+        let (dq_tile_g_c, dk_pref_c, dv_pref_c) =
+            fast_matmul_3d_attn_bwd_dqkv(ds_g, p_g, k_pref, q_tile_g, do_tile_g);
+        let dq_tile_g = cast_to(dq_tile_g_c, DType::F32);
         let dq_tile = if group_size == 1 {
             dq_tile_g
         } else {
@@ -1114,8 +1122,8 @@ pub fn fused_flash_attn_bwd(
         };
         dq_tiles.push(dq_tile);
 
-        let dk_pref = cast_to(fast_matmul_3d(ds_g.swap_dims(1, 2), q_tile_g), DType::F32);
-        let dv_pref = cast_to(fast_matmul_3d(p_g.swap_dims(1, 2), do_tile_g), DType::F32);
+        let dk_pref = cast_to(dk_pref_c, DType::F32);
+        let dv_pref = cast_to(dv_pref_c, DType::F32);
 
         if n_tiles == 1 {
             dk_blocks[0] = Some(dk_pref);
