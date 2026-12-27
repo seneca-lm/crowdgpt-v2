@@ -1,44 +1,46 @@
 ========================================================================
-  CrowdGPT v2 - RTX / GPU Benchmark Paket (100% Offline)
+  CrowdGPT v2 - RTX / GPU Benchmark Package (100% Offline)
 ========================================================================
 
-Danke fuers Testen! Dieser Benchmark prueft die Trainings-Performance
-und numerische Korrektheit der neuen Rust-Engine von CrowdGPT v2 auf
-deiner Grafikkarte.
+Thank you for testing! This benchmark evaluates the training throughput
+and numerical correctness of CrowdGPT v2's pure-Rust GPU engine on your
+graphics card.
 
-DATENSCHUTZ & SICHERHEIT:
-- 100 % offline: verbindet sich mit KEINEM Server, laedt KEINE Daten hoch.
-- Es werden keine Passwoerter, Hostnamen, IPs oder Benutzernamen geloggt.
-- Du kannst die Textdatei `rtx_benchmark_report.txt` vor dem Zurueckschicken
-  einfach im Editor oeffnen und komplett pruefen.
+PRIVACY & SAFETY:
+- 100% offline: connects to NO servers and uploads NO data.
+- No passwords, hostnames, IPs, or usernames are logged.
+- You can open and inspect `rtx_benchmark_report.txt` in any text editor
+  before sending it back.
 
-STARTEN (Windows):
-1. ZIP komplett in einen normalen Ordner entpacken (nicht direkt in der ZIP starten).
-2. Doppelklick auf `run_rtx_benchmark.bat`.
-3. Warten (ca. 2-4 Minuten; Fortschritt & Restzeit stehen live im Terminal).
-4. Die erzeugte Datei `rtx_benchmark_report.txt` zurueckschicken.
+HOW TO RUN (Windows):
+1. Extract the entire ZIP to a normal folder (do not run from inside the ZIP).
+2. Double-click `run_rtx_benchmark.bat`.
+3. Wait ~2-4 minutes (live progress and estimated remaining time are shown
+   in the terminal).
+4. Send back the generated `rtx_benchmark_report.txt` file.
 
-STARTEN (Linux):
-1. ZIP entpacken und im Terminal in den Ordner wechseln.
-2. `chmod +x run_rtx_benchmark.sh && ./run_rtx_benchmark.sh`
-3. Warten (ca. 2-4 Minuten) und `rtx_benchmark_report.txt` zurueckschicken.
+HOW TO RUN (Linux, Ubuntu 24.04+ / glibc 2.39+):
+1. Extract the ZIP and open a terminal in the extracted folder.
+2. Run: `chmod +x run_rtx_benchmark.sh && ./run_rtx_benchmark.sh`
+3. Wait ~2-4 minutes and send back `rtx_benchmark_report.txt`.
 
-OPTIONALE PARAMETER:
-- Schnelldurchlauf (~1 Min):
+OPTIONAL FLAGS:
+- Quick run (~1 minute):
     Windows: run_rtx_benchmark.bat -Quick
     Linux:   ./run_rtx_benchmark.sh --quick
-- Ohne optionalen cg-bench Kernel-Diagnosetest:
+- Skip optional cg-bench kernel diagnostics:
     Windows: run_rtx_benchmark.bat -SkipDiag
     Linux:   ./run_rtx_benchmark.sh --skip-diag
-- Nur Vulkan testen (ohne CUDA):
+- Vulkan only (skip CUDA):
     Windows: run_rtx_benchmark.bat -VulkanOnly
     Linux:   ./run_rtx_benchmark.sh --vulkan-only
 
-HINWEIS FUER NVIDIA RTX-KARTEN (CUDA / cuBLAS / cuDNN 9):
-- Das Skript sucht automatisch nach CUDA 12 / cuBLAS / cuDNN 9 auf deinem PC
-  (CUDA Toolkit, PyTorch, CrowdGPT v1.7 venv oder ein lokaler Ordner `cuda_libs`).
-- Falls CUDA 12 (`nvrtc64_120_0.dll` bzw. `libnvrtc.so.12`) nicht installiert ist,
-  erklaert das Skript genau warum und fuehrt automatisch den Vulkan-Benchmark aus.
-- Auf RTX 30/40/50-Karten mit installiertem cuDNN 9 testet `cg-bench diag`
-  zusaetzlich automatisch die cuDNN-9-FlashAttention-Paritaet und vergleicht
-  cuDNN 9 gegen unsere eigene CubeCL-FlashAttention.
+NOTES FOR NVIDIA RTX GPUs (CUDA / cuBLAS / cuDNN 9):
+- The script automatically discovers CUDA 12, cuBLAS, and cuDNN 9 libraries
+  from CUDA_PATH, standard NVIDIA Toolkit folders, PyTorch / CrowdGPT v1.7
+  environments, or an optional local `cuda_libs` folder.
+- If CUDA 12 (`nvrtc64_120_0.dll` / `libnvrtc.so.12`) is not installed,
+  the script explains why and automatically runs the Vulkan benchmark.
+- On RTX 30/40/50-series GPUs with cuDNN 9 present, `cg-bench diag` also
+  verifies cuDNN 9 GQA FlashAttention forward+backward numerical parity
+  and compares cuDNN 9 vs. CubeCL FlashAttention throughput.
