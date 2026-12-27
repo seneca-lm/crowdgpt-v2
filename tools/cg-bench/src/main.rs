@@ -286,6 +286,7 @@ fn main() -> Result<()> {
             let (dev, caps) = cg_model_burn::open_device(device, dtype, Some(28 * 1024 * 1024 * 1024))?;
             let dt = burn_dtype(caps.active_precision);
             eprintln!("[diag] device={:?} dt={dt:?}", caps);
+            eprintln!("[diag] [1/6] GEMM accuracy, determinism & TFLOPS (6 v1.7 shapes)...");
 
             // 1. Test GEMM accuracy & determinism across v1.7 shapes (NN, NT, TN)
             for &(m, k, n, trans_a, trans_b, label) in &[
@@ -361,6 +362,7 @@ fn main() -> Result<()> {
             }
 
             // 2. Test RMSNorm fwd+bwd at (512, 1536) and (8192, 96)
+            eprintln!("[diag] [2/6] Fused RMSNorm fwd+bwd determinism & accuracy...");
             for &(n, d, label) in &[(512usize, 1536usize, "rmsnorm_512x1536"), (8192, 96, "rmsnorm_8192x96")] {
                 let x_cpu: Vec<f32> = (0..n * d).map(|i| (((i * 73 + 5) % 997) as f32 / 997.0 - 0.5) * 2.0).collect();
                 let g_cpu: Vec<f32> = (0..d).map(|i| 0.8 + (i % 13) as f32 * 0.03).collect();
@@ -399,6 +401,7 @@ fn main() -> Result<()> {
             }
 
             // 3. Test SwiGLU + RoPE + FlashAttn + FusedCE determinism & accuracy
+            eprintln!("[diag] [3/6] Fused SwiGLU & GQA FlashAttention + RoPE...");
             {
                 let (n, m) = (512usize, 4352usize);
                 let g_v: Vec<f32> = (0..n * m).map(|i| (((i * 37) % 503) as f32 / 503.0 - 0.5) * 2.0).collect();
@@ -486,9 +489,16 @@ fn main() -> Result<()> {
                         } else {
                             eprintln!("[diag:cudnn9-gqa] fwd rel_o={rel_o_cd:.4e}, bwd fell back to CubeCL");
                         }
+                    } else {
+                        eprintln!(
+                            "[diag:cudnn9-gqa] skipped (cudnn_ver={:?}, dt={dt:?}, CROWDGPT_ATTN={:?})",
+                            cg_model_burn::kernels::cudnn_sdpa::cudnn_version(),
+                            std::env::var("CROWDGPT_ATTN").ok()
+                        );
                     }
                 }
             }
+            eprintln!("[diag] [4/6] Fused Chunked Cross-Entropy (vocab=65536)...");
             {
                 let (n, d, v) = (512usize, 1536usize, 65536usize);
                 let h_v: Vec<f32> = (0..n * d).map(|i| (((i * 19) % 467) as f32 / 467.0 - 0.5) * 0.5).collect();
@@ -511,6 +521,7 @@ fn main() -> Result<()> {
                 let max_dw = dw1_v.iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
                 eprintln!("[diag:ce] obj=({o1s:.6}, {o2s:.6}) nll=({n1s:.6}, {n2s:.6}) det_dh={det_dh:.5e} det_dw={det_dw:.5e} max_dh={max_dh:.3e} max_dw={max_dw:.3e}");
             }
+            eprintln!("[diag] [5/6] Fused Chunkwise DeltaNet WY fwd+bwd...");
             {
                 let (bh, t, hd, cs) = (16usize, 512usize, 96usize, 64usize);
                 let q_v: Vec<f32> = (0..bh * t * hd).map(|i| (((i * 29) % 499) as f32 / 499.0 - 0.5) * 0.2).collect();
@@ -540,6 +551,7 @@ fn main() -> Result<()> {
                 let nf_y = y1_v.iter().filter(|x| !x.is_finite()).count();
                 eprintln!("[diag:dn] det_y={det_y:.5e} nf_y={nf_y} det_dq={det_dq:.5e} det_dk={det_dk:.5e} det_dv={det_dv:.5e} det_dla={det_dla:.5e} det_dbt={det_dbt:.5e}");
             }
+            eprintln!("[diag] [6/6] All diagnostics complete.");
         }
         Command::Parity {
             fixture,
@@ -708,11 +720,18 @@ fn main() -> Result<()> {
 
             engine.zero_grads();
             for w in 0..warmup {
-                eprintln!("[gate0] warmup {w} start (batch={eff_batch}, seq_len={seq_len})...");
+                eprintln!(
+                    "[gate0] warmup {}/{warmup} start (batch={eff_batch}, seq_len={seq_len}, first run compiles GPU kernels)...",
+                    w + 1
+                );
                 let rep = engine.forward_backward_microbatch(&tokens, eff_batch, seq_len)?;
                 eprintln!(
-                    "[gate0] warmup {w} done: total={:.1}ms fwd={:.1}ms bwd={:.1}ms loss={:.4}",
-                    rep.total_ms, rep.forward_ms, rep.backward_ms, rep.total_loss
+                    "[gate0] warmup {}/{warmup} done: total={:.1}ms fwd={:.1}ms bwd={:.1}ms loss={:.4}",
+                    w + 1,
+                    rep.total_ms,
+                    rep.forward_ms,
+                    rep.backward_ms,
+                    rep.total_loss
                 );
             }
             log_vram("after_warmup");
@@ -731,8 +750,11 @@ fn main() -> Result<()> {
             let mut last_aux = 0.0_f32;
             for s in 0..steps {
                 let rep = engine.forward_backward_microbatch(&tokens, eff_batch, seq_len)?;
+                let done_steps = s + 1;
+                let rem_steps = steps.saturating_sub(done_steps);
+                let eta_s = (t0.elapsed().as_secs_f64() / (done_steps as f64)) * (rem_steps as f64);
                 eprintln!(
-                    "[gate0] step {s}/{steps}: total={:.1}ms fwd={:.1}ms bwd={:.1}ms tok/s={:.1} loss={:.4} aux={:.5} scale={:.1}",
+                    "[gate0] step {done_steps}/{steps}: total={:.1}ms fwd={:.1}ms bwd={:.1}ms tok/s={:.1} loss={:.4} aux={:.5} scale={:.1} eta=~{eta_s:.1}s",
                     rep.total_ms,
                     rep.forward_ms,
                     rep.backward_ms,

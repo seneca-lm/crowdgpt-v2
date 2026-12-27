@@ -82,6 +82,9 @@ jobs:
             export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
           fi
           RUSTFLAGS="-D warnings" cargo build --release -p cg-client --no-default-features --features ${{ matrix.features }}
+          if [[ "${{ matrix.target_name }}" != "macos-aarch64" ]]; then
+            RUSTFLAGS="-D warnings" cargo build --release -p cg-bench --no-default-features --features ${{ matrix.features }}
+          fi
 
       - name: Build coordinator, aggregator & sharder on Linux
         if: matrix.target_name == 'linux-x86_64'
@@ -118,6 +121,11 @@ jobs:
             shasum -a 256 "dist/${BIN}" > "dist/${BIN}.sha256"
           fi
           cat "dist/${BIN}.sha256"
+          if [[ -f "target/release/cg-bench${{ matrix.bin_ext }}" ]]; then
+            BENCH_BIN="cg-bench-${{ matrix.target_name }}${{ matrix.bin_ext }}"
+            cp "target/release/cg-bench${{ matrix.bin_ext }}" "dist/${BENCH_BIN}"
+            ls -lh "dist/${BENCH_BIN}"
+          fi
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4

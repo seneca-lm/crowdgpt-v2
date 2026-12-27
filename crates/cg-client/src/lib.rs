@@ -125,22 +125,52 @@ impl VolunteerWorker {
             .collect();
 
         // 1 warmup step to compile shaders / autotune
+        let show_stderr = self.control.is_none();
+        if show_stderr {
+            eprintln!(
+                "[bench] warmup 1/1 (B={eff_b}, T={seq_len}, first run compiles GPU shaders, ~10-45s)..."
+            );
+        }
+        let t_warm = Instant::now();
         self.engine.zero_grads();
         let _ = self.engine.forward_backward_microbatch(&tokens, eff_b, seq_len)?;
         self.engine.zero_grads();
+        let warm_s = t_warm.elapsed().as_secs_f64();
 
         let t0 = Instant::now();
         let mut total_tokens = 0usize;
+        let mut steps = 0usize;
         let min_dur = duration_secs.max(0.5);
+        if show_stderr {
+            eprintln!(
+                "[bench] warmup done in {warm_s:.1}s; running timed benchmark (target {min_dur:.1}s)..."
+            );
+        }
         while t0.elapsed().as_secs_f64() < min_dur || total_tokens == 0 {
             let rep = self.engine.forward_backward_microbatch(&tokens, eff_b, seq_len)?;
             total_tokens += rep.tokens;
+            steps += 1;
+            if show_stderr {
+                let elapsed_now = t0.elapsed().as_secs_f64();
+                let step_tok_s = (rep.tokens as f64) / (rep.total_ms / 1000.0).max(1e-6);
+                let rem = (min_dur - elapsed_now).max(0.0);
+                eprintln!(
+                    "[bench] step {steps}: {step_tok_s:.1} tok/s ({:.1}ms) | elapsed {elapsed_now:.1}s/{min_dur:.1}s | est. remaining ~{rem:.1}s | loss={:.4}",
+                    rep.total_ms, rep.total_loss
+                );
+            }
         }
         self.engine.zero_grads();
 
         let elapsed = t0.elapsed().as_secs_f64().max(1e-4);
         let tok_s = (total_tokens as f64) / elapsed;
         self.calibrated_tok_s = tok_s.max(1.0);
+        if show_stderr {
+            eprintln!(
+                "[bench] complete: {:.1} tok/s ({steps} steps, {total_tokens} tokens in {elapsed:.2}s)",
+                self.calibrated_tok_s
+            );
+        }
         if let Some(ctrl) = &self.control {
             ctrl.push_log(format!("Calibration complete: {:.1} tok/s", self.calibrated_tok_s));
         }
