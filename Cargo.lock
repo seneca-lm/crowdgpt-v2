@@ -1330,6 +1330,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -1348,6 +1349,8 @@ dependencies = [
  "clap",
  "crossterm",
  "ed25519-dalek",
+ "flate2",
+ "half",
  "hex",
  "ratatui",
  "reqwest",
@@ -1366,7 +1369,6 @@ dependencies = [
  "half",
  "hex",
  "rayon",
- "serde",
  "sha2 0.11.3",
  "zstd",
 ]
@@ -1426,6 +1428,7 @@ dependencies = [
  "cg-proto",
  "cubecl",
  "half",
+ "libloading 0.8.9",
  "rayon",
  "serde",
  "serde_json",
@@ -2031,8 +2034,6 @@ dependencies = [
 [[package]]
 name = "cubecl-cuda"
 version = "0.11.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d55b98f35f8e9fe6ec8a9b870100fb841a995b866ea3ca1a750d05c96fafc06"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -2091,8 +2092,6 @@ dependencies = [
 [[package]]
 name = "cubecl-hip"
 version = "0.11.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "607ca44da0530e6634527a81abd7d2cc389be54e35e13ca3d5465ce747716362"
 dependencies = [
  "bytemuck",
  "cubecl-common",

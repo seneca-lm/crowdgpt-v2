@@ -551,7 +551,7 @@ foreach ($step in $Plan) {
             }
         }
         "cuda_peak" {
-            $r = Invoke-TrackedProcess -ExePath $BenchCuda -Arguments @("bench", "--preset", $Preset, "--device", "cuda:0", "--dtype", "auto", "--batch", "$PeakBatch", "--seq-len", "$PeakSeq", "--steps", "4", "--warmup", "1", "--include-optim") -ExtraEnv @{ "CROWDGPT_ATTN" = "auto" } -SampleNvidiaVram
+            $r = Invoke-TrackedProcess -ExePath $BenchCuda -Arguments @("bench", "--preset", $Preset, "--device", "cuda:0", "--dtype", "auto", "--batch", "$PeakBatch", "--seq-len", "$PeakSeq", "--steps", "5", "--warmup", "2", "--include-optim") -ExtraEnv @{ "CROWDGPT_ATTN" = "auto" } -SampleNvidiaVram
             Add-Report $r.Stderr
             Add-Report $r.Stdout
             if ($r.ExitCode -eq 0) {
@@ -561,7 +561,16 @@ foreach ($step in $Plan) {
                     $Summary.CudaPeakTokS = $tps
                     $prevPeak = if ($null -ne $Summary.CudaPeakVramMiB) { [int]$Summary.CudaPeakVramMiB } else { 0 }
                     if ($r.PeakMemMiB -gt $prevPeak) { $Summary.CudaPeakVramMiB = $r.PeakMemMiB }
-                    $optMs = if ($j.warm_optimizer_step) { [double]$j.warm_optimizer_step.step_ms } elseif ($j.optimizer_step) { [double]$j.optimizer_step.step_ms } else { 0 }
+                    $optObj = if ($j.warm_optimizer_step) { $j.warm_optimizer_step } else { $j.optimizer_step }
+                    $optMs = 0.0
+                    if ($optObj) {
+                        if ($optObj.step_ms) { $optMs = [double]$optObj.step_ms }
+                        else {
+                            $hMs = if ($optObj.host_optim_ms) { [double]$optObj.host_optim_ms } else { 0.0 }
+                            $wMs = if ($optObj.weight_sync_ms) { [double]$optObj.weight_sync_ms } else { 0.0 }
+                            $optMs = $hMs + $wMs
+                        }
+                    }
                     Write-Both ("  [RESULT] Peak (B={0} T={1}): {2:N1} tok/s | Warm AdamW: {3:N1} ms | Peak VRAM: {4} MiB" -f $PeakBatch, $PeakSeq, $tps, $optMs, $r.PeakMemMiB) "Green"
                 } catch {
                     Write-Both "  [OK] Peak benchmark complete." "Green"

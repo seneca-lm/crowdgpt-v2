@@ -446,10 +446,10 @@ for idx in "${!PHASES[@]}"; do
       fi
       ;;
     cuda_peak)
-      run_phase_cmd 1 env CROWDGPT_ATTN=auto "$BENCH_CUDA" bench --preset "$PRESET" --device cuda:0 --dtype auto --batch "$PEAK_B" --seq-len "$PEAK_T" --steps 4 --warmup 1 --include-optim
+      run_phase_cmd 1 env CROWDGPT_ATTN=auto "$BENCH_CUDA" bench --preset "$PRESET" --device cuda:0 --dtype auto --batch "$PEAK_B" --seq-len "$PEAK_T" --steps 5 --warmup 2 --include-optim
       if (( LAST_RC == 0 )); then
         tps="$(json_field "$LAST_OUT" "d.get('tok_s')" || true)"
-        opt_ms="$(json_field "$LAST_OUT" "(d.get('warm_optimizer_step') or d.get('optimizer_step') or {}).get('step_ms', 0)" || echo "0")"
+        opt_ms="$(json_field "$LAST_OUT" "round(((d.get('warm_optimizer_step') or d.get('optimizer_step') or {}).get('host_optim_ms', 0) or 0) + ((d.get('warm_optimizer_step') or d.get('optimizer_step') or {}).get('weight_sync_ms', 0) or 0), 1)" || echo "0")"
         SUM_CUDA_PEAK="$tps"
         (( LAST_PEAK_MEM > SUM_PEAK_VRAM )) && SUM_PEAK_VRAM=$LAST_PEAK_MEM
         say "$C_GREEN" "  [RESULT] Peak (B=${PEAK_B} T=${PEAK_T}): ${tps} tok/s | Warm AdamW: ${opt_ms} ms | Peak VRAM: ${LAST_PEAK_MEM} MiB"

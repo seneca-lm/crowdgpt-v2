@@ -205,7 +205,8 @@ mod imp {
     struct DeviceCudnnCtx {
         cu_ctx: *mut c_void,
         handle: *mut c_void,
-        stream: *mut c_void,
+        fallback_stream: *mut c_void,
+        active_stream: *mut c_void,
         workspace_ptr: u64,
         workspace_cap: usize,
         plans: HashMap<PlanKey, CachedPlan>,
@@ -245,18 +246,31 @@ mod imp {
     fn attn_mode() -> AttnMode {
         static MODE: OnceLock<AttnMode> = OnceLock::new();
         *MODE.get_or_init(|| {
-            // Matching CrowdGPT v1.7 (`kernels.py`): cuDNN SDPA is explicit opt-in via
-            // `CROWDGPT_ATTN=cudnn` (its BF16 numerics differ slightly from exact FlashAttn-2).
-            // Default uses our verified Zero-Copy GQA FlashAttention-2 backed by cuBLASLt Tensor Cores.
+            // Auto-enable verified cuDNN 9 GQA FlashAttention (sm_80+) when `cudnn64_9.dll` /
+            // `libcudnn.so.9` >= 9.0.0 is available; set `CROWDGPT_ATTN=cubecl` to force CubeCL fallback.
             match std::env::var("CROWDGPT_ATTN")
                 .ok()
                 .as_deref()
                 .map(|s| s.trim().to_ascii_lowercase())
                 .as_deref()
             {
-                Some("cudnn") => AttnMode::Cudnn,
-                _ => AttnMode::Cubecl,
+                Some("cubecl" | "0" | "off" | "false") => AttnMode::Cubecl,
+                _ => AttnMode::Cudnn,
             }
+        })
+    }
+
+    #[inline]
+    fn cudnn_force_sync() -> bool {
+        static FORCE_SYNC: OnceLock<bool> = OnceLock::new();
+        *FORCE_SYNC.get_or_init(|| {
+            matches!(
+                std::env::var("CG_NATIVE_BLAS_SYNC")
+                    .ok()
+                    .as_deref()
+                    .map(str::trim),
+                Some("1" | "true" | "TRUE" | "yes" | "on")
+            )
         })
     }
 
@@ -896,7 +910,8 @@ mod imp {
                 DeviceCudnnCtx {
                     cu_ctx,
                     handle,
-                    stream,
+                    fallback_stream: stream,
+                    active_stream: stream,
                     workspace_ptr: 0,
                     workspace_cap: 0,
                     plans: HashMap::new(),
@@ -911,6 +926,24 @@ mod imp {
         Ok(ctx)
     }
 
+    unsafe fn select_stream(
+        api: &CudnnApi,
+        ctx: &mut DeviceCudnnCtx,
+        target_stream: *mut c_void,
+    ) -> Result<(), String> {
+        if ctx.active_stream != target_stream {
+            if !ctx.active_stream.is_null() {
+                let _ = (api.cu_stream_sync)(ctx.active_stream);
+            }
+            let st = (api.cudnn_set_stream)(ctx.handle, target_stream);
+            if st != CUDNN_STATUS_SUCCESS {
+                return Err(format!("cudnnSetStream failed: {st}"));
+            }
+            ctx.active_stream = target_stream;
+        }
+        Ok(())
+    }
+
     unsafe fn ensure_workspace(
         api: &CudnnApi,
         ctx: &mut DeviceCudnnCtx,
@@ -921,6 +954,9 @@ mod imp {
         }
         if need > ctx.workspace_cap {
             if ctx.workspace_ptr != 0 {
+                if !ctx.active_stream.is_null() {
+                    let _ = (api.cu_stream_sync)(ctx.active_stream);
+                }
                 let _ = (api.cu_mem_free)(ctx.workspace_ptr);
                 ctx.workspace_ptr = 0;
                 ctx.workspace_cap = 0;
@@ -969,13 +1005,20 @@ mod imp {
         let k_c = into_contiguous(k);
         let v_c = into_contiguous(v);
         let client = q_c.client.clone();
-        cubecl::future::block_on(client.sync()).map_err(|e| format!("cuda sync: {e:?}"))?;
 
         let q_res = client.get_resource::<CudaServer>(q_c.handle.clone()).map_err(|e| format!("{e:?}"))?;
         let k_res = client.get_resource::<CudaServer>(k_c.handle.clone()).map_err(|e| format!("{e:?}"))?;
         let v_res = client.get_resource::<CudaServer>(v_c.handle.clone()).map_err(|e| format!("{e:?}"))?;
         let o_res = client.get_resource::<CudaServer>(o.handle.clone()).map_err(|e| format!("{e:?}"))?;
         let s_res = client.get_resource::<CudaServer>(lse.handle.clone()).map_err(|e| format!("{e:?}"))?;
+
+        let cubecl_stream = o_res.resource().stream;
+        let use_zero_sync = !cudnn_force_sync()
+            && !cubecl_stream.is_null()
+            && s_res.resource().stream == cubecl_stream;
+        if !use_zero_sync {
+            cubecl::future::block_on(client.sync()).map_err(|e| format!("cuda sync: {e:?}"))?;
+        }
 
         let key = PlanKey {
             is_bwd: false,
@@ -994,6 +1037,12 @@ mod imp {
         let mut guard = api.devices.lock().unwrap();
         unsafe {
             let ctx = get_or_init_device(api, &mut guard, dev_idx)?;
+            let target_stream = if use_zero_sync {
+                cubecl_stream
+            } else {
+                ctx.fallback_stream
+            };
+            select_stream(api, ctx, target_stream)?;
             if !ctx.plans.contains_key(&key) {
                 let built = build_fwd_plan(api, ctx.handle, &key)?;
                 ctx.plans.insert(key, built);
@@ -1027,9 +1076,11 @@ mod imp {
             if st != CUDNN_STATUS_SUCCESS {
                 return Err(format!("cudnnBackendExecute(SDPA fwd) failed: {st}"));
             }
-            let st_sync = (api.cu_stream_sync)(ctx.stream);
-            if st_sync != 0 {
-                return Err(format!("cuStreamSynchronize failed: {st_sync}"));
+            if !use_zero_sync {
+                let st_sync = (api.cu_stream_sync)(target_stream);
+                if st_sync != 0 {
+                    return Err(format!("cuStreamSynchronize failed: {st_sync}"));
+                }
             }
         }
         drop(guard);
@@ -1073,7 +1124,6 @@ mod imp {
         let do_c = into_contiguous(do_t);
         let lse_c = into_contiguous(lse);
         let client = q_c.client.clone();
-        cubecl::future::block_on(client.sync()).map_err(|e| format!("cuda sync: {e:?}"))?;
 
         let q_res = client.get_resource::<CudaServer>(q_c.handle.clone()).map_err(|e| format!("{e:?}"))?;
         let k_res = client.get_resource::<CudaServer>(k_c.handle.clone()).map_err(|e| format!("{e:?}"))?;
@@ -1084,6 +1134,15 @@ mod imp {
         let dq_res = client.get_resource::<CudaServer>(dq.handle.clone()).map_err(|e| format!("{e:?}"))?;
         let dk_res = client.get_resource::<CudaServer>(dk.handle.clone()).map_err(|e| format!("{e:?}"))?;
         let dv_res = client.get_resource::<CudaServer>(dv.handle.clone()).map_err(|e| format!("{e:?}"))?;
+
+        let cubecl_stream = dq_res.resource().stream;
+        let use_zero_sync = !cudnn_force_sync()
+            && !cubecl_stream.is_null()
+            && dk_res.resource().stream == cubecl_stream
+            && dv_res.resource().stream == cubecl_stream;
+        if !use_zero_sync {
+            cubecl::future::block_on(client.sync()).map_err(|e| format!("cuda sync: {e:?}"))?;
+        }
 
         let key = PlanKey {
             is_bwd: true,
@@ -1102,6 +1161,12 @@ mod imp {
         let mut guard = api.devices.lock().unwrap();
         unsafe {
             let ctx = get_or_init_device(api, &mut guard, dev_idx)?;
+            let target_stream = if use_zero_sync {
+                cubecl_stream
+            } else {
+                ctx.fallback_stream
+            };
+            select_stream(api, ctx, target_stream)?;
             if !ctx.plans.contains_key(&key) {
                 let built = build_bwd_plan(api, ctx.handle, &key)?;
                 ctx.plans.insert(key, built);
@@ -1124,7 +1189,7 @@ mod imp {
             let softmax_sum_addr = (base_ws_addr + plan_ws_off) as u64;
             let dq_accum_addr = (base_ws_addr + plan_ws_off + softmax_sum_bytes) as u64;
             if let Some(memset_fn) = api.cu_memset_d8_async {
-                let _ = memset_fn(dq_accum_addr, 0, b * nh * t * hd * 4, ctx.stream);
+                let _ = memset_fn(dq_accum_addr, 0, b * nh * t * hd * 4, target_stream);
             }
 
             let mut neg_inf: f32 = -1.0e30_f32;
@@ -1173,9 +1238,11 @@ mod imp {
             if st != CUDNN_STATUS_SUCCESS {
                 return Err(format!("cudnnBackendExecute(SDPA bwd) failed: {st}"));
             }
-            let st_sync = (api.cu_stream_sync)(ctx.stream);
-            if st_sync != 0 {
-                return Err(format!("cuStreamSynchronize failed: {st_sync}"));
+            if !use_zero_sync {
+                let st_sync = (api.cu_stream_sync)(target_stream);
+                if st_sync != 0 {
+                    return Err(format!("cuStreamSynchronize failed: {st_sync}"));
+                }
             }
         }
         drop(guard);

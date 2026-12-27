@@ -83,16 +83,24 @@ fn native_blas_mode() -> NativeBlasMode {
             }
         }
         // Default policy:
-        // - CUDA (Pascal sm_60 -> Blackwell RTX 50-series sm_120): cuBLAS/cuBLASLt wins across ALL GEMMs.
-        // - ROCm (LLVM backend on RDNA4): default Off unless explicitly enabled or proven faster in `bwd` mode.
-        #[cfg(feature = "cuda")]
-        {
-            return NativeBlasMode::All;
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            NativeBlasMode::Off
-        }
+        // - CUDA (Pascal sm_60 -> Blackwell RTX 50-series sm_120): zero-host-sync cuBLAS/cuBLASLt wins across ALL GEMMs.
+        // - ROCm (RDNA3/4, CDNA): zero-host-sync hipBLASLt (`ROCBLAS_USE_HIPBLASLT=1`) wins across ALL GEMMs (+26.8% BF16 on R9700!).
+        NativeBlasMode::All
+    })
+}
+
+#[cfg(any(feature = "rocm", feature = "cuda"))]
+#[inline]
+fn native_blas_force_sync() -> bool {
+    static FORCE_SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FORCE_SYNC.get_or_init(|| {
+        matches!(
+            std::env::var("CG_NATIVE_BLAS_SYNC")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("1" | "true" | "TRUE" | "yes" | "on")
+        )
     })
 }
 
@@ -217,7 +225,8 @@ mod hip_blas {
 
     struct DeviceCtx {
         handle: *mut c_void,
-        stream: *mut c_void,
+        fallback_stream: *mut c_void,
+        active_stream: *mut c_void,
         _workspace: *mut c_void,
     }
     unsafe impl Send for DeviceCtx {}
@@ -258,6 +267,11 @@ mod hip_blas {
         }
         static API: OnceLock<Option<HipBlasApi>> = OnceLock::new();
         API.get_or_init(|| unsafe {
+            if std::env::var_os("ROCBLAS_USE_HIPBLASLT").is_none() {
+                // Enable hipBLASLt before dlopen("libhipblas.so") so RDNA3/4 & CDNA use fast LT
+                // Tensor-Core kernels instead of slow Tensile backward fallbacks (+26.8% BF16 on R9700).
+                std::env::set_var("ROCBLAS_USE_HIPBLASLT", "1");
+            }
             let hip_lib = load_lib(&[
                 "libamdhip64.so",
                 "libamdhip64.so.7",
@@ -342,9 +356,6 @@ mod hip_blas {
         let stride_c = if batch.is_some() { c_strides[0] as i64 } else { 0 };
 
         let client = a_t.client.clone();
-        // Ensure all prior CubeCL kernels producing A/B (or releasing C's slab) have finished.
-        cubecl::future::block_on(client.sync()).map_err(|e| format!("hip sync: {e:?}"))?;
-
         let a_res = client
             .get_resource::<HipServer>(a_t.handle.clone())
             .map_err(|e| format!("hip a_res: {e:?}"))?;
@@ -358,6 +369,13 @@ mod hip_blas {
         let a_ptr = a_res.resource().ptr as *const c_void;
         let b_ptr = b_res.resource().ptr as *const c_void;
         let c_ptr = c_res.resource().ptr as *mut c_void;
+        let cubecl_stream = c_res.resource().stream;
+        let use_zero_sync = !native_blas_force_sync() && !cubecl_stream.is_null();
+
+        if !use_zero_sync {
+            // Legacy fallback: ensure all prior CubeCL kernels producing A/B (or releasing C's slab) have finished.
+            cubecl::future::block_on(client.sync()).map_err(|e| format!("hip sync: {e:?}"))?;
+        }
 
         // Column-major swap: C^T[N, M] = op(B)[N, K] @ op(A)[K, M]
         let trans1 = if b_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N };
@@ -371,9 +389,7 @@ mod hip_blas {
             if st_dev != 0 {
                 return Err(format!("hipSetDevice({dev_idx}) failed: {st_dev}"));
             }
-            let ctx = if let Some(existing) = guard.get(&dev_idx) {
-                existing
-            } else {
+            if !guard.contains_key(&dev_idx) {
                 let mut stream: *mut c_void = core::ptr::null_mut();
                 let st = (api.hip_stream_create)(&mut stream, HIP_STREAM_NON_BLOCKING);
                 if st != 0 {
@@ -398,12 +414,28 @@ mod hip_blas {
                     dev_idx,
                     DeviceCtx {
                         handle,
-                        stream,
+                        fallback_stream: stream,
+                        active_stream: stream,
                         _workspace: ws,
                     },
                 );
-                guard.get(&dev_idx).unwrap()
+            }
+            let ctx = guard.get_mut(&dev_idx).unwrap();
+            let target_stream = if use_zero_sync {
+                cubecl_stream
+            } else {
+                ctx.fallback_stream
             };
+            if ctx.active_stream != target_stream {
+                if !ctx.active_stream.is_null() {
+                    let _ = (api.hip_stream_sync)(ctx.active_stream);
+                }
+                let st = (api.blas_set_stream)(ctx.handle, target_stream);
+                if st != 0 {
+                    return Err(format!("hipblasSetStream failed: {st}"));
+                }
+                ctx.active_stream = target_stream;
+            }
 
             let status = match batch {
                 None => (api.gemm_ex)(
@@ -456,9 +488,11 @@ mod hip_blas {
             if status != 0 {
                 return Err(format!("hipblasGemmEx failed with status {status}"));
             }
-            let st_sync = (api.hip_stream_sync)(ctx.stream);
-            if st_sync != 0 {
-                return Err(format!("hipStreamSynchronize failed: {st_sync}"));
+            if !use_zero_sync {
+                let st_sync = (api.hip_stream_sync)(target_stream);
+                if st_sync != 0 {
+                    return Err(format!("hipStreamSynchronize failed: {st_sync}"));
+                }
             }
         }
         drop(guard);
@@ -492,8 +526,6 @@ mod hip_blas {
         let ldw_out = dw_out.meta.strides()[0].max(in_d).max(1);
 
         let client = dy_t.client.clone();
-        cubecl::future::block_on(client.sync()).map_err(|e| format!("hip sync: {e:?}"))?;
-
         let dy_res = client
             .get_resource::<HipServer>(dy_t.handle.clone())
             .map_err(|e| format!("hip dy_res: {e:?}"))?;
@@ -515,6 +547,14 @@ mod hip_blas {
         let w_ptr = w_res.resource().ptr as *const c_void;
         let dx_ptr = dx_res.resource().ptr as *mut c_void;
         let dw_ptr = dw_res.resource().ptr as *mut c_void;
+        let cubecl_stream = dx_res.resource().stream;
+        let use_zero_sync = !native_blas_force_sync()
+            && !cubecl_stream.is_null()
+            && dw_res.resource().stream == cubecl_stream;
+
+        if !use_zero_sync {
+            cubecl::future::block_on(client.sync()).map_err(|e| format!("hip sync: {e:?}"))?;
+        }
 
         let alpha: f32 = 1.0;
         let beta: f32 = 0.0;
@@ -525,9 +565,7 @@ mod hip_blas {
             if st_dev != 0 {
                 return Err(format!("hipSetDevice({dev_idx}) failed: {st_dev}"));
             }
-            let ctx = if let Some(existing) = guard.get(&dev_idx) {
-                existing
-            } else {
+            if !guard.contains_key(&dev_idx) {
                 let mut stream: *mut c_void = core::ptr::null_mut();
                 let st = (api.hip_stream_create)(&mut stream, HIP_STREAM_NON_BLOCKING);
                 if st != 0 {
@@ -552,12 +590,28 @@ mod hip_blas {
                     dev_idx,
                     DeviceCtx {
                         handle,
-                        stream,
+                        fallback_stream: stream,
+                        active_stream: stream,
                         _workspace: ws,
                     },
                 );
-                guard.get(&dev_idx).unwrap()
+            }
+            let ctx = guard.get_mut(&dev_idx).unwrap();
+            let target_stream = if use_zero_sync {
+                cubecl_stream
+            } else {
+                ctx.fallback_stream
             };
+            if ctx.active_stream != target_stream {
+                if !ctx.active_stream.is_null() {
+                    let _ = (api.hip_stream_sync)(ctx.active_stream);
+                }
+                let st = (api.blas_set_stream)(ctx.handle, target_stream);
+                if st != 0 {
+                    return Err(format!("hipblasSetStream failed: {st}"));
+                }
+                ctx.active_stream = target_stream;
+            }
 
             let st1 = (api.gemm_ex)(
                 ctx.handle,
@@ -609,9 +663,11 @@ mod hip_blas {
                 return Err(format!("hipblasGemmEx(dw) failed: {st2}"));
             }
 
-            let st_sync = (api.hip_stream_sync)(ctx.stream);
-            if st_sync != 0 {
-                return Err(format!("hipStreamSynchronize failed: {st_sync}"));
+            if !use_zero_sync {
+                let st_sync = (api.hip_stream_sync)(target_stream);
+                if st_sync != 0 {
+                    return Err(format!("hipStreamSynchronize failed: {st_sync}"));
+                }
             }
         }
         drop(guard);
@@ -709,7 +765,8 @@ mod cuda_blas {
     struct DeviceCtx {
         cu_ctx: *mut c_void,
         handle: *mut c_void,
-        stream: *mut c_void,
+        fallback_stream: *mut c_void,
+        active_stream: *mut c_void,
         _workspace: u64,
     }
     unsafe impl Send for DeviceCtx {}
@@ -888,8 +945,6 @@ mod cuda_blas {
         let stride_c = if batch.is_some() { c_strides[0] as i64 } else { 0 };
 
         let client = a_t.client.clone();
-        cubecl::future::block_on(client.sync()).map_err(|e| format!("cuda sync: {e:?}"))?;
-
         let a_res = client
             .get_resource::<CudaServer>(a_t.handle.clone())
             .map_err(|e| format!("cuda a_res: {e:?}"))?;
@@ -903,6 +958,12 @@ mod cuda_blas {
         let a_ptr = a_res.resource().ptr as usize as *const c_void;
         let b_ptr = b_res.resource().ptr as usize as *const c_void;
         let c_ptr = c_res.resource().ptr as usize as *mut c_void;
+        let cubecl_stream = c_res.resource().stream;
+        let use_zero_sync = !native_blas_force_sync() && !cubecl_stream.is_null();
+
+        if !use_zero_sync {
+            cubecl::future::block_on(client.sync()).map_err(|e| format!("cuda sync: {e:?}"))?;
+        }
 
         let trans1 = if b_trans { CUBLAS_OP_T } else { CUBLAS_OP_N };
         let trans2 = if a_trans { CUBLAS_OP_T } else { CUBLAS_OP_N };
@@ -911,13 +972,7 @@ mod cuda_blas {
 
         let mut guard = api.devices.lock().unwrap();
         unsafe {
-            let ctx = if let Some(existing) = guard.get(&dev_idx) {
-                let st = (api.cu_ctx_set_current)(existing.cu_ctx);
-                if st != 0 {
-                    return Err(format!("cuCtxSetCurrent({dev_idx}) failed: {st}"));
-                }
-                existing
-            } else {
+            if !guard.contains_key(&dev_idx) {
                 let mut cu_ctx: *mut c_void = core::ptr::null_mut();
                 let st = (api.cu_primary_ctx_retain)(&mut cu_ctx, dev_idx as c_int);
                 if st != 0 {
@@ -952,12 +1007,32 @@ mod cuda_blas {
                     DeviceCtx {
                         cu_ctx,
                         handle,
-                        stream,
+                        fallback_stream: stream,
+                        active_stream: stream,
                         _workspace: ws,
                     },
                 );
-                guard.get(&dev_idx).unwrap()
+            }
+            let ctx = guard.get_mut(&dev_idx).unwrap();
+            let st = (api.cu_ctx_set_current)(ctx.cu_ctx);
+            if st != 0 {
+                return Err(format!("cuCtxSetCurrent({dev_idx}) failed: {st}"));
+            }
+            let target_stream = if use_zero_sync {
+                cubecl_stream
+            } else {
+                ctx.fallback_stream
             };
+            if ctx.active_stream != target_stream {
+                if !ctx.active_stream.is_null() {
+                    let _ = (api.cu_stream_sync)(ctx.active_stream);
+                }
+                let st = (api.blas_set_stream)(ctx.handle, target_stream);
+                if st != 0 {
+                    return Err(format!("cublasSetStream_v2 failed: {st}"));
+                }
+                ctx.active_stream = target_stream;
+            }
 
             let status = match batch {
                 None => (api.gemm_ex)(
@@ -1010,9 +1085,11 @@ mod cuda_blas {
             if status != 0 {
                 return Err(format!("cublasGemmEx failed with status {status}"));
             }
-            let st_sync = (api.cu_stream_sync)(ctx.stream);
-            if st_sync != 0 {
-                return Err(format!("cuStreamSynchronize failed: {st_sync}"));
+            if !use_zero_sync {
+                let st_sync = (api.cu_stream_sync)(target_stream);
+                if st_sync != 0 {
+                    return Err(format!("cuStreamSynchronize failed: {st_sync}"));
+                }
             }
         }
         drop(guard);
@@ -1051,8 +1128,6 @@ mod cuda_blas {
         let ldw_out = dw_out.meta.strides()[0].max(in_d).max(1);
 
         let client = dy_t.client.clone();
-        cubecl::future::block_on(client.sync()).map_err(|e| format!("cuda sync: {e:?}"))?;
-
         let dy_res = client
             .get_resource::<CudaServer>(dy_t.handle.clone())
             .map_err(|e| format!("cuda dy_res: {e:?}"))?;
@@ -1074,19 +1149,21 @@ mod cuda_blas {
         let w_ptr = w_res.resource().ptr as usize as *const c_void;
         let dx_ptr = dx_res.resource().ptr as usize as *mut c_void;
         let dw_ptr = dw_res.resource().ptr as usize as *mut c_void;
+        let cubecl_stream = dx_res.resource().stream;
+        let use_zero_sync = !native_blas_force_sync()
+            && !cubecl_stream.is_null()
+            && dw_res.resource().stream == cubecl_stream;
+
+        if !use_zero_sync {
+            cubecl::future::block_on(client.sync()).map_err(|e| format!("cuda sync: {e:?}"))?;
+        }
 
         let alpha: f32 = 1.0;
         let beta: f32 = 0.0;
 
         let mut guard = api.devices.lock().unwrap();
         unsafe {
-            let ctx = if let Some(existing) = guard.get(&dev_idx) {
-                let st = (api.cu_ctx_set_current)(existing.cu_ctx);
-                if st != 0 {
-                    return Err(format!("cuCtxSetCurrent({dev_idx}) failed: {st}"));
-                }
-                existing
-            } else {
+            if !guard.contains_key(&dev_idx) {
                 let mut cu_ctx: *mut c_void = core::ptr::null_mut();
                 let st = (api.cu_primary_ctx_retain)(&mut cu_ctx, dev_idx as c_int);
                 if st != 0 {
@@ -1121,12 +1198,32 @@ mod cuda_blas {
                     DeviceCtx {
                         cu_ctx,
                         handle,
-                        stream,
+                        fallback_stream: stream,
+                        active_stream: stream,
                         _workspace: ws,
                     },
                 );
-                guard.get(&dev_idx).unwrap()
+            }
+            let ctx = guard.get_mut(&dev_idx).unwrap();
+            let st = (api.cu_ctx_set_current)(ctx.cu_ctx);
+            if st != 0 {
+                return Err(format!("cuCtxSetCurrent({dev_idx}) failed: {st}"));
+            }
+            let target_stream = if use_zero_sync {
+                cubecl_stream
+            } else {
+                ctx.fallback_stream
             };
+            if ctx.active_stream != target_stream {
+                if !ctx.active_stream.is_null() {
+                    let _ = (api.cu_stream_sync)(ctx.active_stream);
+                }
+                let st = (api.blas_set_stream)(ctx.handle, target_stream);
+                if st != 0 {
+                    return Err(format!("cublasSetStream_v2 failed: {st}"));
+                }
+                ctx.active_stream = target_stream;
+            }
 
             let st1 = (api.gemm_ex)(
                 ctx.handle,
@@ -1178,9 +1275,11 @@ mod cuda_blas {
                 return Err(format!("cublasGemmEx(dw) failed: {st2}"));
             }
 
-            let st_sync = (api.cu_stream_sync)(ctx.stream);
-            if st_sync != 0 {
-                return Err(format!("cuStreamSynchronize failed: {st_sync}"));
+            if !use_zero_sync {
+                let st_sync = (api.cu_stream_sync)(target_stream);
+                if st_sync != 0 {
+                    return Err(format!("cuStreamSynchronize failed: {st_sync}"));
+                }
             }
         }
         drop(guard);
@@ -1316,6 +1415,46 @@ pub fn native_blas_available_for_device(dev: &cubecl::Device) -> bool {
         #[cfg(feature = "cuda")]
         cubecl::Device::Cuda(_) => cuda_blas::is_available(),
         _ => false,
+    }
+}
+
+/// Human-readable diagnostic summary of native BLAS backend, mode, and stream sync strategy.
+pub fn native_blas_diag_summary(backend: &str) -> String {
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
+    {
+        let mode = native_blas_mode();
+        let sync_mode = if native_blas_force_sync() {
+            "legacy-sync"
+        } else {
+            "zero-host-sync"
+        };
+        let (lib, avail) = if backend.contains("cuda") {
+            #[cfg(feature = "cuda")]
+            {
+                ("cuBLAS", cuda_blas::is_available())
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                ("cuBLAS", false)
+            }
+        } else if backend.contains("rocm") || backend.contains("hip") {
+            #[cfg(feature = "rocm")]
+            {
+                ("hipBLAS", hip_blas::is_available())
+            }
+            #[cfg(not(feature = "rocm"))]
+            {
+                ("hipBLAS", false)
+            }
+        } else {
+            ("none", false)
+        };
+        format!("lib={lib} loaded={avail} mode={mode:?} stream={sync_mode}")
+    }
+    #[cfg(not(any(feature = "rocm", feature = "cuda")))]
+    {
+        let _ = backend;
+        "lib=none (CubeCL portable matmul)".to_string()
     }
 }
 

@@ -279,13 +279,14 @@ fn main() -> Result<()> {
                     },
                     fused_ce::fused_chunk_ce_fwd_bwd,
                     fused_deltanet::{fused_chunkwise_wy_bwd, fused_chunkwise_wy_fwd},
-                    native_blas::fast_matmul_2d,
+                    native_blas::{fast_matmul_2d, native_blas_diag_summary},
                 },
             };
 
             let (dev, caps) = cg_model_burn::open_device(device, dtype, Some(28 * 1024 * 1024 * 1024))?;
             let dt = burn_dtype(caps.active_precision);
             eprintln!("[diag] device={:?} dt={dt:?}", caps);
+            eprintln!("[diag:blas] {}", native_blas_diag_summary(&caps.backend));
             eprintln!("[diag] [1/6] GEMM accuracy, determinism & TFLOPS (6 v1.7 shapes)...");
 
             // 1. Test GEMM accuracy & determinism across v1.7 shapes (NN, NT, TN)
