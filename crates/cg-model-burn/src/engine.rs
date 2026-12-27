@@ -10,7 +10,7 @@ use crate::kernels::fused_block_ops::{
     fused_dn_pre_bwd, fused_dn_pre_fwd, fused_embedding_bwd_add_f32, fused_gqa_qk_norm_rope_fwd,
     fused_gqa_qkv_bwd_prep, fused_grad_accum_f32, fused_grad_accum_f32_scaled,
     fused_grad_accum_f32_scaled4, fused_interleaved_rope, fused_rmsnorm_bwd, fused_rmsnorm_fwd,
-    fused_scale_cast_f32, fused_scale_sum4_cast_f32, fused_swiglu_bwd_packed,
+    fused_scale_cast_f32, fused_scale_sum4_cast_f32, fused_sum_dim0_2d, fused_swiglu_bwd_packed,
     fused_swiglu_fwd_packed, linear_2d_bwd, linear_2d_fwd,
 };
 use crate::kernels::fused_ce::fused_chunk_ce_fwd_bwd;
@@ -1836,7 +1836,7 @@ impl BurnComputeEngine {
         let d_ab = fused_dn_ab_gates_bwd(d_log_a, d_beta, saved.sig_a, saved.beta, b, t, nh);
         let w_ab = self.gpu_params[&format!("{prefix}.__packed_ab")].clone();
         let (dz1_ab, dw_ab) = linear_2d_bwd(cast_to(d_ab.clone(), dt), saved.z1_c, w_ab, dt);
-        let db_ab = d_ab.sum_dim(0).reshape([2 * nh]);
+        let db_ab = fused_sum_dim0_2d(d_ab);
         let db_a = db_ab.clone().narrow(0, 0, nh);
         let db_b = db_ab.narrow(0, nh, nh);
 
@@ -3008,7 +3008,7 @@ impl ComputeEngine for BurnComputeEngine {
                 if let Stage::LoopCond { loop_idx } = stage {
                     let lp = *loop_idx;
                     let [b_l, t_l, d_l] = dx.dims();
-                    let d_emb_slice = dx.clone().sum_dim(0).sum_dim(1).reshape([d_l]);
+                    let d_emb_slice = fused_sum_dim0_2d(dx.clone().reshape([b_l * t_l, d_l]));
                     let total_emb = self.gpu_params["loop_cond.loop_emb"].dims()[0];
                     let mut emb_parts: Vec<Tensor<1>> = Vec::with_capacity(3);
                     if lp * d_l > 0 {

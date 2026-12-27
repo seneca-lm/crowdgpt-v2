@@ -20,24 +20,7 @@ pub fn open_device(
         #[cfg(not(feature = "cuda"))]
         BackendChoice::Cuda(_) => bail!("cuda feature was not compiled into this binary"),
         #[cfg(feature = "vulkan")]
-        BackendChoice::Vulkan(idx) => {
-            if vulkan_has_discrete_gpu() {
-                (
-                    Device::vulkan(DeviceKind::DiscreteGpu(idx)),
-                    format!("burn-vulkan:{idx}"),
-                )
-            } else if idx == 0 {
-                (
-                    Device::vulkan(DeviceKind::DefaultDevice),
-                    "burn-vulkan:0".to_string(),
-                )
-            } else {
-                (
-                    Device::vulkan(DeviceKind::IntegratedGpu(idx)),
-                    format!("burn-vulkan:{idx}"),
-                )
-            }
-        }
+        BackendChoice::Vulkan(idx) => open_vulkan_device(idx),
         #[cfg(not(feature = "vulkan"))]
         BackendChoice::Vulkan(_) => bail!("vulkan feature was not compiled into this binary"),
         #[cfg(feature = "metal")]
@@ -70,12 +53,7 @@ pub fn open_device(
                 feature = "vulkan"
             ))]
             {
-                let kind = if vulkan_has_discrete_gpu() {
-                    DeviceKind::DiscreteGpu(0)
-                } else {
-                    DeviceKind::DefaultDevice
-                };
-                (Device::vulkan(kind), "burn-vulkan:0".to_string())
+                open_vulkan_device(0)
             }
             #[cfg(all(
                 not(feature = "metal"),
@@ -205,9 +183,17 @@ pub fn cuda_compute_capability_tag(choice: BackendChoice) -> Option<String> {
 }
 
 #[cfg(feature = "vulkan")]
+#[derive(Clone, Copy)]
+struct VulkanDeviceInfo {
+    vram_bytes: u64,
+    #[cfg(windows)]
+    vendor_id: u32,
+}
+
+#[cfg(feature = "vulkan")]
 struct VulkanProbe {
-    discrete_vram: Vec<u64>,
-    other_vram: Vec<u64>,
+    discrete: Vec<VulkanDeviceInfo>,
+    other: Vec<VulkanDeviceInfo>,
 }
 
 #[cfg(feature = "vulkan")]
@@ -325,8 +311,8 @@ fn probe_vulkan_devices() -> Option<VulkanProbe> {
         }
         devs.truncate(count as usize);
 
-        let mut discrete_vram = Vec::new();
-        let mut other_vram = Vec::new();
+        let mut discrete = Vec::new();
+        let mut other = Vec::new();
         for &dev in &devs {
             let mut props: VkPhysicalDevicePropertiesHead = core::mem::zeroed();
             get_props(dev, &mut props);
@@ -340,19 +326,21 @@ fn probe_vulkan_devices() -> Option<VulkanProbe> {
                 }
             }
             if device_local_bytes > 0 {
+                let info = VulkanDeviceInfo {
+                    vram_bytes: device_local_bytes,
+                    #[cfg(windows)]
+                    vendor_id: props.vendor_id,
+                };
                 if props.device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU {
-                    discrete_vram.push(device_local_bytes);
+                    discrete.push(info);
                 } else {
-                    other_vram.push(device_local_bytes);
+                    other.push(info);
                 }
             }
         }
 
         destroy_inst(instance, core::ptr::null());
-        Some(VulkanProbe {
-            discrete_vram,
-            other_vram,
-        })
+        Some(VulkanProbe { discrete, other })
     }
 }
 
@@ -361,24 +349,86 @@ fn probe_vulkan_devices() -> Option<VulkanProbe> {
 #[cfg(feature = "vulkan")]
 fn vulkan_has_discrete_gpu() -> bool {
     static HAS_DGPU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *HAS_DGPU.get_or_init(|| {
-        probe_vulkan_devices().is_some_and(|p| !p.discrete_vram.is_empty())
-    })
+    *HAS_DGPU.get_or_init(|| probe_vulkan_devices().is_some_and(|p| !p.discrete.is_empty()))
+}
+
+#[cfg(all(windows, feature = "vulkan"))]
+fn vulkan_device_vendor_id(dev_idx: usize) -> Option<u32> {
+    let p = probe_vulkan_devices()?;
+    if !p.discrete.is_empty() {
+        p.discrete
+            .get(dev_idx)
+            .or_else(|| p.discrete.first())
+            .map(|d| d.vendor_id)
+    } else {
+        p.other
+            .get(dev_idx)
+            .or_else(|| p.other.first())
+            .map(|d| d.vendor_id)
+    }
+}
+
+#[cfg(feature = "vulkan")]
+fn open_vulkan_device(idx: usize) -> (Device, String) {
+    let kind = if vulkan_has_discrete_gpu() {
+        DeviceKind::DiscreteGpu(idx)
+    } else if idx == 0 {
+        DeviceKind::DefaultDevice
+    } else {
+        DeviceKind::IntegratedGpu(idx)
+    };
+
+    // On Windows AMD (`vendor_id == 0x1002`), AMD's proprietary `amdvlk64.dll` Vulkan LLPC
+    // compiler can segfault (`0xC0000005`) when compiling CubeCL's warp-specialized double-buffered
+    // CMMA matmul (`OpCooperativeMatrixMulAddKHR` + `FusedMatmulArgs`) and can TDR-hang on
+    // `Plane::NonUniformControlFlow` subgroup reductions. Route Windows AMD cleanly through
+    // DirectX 12 (`cubecl::wgpu::Dx12` -> WGSL/HLSL/DXC, full native `F16` via `SHADER_F16`)
+    // unless the user explicitly opts into raw Vulkan SPIR-V via `CG_WINDOWS_AMD_VULKAN=1`.
+    #[cfg(windows)]
+    {
+        const PCI_VENDOR_AMD: u32 = 0x1002;
+        let force_vk = std::env::var("CG_WINDOWS_AMD_VULKAN")
+            .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+        if !force_vk && vulkan_device_vendor_id(idx) == Some(PCI_VENDOR_AMD) {
+            let wgpu_kind = match kind {
+                DeviceKind::DiscreteGpu(i) => cubecl::wgpu::WgpuDeviceKind::DiscreteGpu(i),
+                DeviceKind::IntegratedGpu(i) => cubecl::wgpu::WgpuDeviceKind::IntegratedGpu(i),
+                _ => cubecl::wgpu::WgpuDeviceKind::DefaultDevice,
+            };
+            let wgpu_dev = cubecl::wgpu::WgpuDevice::new(wgpu_kind);
+            match cubecl::wgpu::try_init_setup::<cubecl::wgpu::Dx12>(
+                &wgpu_dev,
+                cubecl::wgpu::RuntimeOptions::default(),
+            ) {
+                Ok(_) | Err(cubecl::wgpu::WgpuInitError::Registration { .. }) => {
+                    return (Device::wgpu(kind), format!("burn-dx12:{idx}"));
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[backend] Windows AMD DX12 init failed ({err:?}); falling back to Vulkan"
+                    );
+                }
+            }
+        }
+    }
+
+    (Device::vulkan(kind), format!("burn-vulkan:{idx}"))
 }
 
 #[cfg(feature = "vulkan")]
 fn vulkan_device_vram_bytes(dev_idx: usize) -> Option<u64> {
     let p = probe_vulkan_devices()?;
-    if !p.discrete_vram.is_empty() {
-        p.discrete_vram
+    if !p.discrete.is_empty() {
+        p.discrete
             .get(dev_idx)
-            .or_else(|| p.discrete_vram.first())
-            .copied()
+            .or_else(|| p.discrete.first())
+            .map(|d| d.vram_bytes)
     } else {
-        p.other_vram
+        p.other
             .get(dev_idx)
-            .or_else(|| p.other_vram.first())
-            .copied()
+            .or_else(|| p.other.first())
+            .map(|d| d.vram_bytes)
     }
 }
 

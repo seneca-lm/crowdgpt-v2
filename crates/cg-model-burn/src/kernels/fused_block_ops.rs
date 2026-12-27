@@ -220,6 +220,53 @@ fn rmsnorm_bwd_dgain_partial_kernel<EDy: Float, EX: Float>(
     }
 }
 
+/// Coalesced 2D Split-K column sum across `N` rows: `partial[split, c] = sum_{r in split} f32(x[r, c])`.
+/// Portable alternative to `cubek_reduce`'s perpendicular `PlaneReduceBlueprint` (`OpGroupNonUniformFAdd`),
+/// which avoids AMD Windows `amdvlk64.dll` subgroup TDR hangs and skips autotune overhead on all backends.
+/// Buffers: 1 in + 1 out = 2 (<= 8). Shared memory: 1 KB.
+#[cube(launch)]
+fn sum_dim0_partial_kernel<E: Float>(
+    x: &Tensor<E>,             // [N, C]
+    partial: &mut Tensor<f32>, // [n_splits, C]
+    #[define(E)] _dtype: ElemType,
+) {
+    let c_base = (CUBE_POS_X as usize) * 32usize;
+    let split = CUBE_POS_Y as usize;
+    let n_splits = CUBE_COUNT_Y as usize;
+    let tid = UNIT_POS_X as usize;
+    let col = tid % 32usize;
+    let ry = tid / 32usize; // 0..8
+    let c_idx = c_base + col;
+
+    let n_rows = x.shape(0);
+    let c_len = x.shape(1);
+    let x_s0 = x.stride(0);
+    let r_start = (split * n_rows) / n_splits;
+    let r_end = ((split + 1usize) * n_rows) / n_splits;
+
+    let mut s_acc = Shared::<[f32]>::new_slice(256usize); // 8 * 32
+
+    let mut acc = f32::new(0.0_f32);
+    if c_idx < c_len {
+        let mut r = r_start + ry;
+        while r < r_end {
+            acc = acc + f32::cast_from(x[r * x_s0 + c_idx]);
+            r += 8usize;
+        }
+    }
+    s_acc[ry * 32usize + col] = acc;
+    sync_cube();
+
+    if ry == 0 && c_idx < c_len {
+        let mut sum = f32::new(0.0_f32);
+        for k in 0..8usize {
+            sum = sum + s_acc[k * 32usize + col];
+        }
+        let p_idx = split * partial.stride(0) + c_idx;
+        partial[p_idx] = sum;
+    }
+}
+
 /// Final deterministic reduction `[n_splits, D] -> [D]` for Split-K `rmsnorm_bwd_dgain`.
 #[cube(launch)]
 fn rmsnorm_bwd_dgain_reduce_kernel(
@@ -3602,4 +3649,100 @@ pub fn fused_embedding_bwd_add_f32(
         }),
     );
     Ok(BurnTensor::<1>::from_primitive::<Cube>(outputs.pop().unwrap()))
+}
+
+/// Deterministic, subgroup-free 2D column sum `x [N, C] -> out [C]` in FP32.
+/// Avoids Burn/CubeCL perpendicular `PlaneReduceBlueprint` (`OpGroupNonUniformFAdd`) which
+/// triggers WDDM TDR hangs on Windows AMD `amdvlk64.dll` and eliminates reduce autotune overhead.
+pub fn fused_sum_dim0_2d(x: BurnTensor<2>) -> BurnTensor<1> {
+    let [n, c] = x.dims();
+    if n == 0 || c == 0 {
+        return BurnTensor::<1>::zeros([c], &x.device());
+    }
+    let x_dt = x.dtype();
+    if let Ok(x_ft) = x.clone().try_into_primitive::<Cube>() {
+        let client = x_ft.client.clone();
+        let stream = StreamId::current();
+        let x_ir = x_ft.into_ir();
+        let out_ir = TensorIr::uninit(client.create_empty_handle(), Shape::new([c]), DType::F32);
+        let out_id = out_ir.id;
+        let op_ir = OperationIr::Custom(CustomOpIr::new(
+            "cg_sum_dim0_2d",
+            &[x_ir.clone()],
+            &[out_ir],
+        ));
+        let mut outputs = client.register(
+            stream,
+            op_ir,
+            OperationFn(move |handles: &mut CubeHandleContainer| {
+                let x_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&x_ir));
+                let c_client = x_c.client.clone();
+                let c_dev = x_c.device.clone();
+                let out_c =
+                    empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new([c]), DType::F32);
+                let c_blocks = ((c + 31) / 32).max(1) as u32;
+                let row_splits: usize = if n >= 1024 {
+                    ((128usize + c_blocks as usize - 1) / (c_blocks as usize).max(1))
+                        .clamp(1, 32)
+                        .min(n / 256)
+                        .max(1)
+                } else {
+                    1
+                };
+                let partial_c = empty_device_dtype(
+                    c_client.clone(),
+                    c_dev,
+                    Shape::new([row_splits, c]),
+                    DType::F32,
+                );
+                sum_dim0_partial_kernel::launch(
+                    &c_client,
+                    CubeCount::Static(c_blocks, row_splits as u32, 1),
+                    CubeDim::new_1d(256),
+                    x_c.into_tensor_arg(),
+                    partial_c.clone().into_tensor_arg(),
+                    dtype_to_storage_type(x_dt),
+                );
+                rmsnorm_bwd_dgain_reduce_kernel::launch(
+                    &c_client,
+                    CubeCount::Static(((c + 255) / 256).max(1) as u32, 1, 1),
+                    CubeDim::new_1d(256),
+                    partial_c.into_tensor_arg(),
+                    out_c.clone().into_tensor_arg(),
+                );
+                handles.register_float_tensor::<CubeBackend>(&out_id, out_c);
+                Ok(())
+            }),
+        );
+        return BurnTensor::<1>::from_primitive::<Cube>(outputs.pop().unwrap());
+    }
+    cast_to(x, DType::F32).sum_dim(0).reshape([c])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fused_sum_dim0_2d;
+    use burn::tensor::{Device, Tensor as BurnTensor, TensorData};
+
+    #[test]
+    fn fused_sum_dim0_2d_matches_cpu_reference() {
+        let dev = Device::flex();
+        let rows = 37usize;
+        let cols = 19usize;
+        let mut data = Vec::with_capacity(rows * cols);
+        let mut expected = vec![0.0f32; cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                let v = ((r * 7 + c * 13) as f32 * 0.125).sin();
+                data.push(v);
+                expected[c] += v;
+            }
+        }
+        let x = BurnTensor::<2>::from_data(TensorData::new(data, [rows, cols]), &dev);
+        let got: Vec<f32> = fused_sum_dim0_2d(x).into_data().try_to_vec::<f32>().unwrap();
+        assert_eq!(got.len(), cols);
+        for (a, b) in got.iter().zip(expected.iter()) {
+            assert!((a - b).abs() < 1e-4, "mismatch: got {a}, expected {b}");
+        }
+    }
 }
