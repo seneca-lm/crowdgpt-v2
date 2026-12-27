@@ -370,50 +370,57 @@ function Invoke-TrackedProcess {
     $outTask = $proc.StandardOutput.ReadToEndAsync()
     $errReader = $proc.StandardError
     $errTask = $errReader.ReadLineAsync()
+    $lastSample = [DateTime]::MinValue
 
     while (-not $proc.HasExited) {
-        if ($errTask.IsCompleted) {
-            $line = $errTask.Result
+        while ($null -ne $errTask -and $errTask.IsCompleted) {
+            $line = $errTask.GetAwaiter().GetResult()
             if ($null -ne $line) {
                 $stderrBuf.Add($line)
                 if ($line -match '^\[(bench|diag|gate0|vram|backend|check)') {
                     Write-Host ("    " + $line) -ForegroundColor DarkCyan
                 }
                 $errTask = $errReader.ReadLineAsync()
+            } else {
+                $errTask = $null
             }
         }
-        if ($SampleNvidiaVram -and $NvidiaSmi) {
+        if ($SampleNvidiaVram -and $NvidiaSmi -and (((Get-Date) - $lastSample).TotalMilliseconds -ge 1000)) {
+            $lastSample = Get-Date
             try {
                 $sample = & $NvidiaSmi.Source --query-gpu=memory.used,temperature.gpu,power.draw --format=csv,noheader,nounits 2>$null | Select-Object -First 1
                 if ($null -ne $sample) {
                     $sp = ("$sample").Split(",")
                     if ($sp.Count -ge 3) {
-                        $m = 0; $t = 0; $pw = 0.0
-                        if ([int]::TryParse(("$($sp[0])").Trim(), [ref]$m) -and $m -gt $peakMem) { $peakMem = $m }
-                        if ([int]::TryParse(("$($sp[1])").Trim(), [ref]$t) -and $t -gt $peakTemp) { $peakTemp = $t }
+                        $m = 0.0; $t = 0.0; $pw = 0.0
+                        if ([double]::TryParse(("$($sp[0])").Trim(), [System.Globalization.CultureInfo]::InvariantCulture, [ref]$m) -and [int][Math]::Round($m) -gt $peakMem) { $peakMem = [int][Math]::Round($m) }
+                        if ([double]::TryParse(("$($sp[1])").Trim(), [System.Globalization.CultureInfo]::InvariantCulture, [ref]$t) -and [int][Math]::Round($t) -gt $peakTemp) { $peakTemp = [int][Math]::Round($t) }
                         if ([double]::TryParse(("$($sp[2])").Trim(), [System.Globalization.CultureInfo]::InvariantCulture, [ref]$pw) -and $pw -gt $peakPwr) { $peakPwr = $pw }
                     }
                 }
             } catch {}
         }
-        Start-Sleep -Milliseconds 150
+        Start-Sleep -Milliseconds 100
     }
-    if ($errTask.IsCompleted -and $null -ne $errTask.Result) {
-        $stderrBuf.Add($errTask.Result)
-        if ($errTask.Result -match '^\[(bench|diag|gate0|vram|backend|check)') {
-            Write-Host ("    " + $errTask.Result) -ForegroundColor DarkCyan
-        }
-    }
-    while (-not $errReader.EndOfStream) {
-        $line = $errReader.ReadLine()
-        if ($null -ne $line) {
-            $stderrBuf.Add($line)
-            if ($line -match '^\[(bench|diag|gate0|vram|backend|check)') {
-                Write-Host ("    " + $line) -ForegroundColor DarkCyan
+    # Always await any in-flight ReadLineAsync() before reading remaining lines synchronously
+    if ($null -ne $errTask) {
+        $pendingLine = $errTask.GetAwaiter().GetResult()
+        $errTask = $null
+        if ($null -ne $pendingLine) {
+            $stderrBuf.Add($pendingLine)
+            if ($pendingLine -match '^\[(bench|diag|gate0|vram|backend|check)') {
+                Write-Host ("    " + $pendingLine) -ForegroundColor DarkCyan
             }
         }
     }
+    while ($null -ne ($line = $errReader.ReadLine())) {
+        $stderrBuf.Add($line)
+        if ($line -match '^\[(bench|diag|gate0|vram|backend|check)') {
+            Write-Host ("    " + $line) -ForegroundColor DarkCyan
+        }
+    }
     $outStr = $outTask.GetAwaiter().GetResult()
+    $proc.WaitForExit()
     if ($outStr) { $stdoutBuf.Add($outStr) }
     $elapsedSec = ((Get-Date) - $tRun).TotalSeconds
 
@@ -500,7 +507,8 @@ foreach ($step in $Plan) {
                     $tps = if ($j.tok_s) { [double]$j.tok_s } else { [double]$j.calibrated_tok_s }
                     $Summary.CudaAutoTokS = $tps
                     if ($r.PeakMemMiB -gt 0) { $Summary.CudaPeakVramMiB = $r.PeakMemMiB }
-                    Write-Both ("  [RESULT] CUDA Auto/cuDNN: {0:N1} tok/s | Peak VRAM: {1} MiB | Max Temp: {2} C | Max Power: {3} W" -f $tps, $r.PeakMemMiB, $r.PeakTempC, $r.PeakPowerW) "Green"
+                    $tempStr = if ($r.PeakTempC -gt 0) { "$($r.PeakTempC) C" } else { "N/A" }
+                    Write-Both ("  [RESULT] CUDA Auto/cuDNN: {0:N1} tok/s | Peak VRAM: {1} MiB | Max Temp: {2} | Max Power: {3} W" -f $tps, $r.PeakMemMiB, $tempStr, $r.PeakPowerW) "Green"
                 } catch {
                     Write-Both "  [OK] CUDA Auto benchmark complete." "Green"
                 }
