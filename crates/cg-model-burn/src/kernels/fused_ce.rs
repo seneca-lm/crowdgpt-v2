@@ -56,20 +56,41 @@ fn fused_ce_zloss_kernel<E: Float, I: Numeric>(
     let mut local_max = f32::new(-1.0e30_f32);
     let mut local_sum = zero;
 
-    if tid < v_len {
-        local_max = f32::cast_from(logits[l_base + tid]);
-        local_sum = one;
-        let mut c = tid + bs_rt;
-        while c < v_len {
-            let x = f32::cast_from(logits[l_base + c]);
-            if x > local_max {
-                local_sum = local_sum * (local_max - x).exp() + one;
-                local_max = x;
-            } else {
-                local_sum = local_sum + (x - local_max).exp();
+    let step4 = bs_rt * 4usize;
+    let mut c = tid;
+    while c + bs_rt * 3usize < v_len {
+        let x0 = f32::cast_from(logits[l_base + c]);
+        let x1 = f32::cast_from(logits[l_base + c + bs_rt]);
+        let x2 = f32::cast_from(logits[l_base + c + bs_rt * 2usize]);
+        let x3 = f32::cast_from(logits[l_base + c + bs_rt * 3usize]);
+        let m01 = if x0 > x1 { x0 } else { x1 };
+        let m23 = if x2 > x3 { x2 } else { x3 };
+        let m4 = if m01 > m23 { m01 } else { m23 };
+        if m4 > local_max {
+            if local_sum > zero {
+                local_sum = local_sum * (local_max - m4).exp();
             }
-            c += bs_rt;
+            local_max = m4;
         }
+        local_sum = local_sum
+            + (x0 - local_max).exp()
+            + (x1 - local_max).exp()
+            + (x2 - local_max).exp()
+            + (x3 - local_max).exp();
+        c += step4;
+    }
+    while c < v_len {
+        let x = f32::cast_from(logits[l_base + c]);
+        if local_sum == zero {
+            local_max = x;
+            local_sum = one;
+        } else if x > local_max {
+            local_sum = local_sum * (local_max - x).exp() + one;
+            local_max = x;
+        } else {
+            local_sum = local_sum + (x - local_max).exp();
+        }
+        c += bs_rt;
     }
 
     s_max[tid] = local_max;
@@ -115,6 +136,17 @@ fn fused_ce_zloss_kernel<E: Float, I: Numeric>(
     let z_factor = one + f32::new(2.0_f32) * z_weight * lse;
     let coeff = z_factor * grad_scale;
     let mut col = tid;
+    while col + bs_rt * 3usize < v_len {
+        let x0 = f32::cast_from(logits[l_base + col]);
+        let x1 = f32::cast_from(logits[l_base + col + bs_rt]);
+        let x2 = f32::cast_from(logits[l_base + col + bs_rt * 2usize]);
+        let x3 = f32::cast_from(logits[l_base + col + bs_rt * 3usize]);
+        d_logits[dl_base + col] = E::cast_from((x0 - lse).exp() * coeff);
+        d_logits[dl_base + col + bs_rt] = E::cast_from((x1 - lse).exp() * coeff);
+        d_logits[dl_base + col + bs_rt * 2usize] = E::cast_from((x2 - lse).exp() * coeff);
+        d_logits[dl_base + col + bs_rt * 3usize] = E::cast_from((x3 - lse).exp() * coeff);
+        col += step4;
+    }
     while col < v_len {
         let x = f32::cast_from(logits[l_base + col]);
         let g_scaled = (x - lse).exp() * coeff;
@@ -157,20 +189,41 @@ fn fused_ce_zloss_inplace_kernel<E: Float, I: Numeric>(
     let mut local_max = f32::new(-1.0e30_f32);
     let mut local_sum = zero;
 
-    if tid < v_len {
-        local_max = f32::cast_from(logits[l_base + tid]);
-        local_sum = one;
-        let mut c = tid + bs_rt;
-        while c < v_len {
-            let x = f32::cast_from(logits[l_base + c]);
-            if x > local_max {
-                local_sum = local_sum * (local_max - x).exp() + one;
-                local_max = x;
-            } else {
-                local_sum = local_sum + (x - local_max).exp();
+    let step4 = bs_rt * 4usize;
+    let mut c = tid;
+    while c + bs_rt * 3usize < v_len {
+        let x0 = f32::cast_from(logits[l_base + c]);
+        let x1 = f32::cast_from(logits[l_base + c + bs_rt]);
+        let x2 = f32::cast_from(logits[l_base + c + bs_rt * 2usize]);
+        let x3 = f32::cast_from(logits[l_base + c + bs_rt * 3usize]);
+        let m01 = if x0 > x1 { x0 } else { x1 };
+        let m23 = if x2 > x3 { x2 } else { x3 };
+        let m4 = if m01 > m23 { m01 } else { m23 };
+        if m4 > local_max {
+            if local_sum > zero {
+                local_sum = local_sum * (local_max - m4).exp();
             }
-            c += bs_rt;
+            local_max = m4;
         }
+        local_sum = local_sum
+            + (x0 - local_max).exp()
+            + (x1 - local_max).exp()
+            + (x2 - local_max).exp()
+            + (x3 - local_max).exp();
+        c += step4;
+    }
+    while c < v_len {
+        let x = f32::cast_from(logits[l_base + c]);
+        if local_sum == zero {
+            local_max = x;
+            local_sum = one;
+        } else if x > local_max {
+            local_sum = local_sum * (local_max - x).exp() + one;
+            local_max = x;
+        } else {
+            local_sum = local_sum + (x - local_max).exp();
+        }
+        c += bs_rt;
     }
 
     s_max[tid] = local_max;
@@ -217,6 +270,17 @@ fn fused_ce_zloss_inplace_kernel<E: Float, I: Numeric>(
     let z_factor = one + f32::new(2.0_f32) * z_weight * lse;
     let coeff = z_factor * grad_scale;
     let mut col = tid;
+    while col + bs_rt * 3usize < v_len {
+        let x0 = f32::cast_from(logits[l_base + col]);
+        let x1 = f32::cast_from(logits[l_base + col + bs_rt]);
+        let x2 = f32::cast_from(logits[l_base + col + bs_rt * 2usize]);
+        let x3 = f32::cast_from(logits[l_base + col + bs_rt * 3usize]);
+        logits[l_base + col] = E::cast_from((x0 - lse).exp() * coeff);
+        logits[l_base + col + bs_rt] = E::cast_from((x1 - lse).exp() * coeff);
+        logits[l_base + col + bs_rt * 2usize] = E::cast_from((x2 - lse).exp() * coeff);
+        logits[l_base + col + bs_rt * 3usize] = E::cast_from((x3 - lse).exp() * coeff);
+        col += step4;
+    }
     while col < v_len {
         let x = f32::cast_from(logits[l_base + col]);
         logits[l_base + col] = E::cast_from((x - lse).exp() * coeff);

@@ -8,6 +8,7 @@ use cg_client::{
         ReleaseArtifact, ReleaseManifest, check_or_apply_update, current_target_triple,
         sign_release_manifest,
     },
+    v17_coord::{V17ClientConfig, V17CoordinatorClient},
     web::spawn_web_dashboard,
 };
 use cg_engine::{BackendChoice, ComputeEngine, PrecisionMode};
@@ -423,7 +424,7 @@ async fn main() -> Result<()> {
             vram_gb,
             v17,
             anon,
-            state_dir: _,
+            state_dir,
             offline_v17_model,
             offline_v17_engram,
             offline_steps,
@@ -492,7 +493,30 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
 
-            // Live coordinator mode: connect via VolunteerWorker emitting burn_backend.py status lines
+            // Live CrowdGPT v1.7 coordinator mode (`--v17`): exact `/fl/round_status`, `/fl/task`,
+            // HF content-addressed blob cache, Range-GET shards, SPK3/SPK2 + Engram Q4/BF16,
+            // direct & chunked `/fl/submit`, and `burn_backend.py` log lines.
+            if v17 {
+                let token = std::env::var("CROWDGPT_TOKEN").ok().filter(|s| !s.is_empty());
+                let resolved_state_dir = state_dir.unwrap_or_else(|| PathBuf::from("./crowdgpt-v17-state"));
+                let mut client = V17CoordinatorClient::new(V17ClientConfig {
+                    server_url: server,
+                    device,
+                    layout,
+                    vram_limit_bytes,
+                    max_rounds: rounds,
+                    token,
+                    anon,
+                    state_dir: resolved_state_dir,
+                    requested_batch: batch,
+                    default_seq_len: seq_len,
+                    spec,
+                })?;
+                client.run_loop().await?;
+                return Ok(());
+            }
+
+            // Live v2 coordinator mode: connect via VolunteerWorker emitting burn_backend.py status lines
             let volunteer_id = if anon {
                 format!("anon-{}", unix_now_secs() % 1_000_000)
             } else {

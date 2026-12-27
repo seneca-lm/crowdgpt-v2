@@ -22,6 +22,8 @@ cg-storage = { path = "../cg-storage" }
 clap.workspace = true
 crossterm.workspace = true
 ed25519-dalek.workspace = true
+flate2.workspace = true
+half.workspace = true
 hex.workspace = true
 ratatui.workspace = true
 reqwest.workspace = true

@@ -29,6 +29,7 @@ base64 = "0.22"
 clap = { version = "4.5", features = ["derive"] }
 crossterm = "0.28"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+flate2 = "1.1"
 half = "2.7"
 hex = "0.4"
 libloading = "0.8"

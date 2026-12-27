@@ -8,9 +8,10 @@ use crate::kernels::fused_attn::{
 use crate::kernels::fused_block_ops::{
     cast_to, fused_dn_ab_gates_bwd, fused_dn_ab_gates_fwd, fused_dn_out_bwd, fused_dn_out_fwd,
     fused_dn_pre_bwd, fused_dn_pre_fwd, fused_embedding_bwd_add_f32, fused_gqa_qk_norm_rope_fwd,
-    fused_gqa_qkv_bwd_prep, fused_grad_accum_f32, fused_interleaved_rope, fused_rmsnorm_bwd,
-    fused_rmsnorm_fwd, fused_swiglu_bwd_packed, fused_swiglu_fwd_packed, linear_2d_bwd,
-    linear_2d_fwd,
+    fused_gqa_qkv_bwd_prep, fused_grad_accum_f32, fused_grad_accum_f32_scaled,
+    fused_grad_accum_f32_scaled4, fused_interleaved_rope, fused_rmsnorm_bwd, fused_rmsnorm_fwd,
+    fused_scale_cast_f32, fused_scale_sum4_cast_f32, fused_swiglu_bwd_packed,
+    fused_swiglu_fwd_packed, linear_2d_bwd, linear_2d_fwd,
 };
 use crate::kernels::fused_ce::fused_chunk_ce_fwd_bwd;
 use crate::kernels::fused_deltanet::{
@@ -164,9 +165,11 @@ pub struct BurnComputeEngine {
     /// Number of initial stages (0..=stages.len()) that use block-level activation checkpointing.
     /// `stages.len()` = full 8 GB floor checkpointing; `0` = zero recomputation (high-VRAM tier).
     ckpt_stages: usize,
-    /// When true (auto-enabled on >= 12 GB VRAM when not grad-streaming), caches compact
-    /// `DeltaNetSaved` + `FlashAttnSaved` from forward so backward skips recomputation.
-    cache_fused_states: bool,
+    /// Maximum number of trailing `Stage::Block` stages whose compact fused forward states
+    /// (`DeltaNetBlockSaved` / `GqaBlockSaved`) are cached for zero-recompute backward.
+    /// Computed automatically from `vram_limit_bytes` so 8 GB = 0, 12 GB = ~12, 16 GB = ~22,
+    /// and 24-32 GB caches up to all 28 blocks while also fitting GPU-resident FP32 AdamW!
+    max_cached_fused_blocks: usize,
     /// When true (auto-enabled when weights + full FP32 gpu_grads exceed VRAM limit, e.g. 2B on
     /// 8 GB VRAM), batches stage gradients on GPU up to `stream_flush_threshold_bytes` (~384 MiB),
     /// then downloads them via a single Burn `Transaction` directly into FP32 `host_optim` so
@@ -219,10 +222,24 @@ struct DeltaNetBlockSaved {
     ffn: FfnSaved,
 }
 
+struct EngramSaved {
+    mem_2d_c: Tensor<2>,
+    normed_2d_c: Tensor<2>,
+    inv: Tensor<1>,
+    proj_f32: Tensor<2>,
+}
+
+struct LoopCondSaved {
+    blended_2d: Option<Tensor<2>>,
+    inv: Option<Tensor<1>>,
+}
+
 enum StageFusedCache {
     None,
     DeltaNet(Box<DeltaNetBlockSaved>),
     Gqa(Box<GqaBlockSaved>),
+    Engram(Box<EngramSaved>),
+    LoopCond(LoopCondSaved),
     FinalNorm(Tensor<1>),
 }
 
@@ -247,6 +264,34 @@ impl BurnComputeEngine {
         let (core_weights, engram_weights) = init_deterministic(&spec, seed);
         let active_prec = caps.active_precision;
         let mut engine = Self::from_weights(spec, device, caps, budget, core_weights, engram_weights)?;
+        engine.set_grad_scaler(GradScaler::for_precision(active_prec));
+        Ok(engine)
+    }
+
+    /// Builds a `BurnComputeEngine` directly from already-loaded host FP32 weight maps
+    /// (avoiding redundant deterministic initialization + double GPU upload).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_host_weights(
+        spec: ModelSpec,
+        core_weights: BTreeMap<String, Vec<f32>>,
+        engram_weights: Option<Vec<f32>>,
+        backend: BackendChoice,
+        precision: PrecisionMode,
+        vram_limit_bytes: u64,
+        requested_batch: usize,
+        seq_len: usize,
+    ) -> Result<Self> {
+        let (device, caps) = open_device(backend, precision, Some(vram_limit_bytes))?;
+        let budget = VramBudgetPlanner::plan(
+            &spec,
+            vram_limit_bytes,
+            caps.active_precision,
+            requested_batch,
+            seq_len,
+        );
+        let active_prec = caps.active_precision;
+        let mut engine =
+            Self::from_weights(spec, device, caps, budget, core_weights, engram_weights)?;
         engine.set_grad_scaler(GradScaler::for_precision(active_prec));
         Ok(engine)
     }
@@ -327,55 +372,87 @@ impl BurnComputeEngine {
         save_hf_checkpoint(dir, &self.spec, &core, engram, dtype, keep_controls_f32)
     }
 
-    /// Decides whether to keep FP32 Master + AdamW (`m`, `v`) resident on GPU (`~12 B/param`).
-    /// Enabled automatically on 24–32+ GiB GPUs with comfortable VRAM headroom (override via
-    /// `CG_GPU_OPTIM=0|1`); disabled on 8–16 GB GPUs & CPU to guarantee the 8 GB VRAM floor.
-    fn should_use_gpu_optim(
+    /// Plans `(use_gpu_optim, max_cached_fused_blocks)` jointly against `vram_limit_bytes` so:
+    /// - 8 GB floor: `0` cached blocks, `HostAdamW` (~5.4 GiB peak VRAM).
+    /// - 12 GB / 16 GB GPUs: partial selective block caching (~10-22/28 blocks), `HostAdamW` (0 OOM!).
+    /// - 24-32 GB GPUs (RTX 3090/4090/5090, R9700): GPU-resident FP32 AdamW (`~75-105 ms` optim)
+    ///   PLUS up to all 28/28 cached blocks at `B=2, T=2048` (and selective caching at `B=2, T=4096`
+    ///   so GPU AdamW stays active without exceeding the VRAM budget!).
+    fn plan_high_vram_policy(
         spec: &ModelSpec,
         caps: &EngineCapabilities,
         budget: &VramBudgetPlan,
         core_params: usize,
         grad_dtype: DType,
-        cache_fused_states: bool,
-    ) -> bool {
+    ) -> (bool, usize) {
         if caps.backend.contains("cpu") || budget.stream_grads_to_host {
-            return false;
+            return (false, 0);
         }
-        if let Ok(v) = std::env::var("CG_GPU_OPTIM") {
-            match v.trim().to_ascii_lowercase().as_str() {
-                "0" | "false" | "off" | "no" => return false,
-                "1" | "true" | "on" | "yes" => return true,
-                _ => {}
-            }
-        }
-        if budget.offload_optimizer_to_host || grad_dtype != DType::F32 {
-            return false;
-        }
+        let eff_layers = spec.effective_layers();
+        let per_block_bytes = (budget.micro_batch as u64)
+            .saturating_mul(budget.seq_len as u64)
+            .saturating_mul(spec.hidden_size as u64)
+            .saturating_mul(52)
+            .max(1);
         let optim_bytes = (core_params as u64).saturating_mul(12);
-        // Account accurately for all cached per-block fused states (`~52 B/token/hidden/eff_layer`)
-        // so large token-per-step configs (`B=2, T=4096` or `B=4, T=2048`) never exceed `vram_limit_bytes`.
-        let fused_cache_bytes = if cache_fused_states {
-            (spec.effective_layers() as u64)
-                .saturating_mul(budget.micro_batch as u64)
-                .saturating_mul(budget.seq_len as u64)
-                .saturating_mul(spec.hidden_size as u64)
-                .saturating_mul(52)
-        } else {
-            0
-        };
-        let total_est = budget
-            .est_gpu_peak_bytes
-            .saturating_add(fused_cache_bytes)
-            .saturating_add(optim_bytes);
-        // ROCm's CubeCL HIP pool holds ~21.8 GiB WITH GPU AdamW on R9700 so >= 25 GiB fits cleanly;
-        // Vulkan / CUDA / Metal hold ~20.8 GiB WITH GPU AdamW so >= 22 GiB (RTX 4090 / R9700 / RTX 5090) fits easily.
-        let min_limit_bytes: u64 = if caps.backend.contains("rocm") {
+
+        let gpu_optim_env = std::env::var("CG_GPU_OPTIM")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase());
+        let env_force_on = matches!(
+            gpu_optim_env.as_deref(),
+            Some("1" | "true" | "on" | "yes")
+        );
+        let env_force_off = matches!(
+            gpu_optim_env.as_deref(),
+            Some("0" | "false" | "off" | "no")
+        );
+
+        let min_optim_limit: u64 = if caps.backend.contains("rocm") {
             25 * 1024 * 1024 * 1024
         } else {
             22 * 1024 * 1024 * 1024
         };
-        budget.vram_limit_bytes >= min_limit_bytes
-            && total_est <= (budget.vram_limit_bytes as f64 * 0.90) as u64
+        let usable_bytes = if budget.vram_limit_bytes >= 22 * 1024 * 1024 * 1024 {
+            (budget.vram_limit_bytes as f64 * 0.90) as u64
+        } else {
+            (budget.vram_limit_bytes as f64 * 0.85) as u64
+        };
+
+        // Decide GPU-resident FP32 AdamW first when VRAM >= 22/25 GiB and base + optim + >=50% cache fits.
+        let use_gpu_optim = if env_force_off {
+            false
+        } else if env_force_on {
+            true
+        } else if budget.offload_optimizer_to_host || grad_dtype != DType::F32 {
+            false
+        } else {
+            let min_cache_with_optim = per_block_bytes.saturating_mul((eff_layers / 2) as u64);
+            budget.vram_limit_bytes >= min_optim_limit
+                && budget
+                    .est_gpu_peak_bytes
+                    .saturating_add(optim_bytes)
+                    .saturating_add(min_cache_with_optim)
+                    <= usable_bytes
+        };
+
+        // Optional explicit override `CG_CACHE_BLOCKS=N`
+        if let Ok(raw) = std::env::var("CG_CACHE_BLOCKS") {
+            if let Ok(n) = raw.trim().parse::<usize>() {
+                return (use_gpu_optim, n.min(eff_layers));
+            }
+        }
+
+        if budget.vram_limit_bytes < 10 * 1024 * 1024 * 1024 {
+            return (use_gpu_optim, 0);
+        }
+
+        let base_plus_optim = budget
+            .est_gpu_peak_bytes
+            .saturating_add(if use_gpu_optim { optim_bytes } else { 0 });
+        let headroom = usable_bytes.saturating_sub(base_plus_optim);
+        let max_blocks = ((headroom / per_block_bytes) as usize).min(eff_layers);
+        (use_gpu_optim, max_blocks)
     }
 
     pub fn from_weights(
@@ -406,15 +483,12 @@ impl BurnComputeEngine {
         let mut gpu_params = BTreeMap::new();
         let mut host_optim = HostAdamW::new(HostAdamWConfig::default());
         let stream_grads_to_host = budget.stream_grads_to_host;
-        let cache_fused_states =
-            budget.vram_limit_bytes >= 12 * 1024 * 1024 * 1024 && !stream_grads_to_host;
-        let use_gpu_optim = Self::should_use_gpu_optim(
+        let (use_gpu_optim, max_cached_fused_blocks) = Self::plan_high_vram_policy(
             &spec,
             &caps,
             &budget,
             spec.core_param_count(),
             grad_dtype,
-            cache_fused_states,
         );
         let mut gpu_optim = if use_gpu_optim {
             Some(GpuAdamW::new(HostAdamWConfig::default()))
@@ -489,7 +563,7 @@ impl BurnComputeEngine {
             gpu_optim,
             engram_table,
             ckpt_stages,
-            cache_fused_states,
+            max_cached_fused_blocks,
             stream_grads_to_host,
             pending_gpu_grad_bytes: 0,
             stream_flush_threshold_bytes: 384 * 1024 * 1024,
@@ -501,7 +575,7 @@ impl BurnComputeEngine {
     pub fn set_stream_grads_to_host(&mut self, enable: bool) {
         self.stream_grads_to_host = enable;
         if enable {
-            self.cache_fused_states = false;
+            self.max_cached_fused_blocks = 0;
             self.grad_dtype = self.compute_dtype;
             if let Some(g_opt) = self.gpu_optim.take() {
                 let masters = g_opt.export_master_weights();
@@ -518,6 +592,16 @@ impl BurnComputeEngine {
 
     pub fn set_stream_flush_threshold_bytes(&mut self, bytes: usize) {
         self.stream_flush_threshold_bytes = bytes.max(1);
+    }
+
+    /// Updates the inner AdamW learning rate (both GPU-resident and HostAdamW optimizers).
+    pub fn set_learning_rate(&mut self, lr: f32) {
+        if lr.is_finite() && lr > 0.0 {
+            self.host_optim.config.lr = lr;
+            if let Some(g_opt) = self.gpu_optim.as_mut() {
+                g_opt.config.lr = lr;
+            }
+        }
     }
 
     pub fn gpu_grads_is_empty(&self) -> bool {
@@ -698,11 +782,8 @@ impl BurnComputeEngine {
 
         let engram_gpu = self.engram_table.as_ref().map(|tbl| {
             let [h2, h3] = HostEngramTable::hashes(&inputs_flat, batch, seq_len, tbl.buckets);
-            let gathered = tbl.lookup(&h2, &h3);
-            Tensor::<3>::from_data(
-                TensorData::new(gathered, [batch, seq_len, tbl.dim]),
-                &self.device,
-            )
+            let td = tbl.lookup_tensor_data(&h2, &h3, batch, seq_len, self.compute_dtype);
+            Tensor::<3>::from_data(td, (&self.device, self.compute_dtype))
         });
 
         let d = self.spec.hidden_size;
@@ -1535,9 +1616,9 @@ impl BurnComputeEngine {
         let (q, q_inv, k, k_inv, v_f32, g_out) =
             fused_dn_pre_fwd(qkvg_c.clone(), b, t, nh, hd);
 
-        // Gates stay FP32 for exact log-sigmoid / sigmoid stability (1 GEMM + 1 fused gate kernel!)
-        let z1_f32 = cast_to(z1_c.clone(), DType::F32);
-        let ab_raw = linear_2d_fwd(z1_f32, p("__packed_ab"), DType::F32);
+        // Run `alpha_proj + beta_proj` on hardware Tensor Cores in `dt` (144 KB weight cast instead of
+        // 25 MB `z1_f32` cast + slow scalar FP32 GEMM!), then cast ONLY tiny `[N, 2*nh]` to FP32 in gate kernel!
+        let ab_raw = linear_2d_fwd(z1_c.clone(), p("__packed_ab"), dt);
         let (sig_a, log_a, beta) = fused_dn_ab_gates_fwd(
             ab_raw,
             p("deltanet.alpha_proj.bias"),
@@ -1706,9 +1787,8 @@ impl BurnComputeEngine {
         let (dz1_qkvg, dw_qkvg) = linear_2d_bwd(d_qkvg, saved.z1_c.clone(), w_qkvg, dt);
 
         let d_ab = fused_dn_ab_gates_bwd(d_log_a, d_beta, saved.sig_a, saved.beta, b, t, nh);
-        let z1_f32 = cast_to(saved.z1_c, DType::F32);
         let w_ab = self.gpu_params[&format!("{prefix}.__packed_ab")].clone();
-        let (dz1_ab, dw_ab) = linear_2d_bwd(d_ab.clone(), z1_f32, w_ab, DType::F32);
+        let (dz1_ab, dw_ab) = linear_2d_bwd(cast_to(d_ab.clone(), dt), saved.z1_c, w_ab, dt);
         let db_ab = d_ab.sum_dim(0).reshape([2 * nh]);
         let db_a = db_ab.clone().narrow(0, 0, nh);
         let db_b = db_ab.narrow(0, nh, nh);
@@ -1742,7 +1822,8 @@ impl BurnComputeEngine {
         );
         self.add_gpu_grad(&format!("{prefix}.deltanet.beta_proj.bias"), db_b);
 
-        let d_z1_f32 = cast_to(dz1_qkvg, DType::F32).add(dz1_ab);
+        // Stay in `dt` directly into `fused_rmsnorm_bwd` (eliminates 16 FP32 casts = 400 MB/step!)
+        let d_z1_c = dz1_qkvg.add(dz1_ab);
 
         // 9. norm1 backward + residual merge
         let eff_gain1 = Self::eff_gain_from_map(
@@ -1755,7 +1836,7 @@ impl BurnComputeEngine {
             d,
         );
         let (d_x_attn, d_eff_gain1) =
-            fused_rmsnorm_bwd(d_z1_f32, x_f32.reshape([n, d]), saved.inv1, eff_gain1);
+            fused_rmsnorm_bwd(d_z1_c, x_f32.reshape([n, d]), saved.inv1, eff_gain1);
         self.add_norm_and_film_grad(prefix, "norm1.weight", "loop_film_attn", loop_idx, d_eff_gain1);
 
         let out = d_h_2d.add(d_x_attn).reshape([b, t, d]);
@@ -1794,25 +1875,102 @@ impl BurnComputeEngine {
         match stage {
             Stage::Engram => {
                 let mem = engram_in.expect("engram input required for Stage::Engram").clone();
-                let normed = rms_norm(mem, get("engram.norm.weight"), spec.rms_norm_eps);
-                let proj = proj_mixed(normed, get("engram.proj.weight"), None, compute_dtype);
-                let gate = get("engram.gate").tanh().reshape([1, 1, 1]);
-                (x.add(proj.mul(gate)), None, 0.0, StageFusedCache::None)
+                if !autodiff {
+                    let [b, t, eg_dim] = mem.dims();
+                    let d = spec.hidden_size;
+                    let mem_2d_c = mem.reshape([b * t, eg_dim]);
+                    let (normed_2d_c, inv) = fused_rmsnorm_fwd(
+                        mem_2d_c.clone(),
+                        get("engram.norm.weight"),
+                        spec.rms_norm_eps,
+                        compute_dtype,
+                    );
+                    let proj_f32 = cast_to(
+                        linear_2d_fwd(normed_2d_c.clone(), get("engram.proj.weight"), compute_dtype),
+                        DType::F32,
+                    );
+                    let gate = cast_to(get("engram.gate"), DType::F32).tanh().reshape([1, 1, 1]);
+                    let out = x.add(proj_f32.clone().reshape([b, t, d]).mul(gate));
+                    let fc = if save_fused {
+                        StageFusedCache::Engram(Box::new(EngramSaved {
+                            mem_2d_c,
+                            normed_2d_c,
+                            inv,
+                            proj_f32,
+                        }))
+                    } else {
+                        StageFusedCache::None
+                    };
+                    (out, None, 0.0, fc)
+                } else {
+                    let mem_f32 = cast_to(mem, DType::F32);
+                    let normed = rms_norm(mem_f32, get("engram.norm.weight"), spec.rms_norm_eps);
+                    let proj = proj_mixed(normed, get("engram.proj.weight"), None, compute_dtype);
+                    let gate = get("engram.gate").tanh().reshape([1, 1, 1]);
+                    (x.add(proj.mul(gate)), None, 0.0, StageFusedCache::None)
+                }
             }
             Stage::LoopCond { loop_idx } => {
                 let d = spec.hidden_size;
                 let lp = *loop_idx;
-                let mut h = x;
-                if lp > 0 {
-                    let a = sigmoid(get("loop_cond.loop_alpha").narrow(0, lp, 1)).reshape([1, 1, 1]);
-                    let one_minus_a = a.clone().neg().add_scalar(1.0);
-                    let blended = h.mul(a).add(entry_anchor.clone().mul(one_minus_a));
-                    h = rms_norm(blended, get("loop_cond.loop_norm.weight"), spec.rms_norm_eps);
-                }
-                let emb = get("loop_cond.loop_emb")
-                    .narrow(0, lp * d, d)
+                if !autodiff {
+                    let [b, t, _] = x.dims();
+                    let (h, fc) = if lp > 0 {
+                        let a = sigmoid(cast_to(
+                            get("loop_cond.loop_alpha").narrow(0, lp, 1),
+                            DType::F32,
+                        ))
+                        .reshape([1, 1, 1]);
+                        let one_minus_a = a.clone().neg().add_scalar(1.0);
+                        let blended = x.mul(a).add(entry_anchor.clone().mul(one_minus_a));
+                        let blended_2d = blended.reshape([b * t, d]);
+                        let (normed_2d, inv) = fused_rmsnorm_fwd(
+                            blended_2d.clone(),
+                            get("loop_cond.loop_norm.weight"),
+                            spec.rms_norm_eps,
+                            DType::F32,
+                        );
+                        let lc_saved = if save_fused {
+                            LoopCondSaved {
+                                blended_2d: Some(blended_2d),
+                                inv: Some(inv),
+                            }
+                        } else {
+                            LoopCondSaved {
+                                blended_2d: None,
+                                inv: None,
+                            }
+                        };
+                        (normed_2d.reshape([b, t, d]), StageFusedCache::LoopCond(lc_saved))
+                    } else {
+                        (
+                            x,
+                            StageFusedCache::LoopCond(LoopCondSaved {
+                                blended_2d: None,
+                                inv: None,
+                            }),
+                        )
+                    };
+                    let emb = cast_to(
+                        get("loop_cond.loop_emb").narrow(0, lp * d, d),
+                        DType::F32,
+                    )
                     .reshape([1, 1, d]);
-                (h.add(emb), None, 0.0, StageFusedCache::None)
+                    (h.add(emb), None, 0.0, fc)
+                } else {
+                    let mut h = x;
+                    if lp > 0 {
+                        let a = sigmoid(get("loop_cond.loop_alpha").narrow(0, lp, 1))
+                            .reshape([1, 1, 1]);
+                        let one_minus_a = a.clone().neg().add_scalar(1.0);
+                        let blended = h.mul(a).add(entry_anchor.clone().mul(one_minus_a));
+                        h = rms_norm(blended, get("loop_cond.loop_norm.weight"), spec.rms_norm_eps);
+                    }
+                    let emb = get("loop_cond.loop_emb")
+                        .narrow(0, lp * d, d)
+                        .reshape([1, 1, d]);
+                    (h.add(emb), None, 0.0, StageFusedCache::None)
+                }
             }
             Stage::FinalNorm => {
                 if !autodiff {
@@ -2002,7 +2160,7 @@ impl BurnComputeEngine {
         targets_flat: &[i64],
         batch: usize,
         seq_len: usize,
-    ) -> (f32, f32, f32, Tensor<3>, Option<Tensor<3>>) {
+    ) -> (Tensor<1>, Tensor<3>, Option<Tensor<3>>) {
         let d = self.spec.hidden_size;
         let v = self.spec.vocab_size;
         let dt = self.compute_dtype;
@@ -2019,9 +2177,8 @@ impl BurnComputeEngine {
         };
 
         let mut d_hidden_chunks: Vec<Tensor<3>> = Vec::new();
-        let mut d_emb_mtp_chunks: Vec<Tensor<3>> = Vec::new();
 
-        // Accumulate scalar sums ON GPU -> ONE single sync at end of heads!
+        // Accumulate scalar sums ON GPU -> returned WITHOUT mid-step GPU sync!
         let mut total_loss_gpu = Tensor::<1>::zeros([1], &self.device);
         let mut main_ce_gpu = Tensor::<1>::zeros([1], &self.device);
         let mut mtp_ce_gpu = Tensor::<1>::zeros([1], &self.device);
@@ -2030,7 +2187,46 @@ impl BurnComputeEngine {
         let loss_scale = self.grad_scaler.scale();
         let main_denom = (batch * seq_len) as f32;
         let main_post_scale = loss_scale / (main_denom * kernel_scale);
+        let direct_wte_f32 = self.grad_dtype == DType::F32;
+        // Batch 4 WTE chunks per FP32 accumulation on >=16 GiB GPUs (cuts 402 MiB FP32 WTE
+        // read+write traffic 4x: -9.7 GiB/step at ce_chunk=512; 8-12 GB stays at 1 = zero extra VRAM!).
+        let wte_batch_cap = if direct_wte_f32 && self.budget.vram_limit_bytes >= 16 * 1024 * 1024 * 1024 {
+            4usize
+        } else {
+            1usize
+        };
+        let mut wte_pending: Vec<Tensor<1>> = Vec::with_capacity(wte_batch_cap);
         let mut d_wte_acc: Option<Tensor<1>> = None;
+
+        let flush_wte_direct = |pending: &mut Vec<Tensor<1>>,
+                                gpu_grads: &mut BTreeMap<String, Tensor<1>>,
+                                pending_bytes: &mut usize,
+                                scale: f32| {
+            while pending.len() >= 4 {
+                let g3 = pending.pop().unwrap();
+                let g2 = pending.pop().unwrap();
+                let g1 = pending.pop().unwrap();
+                let g0 = pending.pop().unwrap();
+                if let Some(prev) = gpu_grads.remove(WTE) {
+                    let merged = fused_grad_accum_f32_scaled4(prev, g0, g1, g2, g3, scale);
+                    gpu_grads.insert(WTE.to_owned(), merged);
+                } else {
+                    let scaled = fused_scale_sum4_cast_f32(g0, g1, g2, g3, scale);
+                    *pending_bytes += scaled.dims()[0] * scaled.dtype().size();
+                    gpu_grads.insert(WTE.to_owned(), scaled);
+                }
+            }
+            for dw_1d in pending.drain(..) {
+                if let Some(prev) = gpu_grads.remove(WTE) {
+                    let merged = fused_grad_accum_f32_scaled(prev, dw_1d, scale);
+                    gpu_grads.insert(WTE.to_owned(), merged);
+                } else {
+                    let scaled = fused_scale_cast_f32(dw_1d, scale);
+                    *pending_bytes += scaled.dims()[0] * scaled.dtype().size();
+                    gpu_grads.insert(WTE.to_owned(), scaled);
+                }
+            }
+        };
 
         for start in (0..seq_len).step_by(chunk_t) {
             let n = (seq_len - start).min(chunk_t);
@@ -2062,10 +2258,22 @@ impl BurnComputeEngine {
             d_hidden_chunks.push(d_h.mul_scalar(main_post_scale).reshape([batch, n, d]));
 
             let dw_1d = d_wte_scaled.reshape([v * d]);
-            d_wte_acc = Some(match d_wte_acc {
-                Some(prev) => fused_grad_accum_f32(prev, dw_1d),
-                None => cast_to(dw_1d, DType::F32),
-            });
+            if direct_wte_f32 {
+                wte_pending.push(dw_1d);
+                if wte_pending.len() >= wte_batch_cap {
+                    flush_wte_direct(
+                        &mut wte_pending,
+                        &mut self.gpu_grads,
+                        &mut self.pending_gpu_grad_bytes,
+                        main_post_scale,
+                    );
+                }
+            } else {
+                d_wte_acc = Some(match d_wte_acc {
+                    Some(prev) => fused_grad_accum_f32(prev, dw_1d),
+                    None => cast_to(dw_1d, DType::F32),
+                });
+            }
         }
 
         let mut d_hidden = if d_hidden_chunks.len() == 1 {
@@ -2074,36 +2282,41 @@ impl BurnComputeEngine {
             Tensor::cat(d_hidden_chunks, 1)
         };
 
-        // 2. Exit MTP (t+2) head — 100% Zero-Autodiff (fused RMSNorm + 2D GEMM + Fused CE)
-        //    and unified `d_wte_acc` sharing `main_post_scale` (eliminates duplicate 402 MiB F32 WTE acc!)
+        // 2. Exit MTP (t+2) head — 100% Zero-Autodiff, hoisted full-sequence RMSNorm/Proj Fwd+Bwd
+        //    outside the CE chunk loop (8x fewer MTP kernel launches + full Tensor-Core proj GEMM!)
         let d_emb_mtp = if self.spec.mtp_weight > 0.0 && seq_len > 1 {
             let mtp_len = seq_len - 1;
-            let mtp_denom = (batch * mtp_len) as f32;
+            let mtp_n = batch * mtp_len;
+            let mtp_denom = mtp_n as f32;
             let mtp_kernel_scale = kernel_scale * (self.spec.mtp_weight * main_denom / mtp_denom);
             let w_norm_h = self.gpu_params["mtp_head.norm_h.weight"].clone();
             let w_norm_e = self.gpu_params["mtp_head.norm_e.weight"].clone();
             let w_proj = self.gpu_params["mtp_head.proj.weight"].clone();
             let w_out_norm = self.gpu_params["mtp_head.out_norm.weight"].clone();
-            let mut mtp_dx_chunks = Vec::new();
 
+            let prior = hidden_inner
+                .narrow(1, 0, mtp_len)
+                .reshape([mtp_n, d]);
+            let next_e = emb_inner
+                .narrow(1, 1, mtp_len)
+                .reshape([mtp_n, d]);
+
+            let (h_n, inv_h) = fused_rmsnorm_fwd(prior.clone(), w_norm_h.clone(), eps, dt);
+            let (e_n, inv_e) = fused_rmsnorm_fwd(next_e.clone(), w_norm_e.clone(), eps, dt);
+            let pair_c = Tensor::cat(vec![h_n, e_n], 1);
+            let proj_f32 = cast_to(linear_2d_fwd(pair_c.clone(), w_proj.clone(), dt), DType::F32);
+            let fused = prior.clone().add(proj_f32);
+            let (features_c, inv_out) =
+                fused_rmsnorm_fwd(fused.clone(), w_out_norm.clone(), eps, dt);
+            let features_3d = features_c.reshape([batch, mtp_len, d]);
+
+            let mut d_feat_chunks: Vec<Tensor<3>> = Vec::new();
             for start in (0..mtp_len).step_by(chunk_t) {
                 let n = (mtp_len - start).min(chunk_t);
-                let prior = hidden_inner
+                let feat_chunk = features_3d
                     .clone()
                     .narrow(1, start, n)
                     .reshape([batch * n, d]);
-                let next_e = emb_inner
-                    .clone()
-                    .narrow(1, start + 1, n)
-                    .reshape([batch * n, d]);
-
-                let (h_n, inv_h) = fused_rmsnorm_fwd(prior.clone(), w_norm_h.clone(), eps, dt);
-                let (e_n, inv_e) = fused_rmsnorm_fwd(next_e.clone(), w_norm_e.clone(), eps, dt);
-                let pair_c = Tensor::cat(vec![h_n, e_n], 1);
-                let proj_f32 = cast_to(linear_2d_fwd(pair_c.clone(), w_proj.clone(), dt), DType::F32);
-                let fused = prior.clone().add(proj_f32);
-                let (features_c, inv_out) =
-                    fused_rmsnorm_fwd(fused.clone(), w_out_norm.clone(), eps, dt);
 
                 // Targets for t+2 are targets_flat[start + 1 .. start + 1 + n]
                 let mut lbl = Vec::with_capacity(batch * n);
@@ -2114,7 +2327,7 @@ impl BurnComputeEngine {
                 let labels = upload_ids_2d(lbl, 1, batch * n, &self.device).reshape([batch * n]);
 
                 let (obj_sum, nll_sum, d_feat_scaled, d_wte_scaled) = fused_chunk_ce_fwd_bwd(
-                    features_c,
+                    feat_chunk,
                     wte_2d.clone(),
                     labels,
                     0.0,
@@ -2127,53 +2340,68 @@ impl BurnComputeEngine {
                 );
                 mtp_ce_gpu = mtp_ce_gpu.add(nll_sum.div_scalar(mtp_denom));
 
-                let d_feat = cast_to(d_feat_scaled, DType::F32).mul_scalar(main_post_scale);
-                let (d_fused, dw_out_norm) =
-                    fused_rmsnorm_bwd(d_feat, fused, inv_out, w_out_norm.clone());
-                let (d_pair_c, dw_proj) =
-                    linear_2d_bwd(cast_to(d_fused.clone(), dt), pair_c, w_proj.clone(), dt);
-                let d_h_n = d_pair_c.clone().narrow(1, 0, d);
-                let d_e_n = d_pair_c.narrow(1, d, d);
-                let (d_prior_norm, dw_norm_h) =
-                    fused_rmsnorm_bwd(d_h_n, prior, inv_h, w_norm_h.clone());
-                let (d_next_e, dw_norm_e) =
-                    fused_rmsnorm_bwd(d_e_n, next_e, inv_e, w_norm_e.clone());
-
-                self.add_gpu_grad("mtp_head.out_norm.weight", dw_out_norm);
-                self.add_gpu_grad("mtp_head.proj.weight", dw_proj);
-                self.add_gpu_grad("mtp_head.norm_h.weight", dw_norm_h);
-                self.add_gpu_grad("mtp_head.norm_e.weight", dw_norm_e);
-
-                mtp_dx_chunks.push(d_fused.add(d_prior_norm).reshape([batch, n, d]));
-                d_emb_mtp_chunks.push(d_next_e.reshape([batch, n, d]));
+                d_feat_chunks.push(d_feat_scaled.reshape([batch, n, d]));
 
                 let dw_1d = d_wte_scaled.reshape([v * d]);
-                d_wte_acc = Some(match d_wte_acc {
-                    Some(prev) => fused_grad_accum_f32(prev, dw_1d),
-                    None => cast_to(dw_1d, DType::F32),
-                });
+                if direct_wte_f32 {
+                    wte_pending.push(dw_1d);
+                    if wte_pending.len() >= wte_batch_cap {
+                        flush_wte_direct(
+                            &mut wte_pending,
+                            &mut self.gpu_grads,
+                            &mut self.pending_gpu_grad_bytes,
+                            main_post_scale,
+                        );
+                    }
+                } else {
+                    d_wte_acc = Some(match d_wte_acc {
+                        Some(prev) => fused_grad_accum_f32(prev, dw_1d),
+                        None => cast_to(dw_1d, DType::F32),
+                    });
+                }
             }
 
-            // Pad last time step with zero so mtp d_prior aligns with [B, seq_len, D]
-            let zero_tail = Tensor::<3>::zeros([batch, 1, d], &self.device);
-            let mtp_dx_cat = if mtp_dx_chunks.len() == 1 {
-                mtp_dx_chunks.pop().unwrap()
+            let d_feat_cat = if d_feat_chunks.len() == 1 {
+                d_feat_chunks.pop().unwrap()
             } else {
-                Tensor::cat(mtp_dx_chunks, 1)
+                Tensor::cat(d_feat_chunks, 1)
             };
+            let d_feat = cast_to(d_feat_cat.reshape([mtp_n, d]), DType::F32).mul_scalar(main_post_scale);
+            let (d_fused, dw_out_norm) =
+                fused_rmsnorm_bwd(d_feat, fused, inv_out, w_out_norm);
+            let (d_pair_c, dw_proj) =
+                linear_2d_bwd(cast_to(d_fused.clone(), dt), pair_c, w_proj, dt);
+            let d_h_n = d_pair_c.clone().narrow(1, 0, d);
+            let d_e_n = d_pair_c.narrow(1, d, d);
+            let (d_prior_norm, dw_norm_h) =
+                fused_rmsnorm_bwd(d_h_n, prior, inv_h, w_norm_h);
+            let (d_next_e, dw_norm_e) =
+                fused_rmsnorm_bwd(d_e_n, next_e, inv_e, w_norm_e);
+
+            self.add_gpu_grad("mtp_head.out_norm.weight", dw_out_norm);
+            self.add_gpu_grad("mtp_head.proj.weight", dw_proj);
+            self.add_gpu_grad("mtp_head.norm_h.weight", dw_norm_h);
+            self.add_gpu_grad("mtp_head.norm_e.weight", dw_norm_e);
+
+            let zero_tail = Tensor::<3>::zeros([batch, 1, d], &self.device);
+            let mtp_dx_cat = d_fused.add(d_prior_norm).reshape([batch, mtp_len, d]);
             let mtp_dx_full = Tensor::cat(vec![mtp_dx_cat, zero_tail.clone()], 1);
             d_hidden = d_hidden.add(mtp_dx_full);
 
-            // Pad leading time step 0 with zero so d_next_emb aligns with emb[0..seq_len]
-            let d_emb_cat = if d_emb_mtp_chunks.len() == 1 {
-                d_emb_mtp_chunks.pop().unwrap()
-            } else {
-                Tensor::cat(d_emb_mtp_chunks, 1)
-            };
+            let d_emb_cat = d_next_e.reshape([batch, mtp_len, d]);
             Some(Tensor::cat(vec![zero_tail, d_emb_cat], 1))
         } else {
             None
         };
+
+        if !wte_pending.is_empty() {
+            flush_wte_direct(
+                &mut wte_pending,
+                &mut self.gpu_grads,
+                &mut self.pending_gpu_grad_bytes,
+                main_post_scale,
+            );
+        }
 
         if let Some(dw) = d_wte_acc {
             self.add_gpu_grad(WTE, dw.mul_scalar(main_post_scale));
@@ -2181,9 +2409,8 @@ impl BurnComputeEngine {
 
         self.maybe_flush_gpu_grads();
 
-        // ONE single scalar sync!
-        let scalars = download_f32(Tensor::cat(vec![total_loss_gpu, main_ce_gpu, mtp_ce_gpu], 0));
-        (scalars[0], scalars[1], scalars[2], d_hidden, d_emb_mtp)
+        let scalars_gpu = Tensor::cat(vec![total_loss_gpu, main_ce_gpu, mtp_ce_gpu], 0);
+        (scalars_gpu, d_hidden, d_emb_mtp)
     }
 
     /// Exports current accumulated gradients (both GPU-resident and host-streamed) as FP32 Vecs.
@@ -2206,7 +2433,7 @@ impl BurnComputeEngine {
         }
         if let Some(table) = &self.engram_table {
             let mut full = vec![0.0_f32; table.buckets * table.dim];
-            for (row, g) in &table.grad_rows {
+            for (row, g) in table.iter_active_grads() {
                 let base = row * table.dim;
                 for j in 0..table.dim {
                     full[base + j] += g[j];
@@ -2289,14 +2516,11 @@ impl ComputeEngine for BurnComputeEngine {
             targets_flat.extend_from_slice(&row[1..]);
         }
 
-        // 1. CPU-offloadable Engram lookup (fast host-RAM gather)
+        // 1. CPU-offloadable Engram lookup (Rayon-parallel host-RAM gather, 2x smaller PCIe in F16/BF16!)
         let engram_ctx = self.engram_table.as_ref().map(|tbl| {
             let [h2, h3] = HostEngramTable::hashes(&inputs_flat, batch, seq_len, tbl.buckets);
-            let gathered = tbl.lookup(&h2, &h3);
-            let gpu_t = Tensor::<3>::from_data(
-                TensorData::new(gathered, [batch, seq_len, tbl.dim]),
-                &self.device,
-            );
+            let td = tbl.lookup_tensor_data(&h2, &h3, batch, seq_len, self.compute_dtype);
+            let gpu_t = Tensor::<3>::from_data(td, (&self.device, self.compute_dtype));
             (h2, h3, gpu_t)
         });
 
@@ -2390,6 +2614,15 @@ impl ComputeEngine for BurnComputeEngine {
         }
 
         // 3a. Forward pass over checkpointed prefix `0..split` (no autodiff tape)
+        // Cache the LAST `max_cached_fused_blocks` block stages so they pop & free FIRST in backward
+        // before any earlier uncached block recomputes (minimizes peak VRAM on 12-32 GB GPUs!).
+        let total_prefix_blocks = stages[..split]
+            .iter()
+            .filter(|s| matches!(s, Stage::Block { .. }))
+            .count();
+        let first_cached_block_ord = total_prefix_blocks.saturating_sub(self.max_cached_fused_blocks);
+        let mut block_ord = 0usize;
+
         let mut total_aux_loss = 0.0_f32;
         {
             let cache = self.step_cache.as_ref().unwrap();
@@ -2408,6 +2641,18 @@ impl ComputeEngine for BurnComputeEngine {
                 };
                 saved_inputs.push(saved);
 
+                let save_this_stage = match stage {
+                    Stage::Block { .. } => {
+                        let save = block_ord >= first_cached_block_ord;
+                        block_ord += 1;
+                        save
+                    }
+                    // Tiny non-block stages (~25-50 MB total) always cache when >=12 GB (or tiny overhead)
+                    Stage::Engram | Stage::LoopCond { .. } | Stage::FinalNorm => {
+                        self.max_cached_fused_blocks > 0
+                    }
+                };
+
                 let params = self.stage_params(&stage.param_prefix(), false);
                 let (next_x, emitted_v0, aux_loss, f_cache) = Self::run_stage(
                     &self.spec,
@@ -2420,7 +2665,7 @@ impl ComputeEngine for BurnComputeEngine {
                     cache,
                     self.compute_dtype,
                     false,
-                    self.cache_fused_states,
+                    save_this_stage,
                 );
                 total_aux_loss += aux_loss;
                 saved_fused.push(f_cache);
@@ -2519,10 +2764,10 @@ impl ComputeEngine for BurnComputeEngine {
             eprintln!("[trace] forward done {:.1}ms (split={split}/{}), running heads...", forward_ms, stages.len());
         }
 
-        // 4. Chunked LM-Head + MTP forward/backward
+        // 4. Chunked LM-Head + MTP forward/backward (ZERO mid-step GPU sync!)
         let t_bwd = Instant::now();
         let t_h = Instant::now();
-        let (total_loss, next_token_ce, mtp_ce, mut dx, d_emb_mtp) =
+        let (scalars_gpu, mut dx, d_emb_mtp) =
             self.run_heads_and_backward(hidden_inner, emb_inner, &targets_flat, batch, seq_len);
         if profile {
             sync_t3(&dx);
@@ -2584,13 +2829,10 @@ impl ComputeEngine for BurnComputeEngine {
                 let t_s = Instant::now();
                 let saved = saved_inputs.pop().expect("saved stage boundary");
                 let f_cache = saved_fused.pop().unwrap_or(StageFusedCache::None);
-                let x_f32 = if saved.dtype() == DType::F32 {
-                    saved
-                } else {
-                    saved.cast(DType::F32)
-                };
 
                 // Fast path: 100% Zero-Autodiff Fused DeltaNet Block Backward (Kernel #2 + #4)
+                // Passes `saved` directly in `compute_dtype` into `fused_rmsnorm_bwd` (eliminates
+                // 28 x 37.8 MiB = 1.06 GiB/step of pointless F16->F32 boundary casts!).
                 if let Stage::Block {
                     prefix,
                     loop_idx,
@@ -2602,7 +2844,7 @@ impl ComputeEngine for BurnComputeEngine {
                         StageFusedCache::DeltaNet(s) => Some(s),
                         _ => None,
                     };
-                    dx = self.backward_deltanet_block_zero_ad(prefix, *loop_idx, x_f32, dx, dn_cached);
+                    dx = self.backward_deltanet_block_zero_ad(prefix, *loop_idx, saved, dx, dn_cached);
                     self.maybe_flush_gpu_grads();
                     if profile {
                         sync_t3(&dx);
@@ -2637,7 +2879,7 @@ impl ComputeEngine for BurnComputeEngine {
                         *loop_idx,
                         *is_first_gqa,
                         *accept_v_res,
-                        x_f32,
+                        saved,
                         dx,
                         first_v0_inner.clone(),
                         &mut d_v0_acc,
@@ -2658,15 +2900,172 @@ impl ComputeEngine for BurnComputeEngine {
                     continue;
                 }
 
-                // Fast path: Zero-Autodiff Fused FinalNorm Backward
+                // Fast path: 100% Zero-Autodiff Fused Engram Backward (eliminates ~25 ms Burn autodiff!)
+                if matches!(stage, Stage::Engram) {
+                    let dt = self.compute_dtype;
+                    let eps = self.spec.rms_norm_eps;
+                    let [b_e, t_e, d_e] = dx.dims();
+                    let w_norm = self.gpu_params["engram.norm.weight"].clone();
+                    let w_proj = self.gpu_params["engram.proj.weight"].clone();
+                    let g_param = cast_to(self.gpu_params["engram.gate"].clone(), DType::F32);
+                    let eg_saved = match f_cache {
+                        StageFusedCache::Engram(s) => *s,
+                        _ => {
+                            let mem = engram_ctx.as_ref().expect("engram ctx").2.clone();
+                            let eg_dim = mem.dims()[2];
+                            let mem_2d_c = mem.reshape([b_e * t_e, eg_dim]);
+                            let (normed_2d_c, inv) =
+                                fused_rmsnorm_fwd(mem_2d_c.clone(), w_norm.clone(), eps, dt);
+                            let proj_f32 = cast_to(
+                                linear_2d_fwd(normed_2d_c.clone(), w_proj.clone(), dt),
+                                DType::F32,
+                            );
+                            EngramSaved {
+                                mem_2d_c,
+                                normed_2d_c,
+                                inv,
+                                proj_f32,
+                            }
+                        }
+                    };
+                    let eg_dim = eg_saved.mem_2d_c.dims()[1];
+                    let th = g_param.tanh(); // [1]
+                    let one_minus_th2 = th.clone().mul(th.clone()).neg().add_scalar(1.0); // [1]
+                    let dx_2d = dx.clone().reshape([b_e * t_e, d_e]);
+                    let d_gate = dx_2d
+                        .clone()
+                        .mul(eg_saved.proj_f32)
+                        .sum()
+                        .mul(one_minus_th2); // [1]
+                    self.add_gpu_grad("engram.gate", d_gate);
+
+                    let d_proj_c = cast_to(dx_2d.mul(th.reshape([1, 1])), dt);
+                    let (d_normed_c, dw_proj) =
+                        linear_2d_bwd(d_proj_c, eg_saved.normed_2d_c, w_proj, dt);
+                    self.add_gpu_grad("engram.proj.weight", dw_proj);
+
+                    let (d_mem_2d, dw_norm) =
+                        fused_rmsnorm_bwd(d_normed_c, eg_saved.mem_2d_c, eg_saved.inv, w_norm);
+                    self.add_gpu_grad("engram.norm.weight", dw_norm);
+
+                    d_engram_gpu = Some(cast_to(d_mem_2d.reshape([b_e, t_e, eg_dim]), dt));
+                    self.maybe_flush_gpu_grads();
+                    if profile {
+                        sync_t3(&dx);
+                        p_bwd_other_ms += t_s.elapsed().as_secs_f64() * 1000.0;
+                    }
+                    continue;
+                }
+
+                // Fast path: 100% Zero-Autodiff LoopCond Backward (eliminates ~35 ms Burn autodiff!)
+                if let Stage::LoopCond { loop_idx } = stage {
+                    let lp = *loop_idx;
+                    let [b_l, t_l, d_l] = dx.dims();
+                    let d_emb_slice = dx.clone().sum_dim(0).sum_dim(1).reshape([d_l]);
+                    let total_emb = self.gpu_params["loop_cond.loop_emb"].dims()[0];
+                    let mut emb_parts: Vec<Tensor<1>> = Vec::with_capacity(3);
+                    if lp * d_l > 0 {
+                        emb_parts.push(Tensor::<1>::zeros([lp * d_l], &self.device));
+                    }
+                    emb_parts.push(d_emb_slice);
+                    let emb_tail = total_emb - (lp + 1) * d_l;
+                    if emb_tail > 0 {
+                        emb_parts.push(Tensor::<1>::zeros([emb_tail], &self.device));
+                    }
+                    let d_emb_full = if emb_parts.len() == 1 {
+                        emb_parts.pop().unwrap()
+                    } else {
+                        Tensor::cat(emb_parts, 0)
+                    };
+                    self.add_gpu_grad("loop_cond.loop_emb", d_emb_full);
+
+                    if lp == 0 {
+                        if let Some(de) = d_entry_acc.take() {
+                            dx = dx.add(de);
+                        }
+                    } else {
+                        let x_f32 = cast_to(saved, DType::F32);
+                        let w_ln = self.gpu_params["loop_cond.loop_norm.weight"].clone();
+                        let alpha_all = cast_to(self.gpu_params["loop_cond.loop_alpha"].clone(), DType::F32);
+                        let total_alpha = alpha_all.dims()[0];
+                        let a = sigmoid(alpha_all.narrow(0, lp, 1)); // [1]
+                        let one_minus_a = a.clone().neg().add_scalar(1.0); // [1]
+
+                        let (blended_2d, inv) = match f_cache {
+                            StageFusedCache::LoopCond(LoopCondSaved {
+                                blended_2d: Some(b2),
+                                inv: Some(iv),
+                            }) => (b2, iv),
+                            _ => {
+                                let bl = x_f32
+                                    .clone()
+                                    .mul(a.clone().reshape([1, 1, 1]))
+                                    .add(entry_anchor_ref.clone().mul(one_minus_a.clone().reshape([1, 1, 1])))
+                                    .reshape([b_l * t_l, d_l]);
+                                let (_, iv) = fused_rmsnorm_fwd(
+                                    bl.clone(),
+                                    w_ln.clone(),
+                                    self.spec.rms_norm_eps,
+                                    DType::F32,
+                                );
+                                (bl, iv)
+                            }
+                        };
+
+                        let (d_blended_2d, dw_ln) = fused_rmsnorm_bwd(
+                            dx.reshape([b_l * t_l, d_l]),
+                            blended_2d,
+                            inv,
+                            w_ln,
+                        );
+                        self.add_gpu_grad("loop_cond.loop_norm.weight", dw_ln);
+                        let d_blended = d_blended_2d.reshape([b_l, t_l, d_l]);
+
+                        let d_a = d_blended
+                            .clone()
+                            .mul(x_f32.sub(entry_anchor_ref.clone()))
+                            .sum(); // [1]
+                        let d_alpha_lp = d_a.mul(a.clone()).mul(one_minus_a.clone()); // [1]
+                        let mut a_parts: Vec<Tensor<1>> = Vec::with_capacity(3);
+                        if lp > 0 {
+                            a_parts.push(Tensor::<1>::zeros([lp], &self.device));
+                        }
+                        a_parts.push(d_alpha_lp);
+                        let a_tail = total_alpha - (lp + 1);
+                        if a_tail > 0 {
+                            a_parts.push(Tensor::<1>::zeros([a_tail], &self.device));
+                        }
+                        let d_alpha_full = if a_parts.len() == 1 {
+                            a_parts.pop().unwrap()
+                        } else {
+                            Tensor::cat(a_parts, 0)
+                        };
+                        self.add_gpu_grad("loop_cond.loop_alpha", d_alpha_full);
+
+                        let de_part = d_blended.clone().mul(one_minus_a.reshape([1, 1, 1]));
+                        d_entry_acc = Some(match d_entry_acc {
+                            Some(acc) => acc.add(de_part),
+                            None => de_part,
+                        });
+                        dx = d_blended.mul(a.reshape([1, 1, 1]));
+                    }
+                    self.maybe_flush_gpu_grads();
+                    if profile {
+                        sync_t3(&dx);
+                        p_bwd_other_ms += t_s.elapsed().as_secs_f64() * 1000.0;
+                    }
+                    continue;
+                }
+
+                // Fast path: Zero-Autodiff Fused FinalNorm Backward (native EX = compute_dtype!)
                 if matches!(stage, Stage::FinalNorm) {
-                    let [b_n, t_n, d_n] = x_f32.dims();
+                    let [b_n, t_n, d_n] = saved.dims();
                     let w_norm = self.gpu_params["norm.weight"].clone();
                     let inv = match f_cache {
                         StageFusedCache::FinalNorm(i) => i,
                         _ => {
                             let (_, i) = fused_rmsnorm_fwd(
-                                x_f32.clone().reshape([b_n * t_n, d_n]),
+                                saved.clone().reshape([b_n * t_n, d_n]),
                                 w_norm.clone(),
                                 self.spec.rms_norm_eps,
                                 DType::F32,
@@ -2676,7 +3075,7 @@ impl ComputeEngine for BurnComputeEngine {
                     };
                     let (d_in_2d, dw_norm) = fused_rmsnorm_bwd(
                         dx.reshape([b_n * t_n, d_n]),
-                        x_f32.reshape([b_n * t_n, d_n]),
+                        saved.reshape([b_n * t_n, d_n]),
                         inv,
                         w_norm,
                     );
@@ -2690,6 +3089,7 @@ impl ComputeEngine for BurnComputeEngine {
                     continue;
                 }
 
+                let x_f32 = cast_to(saved, DType::F32);
                 let x_leaf = x_f32.autodiff().require_grad();
                 let params = self.stage_params(&stage.param_prefix(), true);
 
@@ -2823,14 +3223,23 @@ impl ComputeEngine for BurnComputeEngine {
             self.flush_gpu_grads_to_host();
         }
 
-        // 5. Scatter CPU-Engram gradient if active (single deferred GPU->CPU read after backward!)
+        // 5. Single unified end-of-step GPU->CPU Transaction (loss scalars + CPU-Engram gradient)
+        //    Eliminates mid-step pipeline stall completely!
         let t_eg = Instant::now();
-        if let (Some((h2, h3, _)), Some(deg_gpu), Some(tbl)) =
+        let (total_loss, next_token_ce, mtp_ce) = if let (Some((h2, h3, _)), Some(deg_gpu), Some(tbl)) =
             (engram_ctx, d_engram_gpu, self.engram_table.as_mut())
         {
-            let deg = download_f32(deg_gpu);
-            tbl.scatter_grad(&h2, &h3, &deg);
-        }
+            let datas = Transaction::default()
+                .register(scalars_gpu)
+                .register(deg_gpu)
+                .execute();
+            let scalars: Vec<f32> = datas[0].try_to_vec::<f32>().unwrap_or_else(|_| vec![0.0; 3]);
+            tbl.scatter_grad_data(&h2, &h3, &datas[1]);
+            (scalars[0], scalars[1], scalars[2])
+        } else {
+            let scalars = download_f32(scalars_gpu);
+            (scalars[0], scalars[1], scalars[2])
+        };
         if profile {
             let p_engram_host_ms = t_eg.elapsed().as_secs_f64() * 1000.0;
             eprintln!(

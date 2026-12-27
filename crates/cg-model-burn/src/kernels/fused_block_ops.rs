@@ -51,14 +51,14 @@ pub fn cast_to<const D: usize>(t: BurnTensor<D>, dtype: DType) -> BurnTensor<D> 
 // ============================================================================
 
 #[cube(launch)]
-fn rmsnorm_fwd_kernel<E: Float>(
-    x: &Tensor<f32>,         // [N, D]
+fn rmsnorm_fwd_kernel<EX: Float, EY: Float>(
+    x: &Tensor<EX>,          // [N, D] in F32 / F16 / BF16
     gain: &Tensor<f32>,      // [D]
-    y_out: &mut Tensor<E>,   // [N, D] in compute_dtype (or f32)
+    y_out: &mut Tensor<EY>,  // [N, D] in compute_dtype (or f32)
     inv_rms: &mut Tensor<f32>, // [N]
     eps: f32,
     #[comptime] block_size: u32,
-    #[define(E)] _dtype: ElemType,
+    #[define(EX, EY)] _dtypes: [ElemType; 2],
 ) {
     let row = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
     let n_rows = x.shape(0);
@@ -78,7 +78,7 @@ fn rmsnorm_fwd_kernel<E: Float>(
 
     let mut c = tid;
     while c < d_len {
-        let v = x[x_base + c];
+        let v = f32::cast_from(x[x_base + c]);
         acc = acc + v * v;
         c += bs_rt;
     }
@@ -102,8 +102,8 @@ fn rmsnorm_fwd_kernel<E: Float>(
 
     let mut col = tid;
     while col < d_len {
-        let y = x[x_base + col] * inv * gain[col];
-        y_out[y_base + col] = E::cast_from(y);
+        let y = f32::cast_from(x[x_base + col]) * inv * gain[col];
+        y_out[y_base + col] = EY::cast_from(y);
         col += bs_rt;
     }
 }
@@ -267,6 +267,43 @@ fn swiglu_fwd_packed_kernel<E: Float>(
                 let u = f32::cast_from(gate_up[gu_base + m_len + col]);
                 let s = one / (one + (zero - g).exp());
                 out[out_base + col] = E::cast_from(g * s * u);
+            }
+        }
+    }
+}
+
+/// Fused packed SwiGLU backward IN-PLACE overwriting `gate_up [N, 2*M]` with `d_gate_up [N, 2*M]`!
+/// Eliminates 28 x 71.3 MiB = 2.0 GiB/step of temporary buffer allocations & cold HBM writes!
+#[cube(launch)]
+fn swiglu_bwd_packed_inplace_kernel<E: Float>(
+    gate_up: &mut Tensor<E>,   // [N, 2*M] (read -> overwritten in-place with d_gate_up)
+    d_act: &Tensor<E>,         // [N, M]
+    #[define(E)] _dtype: ElemType,
+) {
+    let block_id = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
+    let q_idx = block_id * 256usize + (UNIT_POS_X as usize);
+    let m_len = d_act.shape(1);
+    let col_quads = (m_len + 3usize) / 4usize;
+    let total_quads = d_act.shape(0) * col_quads;
+    if q_idx < total_quads {
+        let row = q_idx / col_quads;
+        let col0 = (q_idx % col_quads) * 4usize;
+        let gu_base = row * gate_up.stride(0);
+        let da_base = row * d_act.stride(0);
+        let zero = f32::new(0.0_f32);
+        let one = f32::new(1.0_f32);
+        #[unroll]
+        for k in 0..4usize {
+            let col = col0 + k;
+            if col < m_len {
+                let g = f32::cast_from(gate_up[gu_base + col]);
+                let u = f32::cast_from(gate_up[gu_base + m_len + col]);
+                let da = f32::cast_from(d_act[da_base + col]);
+                let s = one / (one + (zero - g).exp());
+                let silu_g = g * s;
+                let d_silu = s * (one + g * (one - s));
+                gate_up[gu_base + col] = E::cast_from(da * u * d_silu);
+                gate_up[gu_base + m_len + col] = E::cast_from(da * silu_g);
             }
         }
     }
@@ -1093,32 +1130,35 @@ fn heads_to_packed_col_kernel<E: Float>(
     }
 }
 
-/// Fused mixed-precision gradient accumulation: `out_f32[i] = prev_f32[i] + f32(g_e[i])`.
-/// Eliminates allocating a full FP32 cast temporary (`~2.64 GiB/microbatch` for Crowd-v1.7)
-/// when accumulating `BF16`/`F16` gradients into GPU-resident FP32 accumulators.
-/// Buffers: 2 in + 1 out = 3 (<= 8). SMEM: 0 B.
+/// Fused mixed-precision scaled gradient accumulation: `out_f32[i] = prev_f32[i] + f32(g_e[i]) * scale`.
 #[cube(launch)]
-fn grad_accum_f32_kernel<E: Float>(
+fn grad_accum_f32_scaled_kernel<E: Float>(
     prev: &Tensor<f32>,    // [N]
     grad: &Tensor<E>,      // [N]
     out: &mut Tensor<f32>, // [N]
+    scale: f32,
     #[define(E)] _dtype: ElemType,
 ) {
     let block_id = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
-    let idx = block_id * 256usize + (UNIT_POS_X as usize);
+    let base = (block_id * 256usize + (UNIT_POS_X as usize)) * 4usize;
     let len = prev.shape(0);
-    if idx < len {
-        out[idx] = prev[idx] + f32::cast_from(grad[idx]);
+    #[unroll]
+    for k in 0..4usize {
+        let idx = base + k;
+        if idx < len {
+            out[idx] = prev[idx] + f32::cast_from(grad[idx]) * scale;
+        }
     }
 }
 
-/// True zero-allocation in-place mixed-precision gradient accumulation: `acc[i] += f32(grad[i])`
-/// with 4x unrolled coalesced loads/stores.
+/// True zero-allocation in-place scaled mixed-precision gradient accumulation:
+/// `acc[i] += f32(grad[i]) * scale` with 4x unrolled coalesced loads/stores.
 /// Buffers: 2 (<= 8). SMEM: 0 B.
 #[cube(launch)]
-fn grad_accum_f32_inplace_kernel<E: Float>(
+fn grad_accum_f32_scaled_inplace_kernel<E: Float>(
     acc: &mut Tensor<f32>, // [N]
     grad: &Tensor<E>,      // [N]
+    scale: f32,
     #[define(E)] _dtype: ElemType,
 ) {
     let block_id = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
@@ -1128,7 +1168,87 @@ fn grad_accum_f32_inplace_kernel<E: Float>(
     for k in 0..4usize {
         let idx = base + k;
         if idx < len {
-            acc[idx] = acc[idx] + f32::cast_from(grad[idx]);
+            acc[idx] = acc[idx] + f32::cast_from(grad[idx]) * scale;
+        }
+    }
+}
+
+/// Fused cast-to-FP32 + scalar multiply: `out_f32[i] = f32(grad[i]) * scale` (4x unrolled).
+/// Eliminates the separate 402 MiB cast + mul_scalar pass on the first WTE CE chunk.
+#[cube(launch)]
+fn scale_cast_f32_kernel<E: Float>(
+    grad: &Tensor<E>,      // [N]
+    out: &mut Tensor<f32>, // [N]
+    scale: f32,
+    #[define(E)] _dtype: ElemType,
+) {
+    let block_id = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
+    let base = (block_id * 256usize + (UNIT_POS_X as usize)) * 4usize;
+    let len = grad.shape(0);
+    #[unroll]
+    for k in 0..4usize {
+        let idx = base + k;
+        if idx < len {
+            out[idx] = f32::cast_from(grad[idx]) * scale;
+        }
+    }
+}
+
+/// Batch-4 in-place scaled FP32 gradient accumulation:
+/// `acc[i] += (f32(g0[i]) + f32(g1[i]) + f32(g2[i]) + f32(g3[i])) * scale` (4x unrolled).
+/// Cuts 402 MiB FP32 `WTE` read+write HBM traffic 4x (saves ~9.7 GiB/step at `ce_chunk=512`!).
+/// Buffers: 1 inout + 4 in = 5 (<= 8). SMEM: 0 B.
+#[cube(launch)]
+fn grad_accum_f32_scaled4_inplace_kernel<E: Float>(
+    acc: &mut Tensor<f32>,
+    g0: &Tensor<E>,
+    g1: &Tensor<E>,
+    g2: &Tensor<E>,
+    g3: &Tensor<E>,
+    scale: f32,
+    #[define(E)] _dtype: ElemType,
+) {
+    let block_id = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
+    let base = (block_id * 256usize + (UNIT_POS_X as usize)) * 4usize;
+    let len = acc.shape(0);
+    #[unroll]
+    for k in 0..4usize {
+        let idx = base + k;
+        if idx < len {
+            let sum = f32::cast_from(g0[idx])
+                + f32::cast_from(g1[idx])
+                + f32::cast_from(g2[idx])
+                + f32::cast_from(g3[idx]);
+            acc[idx] = acc[idx] + sum * scale;
+        }
+    }
+}
+
+/// Batch-4 out-of-place scaled FP32 sum:
+/// `out[i] = (f32(g0[i]) + f32(g1[i]) + f32(g2[i]) + f32(g3[i])) * scale` (4x unrolled).
+/// Buffers: 4 in + 1 out = 5 (<= 8). SMEM: 0 B.
+#[cube(launch)]
+fn scale_sum4_cast_f32_kernel<E: Float>(
+    g0: &Tensor<E>,
+    g1: &Tensor<E>,
+    g2: &Tensor<E>,
+    g3: &Tensor<E>,
+    out: &mut Tensor<f32>,
+    scale: f32,
+    #[define(E)] _dtype: ElemType,
+) {
+    let block_id = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
+    let base = (block_id * 256usize + (UNIT_POS_X as usize)) * 4usize;
+    let len = g0.shape(0);
+    #[unroll]
+    for k in 0..4usize {
+        let idx = base + k;
+        if idx < len {
+            let sum = f32::cast_from(g0[idx])
+                + f32::cast_from(g1[idx])
+                + f32::cast_from(g2[idx])
+                + f32::cast_from(g3[idx]);
+            out[idx] = sum * scale;
         }
     }
 }
@@ -1268,7 +1388,7 @@ fn dn_ab_gates_bwd_kernel(
 // Burn Fusion CustomOp Dispatch Wrappers + CPU Fallbacks
 // ============================================================================
 
-/// Fused RMSNorm Forward on `[N, D]` FP32 input -> `(y [N, D] in out_dtype, inv_rms [N] f32)`.
+/// Fused RMSNorm Forward on `[N, D]` (`F32`/`F16`/`BF16`) input -> `(y [N, D] in out_dtype, inv_rms [N] f32)`.
 pub fn fused_rmsnorm_fwd(
     x_2d: BurnTensor<2>,
     gain: BurnTensor<1>,
@@ -1276,11 +1396,11 @@ pub fn fused_rmsnorm_fwd(
     out_dtype: DType,
 ) -> (BurnTensor<2>, BurnTensor<1>) {
     let [n, d] = x_2d.dims();
-    let x32 = cast_to(x_2d, DType::F32);
+    let x_dt = x_2d.dtype();
     let g32 = cast_to(gain, DType::F32);
 
     if let (Ok(x_ft), Ok(g_ft)) = (
-        x32.clone().try_into_primitive::<Cube>(),
+        x_2d.clone().try_into_primitive::<Cube>(),
         g32.clone().try_into_primitive::<Cube>(),
     ) {
         let client = x_ft.client.clone();
@@ -1321,7 +1441,7 @@ pub fn fused_rmsnorm_fwd(
                     inv_c.clone().into_tensor_arg(),
                     eps,
                     NORM_BLOCK,
-                    dtype_to_storage_type(out_dtype),
+                    [dtype_to_storage_type(x_dt), dtype_to_storage_type(out_dtype)],
                 );
 
                 handles.register_float_tensor::<CubeBackend>(&y_id, y_c);
@@ -1336,6 +1456,7 @@ pub fn fused_rmsnorm_fwd(
     }
 
     // Exact CPU fallback
+    let x32 = cast_to(x_2d, DType::F32);
     let inv = x32
         .clone()
         .mul(x32.clone())
@@ -1681,14 +1802,16 @@ pub fn fused_swiglu_fwd_packed(gate_up: BurnTensor<2>) -> BurnTensor<2> {
 }
 
 /// Fused packed SwiGLU Backward: `(gate_up [N, 2*M], d_act [N, M])` -> `d_gate_up [N, 2*M]`.
+/// Overwrites `gate_up` IN-PLACE when uniquely owned (`can_mut()`), eliminating 2.0 GiB/step!
 pub fn fused_swiglu_bwd_packed(gate_up: BurnTensor<2>, d_act: BurnTensor<2>) -> BurnTensor<2> {
     let [n, m] = d_act.dims();
     let dt = gate_up.dtype();
 
-    if let (Ok(gu_ft), Ok(da_ft)) = (
-        gate_up.clone().try_into_primitive::<Cube>(),
-        d_act.clone().try_into_primitive::<Cube>(),
-    ) {
+    let is_cube = gate_up.clone().try_into_primitive::<Cube>().is_ok()
+        && d_act.clone().try_into_primitive::<Cube>().is_ok();
+    if is_cube {
+        let gu_ft = gate_up.try_into_primitive::<Cube>().unwrap();
+        let da_ft = d_act.try_into_primitive::<Cube>().unwrap();
         let client = gu_ft.client.clone();
         let stream = StreamId::current();
         let gu_ir = gu_ft.into_ir();
@@ -1711,20 +1834,32 @@ pub fn fused_swiglu_bwd_packed(gate_up: BurnTensor<2>, d_act: BurnTensor<2>) -> 
                 let c_client = gu_c.client.clone();
                 let c_dev = gu_c.device.clone();
 
-                let dgu_c =
-                    empty_device_dtype(c_client.clone(), c_dev, Shape::new([n, 2 * m]), dt);
                 let col_quads = (m + 3) / 4;
                 let blocks = ((n * col_quads) + 255) / 256;
-                swiglu_bwd_packed_kernel::launch(
-                    &c_client,
-                    grid_2d(blocks),
-                    CubeDim::new_1d(256),
-                    gu_c.into_tensor_arg(),
-                    da_c.into_tensor_arg(),
-                    dgu_c.clone().into_tensor_arg(),
-                    dtype_to_storage_type(dt),
-                );
-                handles.register_float_tensor::<CubeBackend>(&dgu_id, dgu_c);
+                if gu_c.can_mut() && gu_c.is_contiguous() {
+                    swiglu_bwd_packed_inplace_kernel::launch(
+                        &c_client,
+                        grid_2d(blocks),
+                        CubeDim::new_1d(256),
+                        gu_c.clone().into_tensor_arg(),
+                        da_c.into_tensor_arg(),
+                        dtype_to_storage_type(dt),
+                    );
+                    handles.register_float_tensor::<CubeBackend>(&dgu_id, gu_c);
+                } else {
+                    let dgu_c =
+                        empty_device_dtype(c_client.clone(), c_dev, Shape::new([n, 2 * m]), dt);
+                    swiglu_bwd_packed_kernel::launch(
+                        &c_client,
+                        grid_2d(blocks),
+                        CubeDim::new_1d(256),
+                        gu_c.into_tensor_arg(),
+                        da_c.into_tensor_arg(),
+                        dgu_c.clone().into_tensor_arg(),
+                        dtype_to_storage_type(dt),
+                    );
+                    handles.register_float_tensor::<CubeBackend>(&dgu_id, dgu_c);
+                }
                 Ok(())
             }),
         );
@@ -2841,12 +2976,20 @@ pub fn fused_gqa_qkv_bwd_prep(
 
 /// Fused 1D mixed-precision gradient accumulation: `prev_f32 + f32(grad_e)` in ONE kernel launch
 /// with true zero-allocation in-place mutation when `prev_f32` is uniquely owned (`can_mut()`).
+#[inline]
 pub fn fused_grad_accum_f32(prev_f32: BurnTensor<1>, grad: BurnTensor<1>) -> BurnTensor<1> {
+    fused_grad_accum_f32_scaled(prev_f32, grad, 1.0)
+}
+
+/// Fused 1D scaled mixed-precision gradient accumulation: `prev_f32 + f32(grad_e) * scale`
+/// in ONE 4x-unrolled in-place kernel launch (zero 402 MiB temporary allocations!).
+pub fn fused_grad_accum_f32_scaled(
+    prev_f32: BurnTensor<1>,
+    grad: BurnTensor<1>,
+    scale: f32,
+) -> BurnTensor<1> {
     let len = prev_f32.dims()[0];
     let g_dt = grad.dtype();
-    if g_dt == DType::F32 {
-        return prev_f32.add(grad);
-    }
     let is_cube = prev_f32.clone().try_into_primitive::<Cube>().is_ok()
         && grad.clone().try_into_primitive::<Cube>().is_ok();
     if is_cube {
@@ -2860,7 +3003,7 @@ pub fn fused_grad_accum_f32(prev_f32: BurnTensor<1>, grad: BurnTensor<1>) -> Bur
             TensorIr::uninit(client.create_empty_handle(), Shape::new([len]), DType::F32);
         let out_id = out_ir.id;
         let op_ir = OperationIr::Custom(CustomOpIr::new(
-            "cg_grad_accum_f32",
+            "cg_grad_accum_f32_scaled",
             &[p_ir.clone(), g_ir.clone()],
             &[out_ir],
         ));
@@ -2872,15 +3015,15 @@ pub fn fused_grad_accum_f32(prev_f32: BurnTensor<1>, grad: BurnTensor<1>) -> Bur
                 let g_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&g_ir));
                 let c_client = p_c.client.clone();
                 let c_dev = p_c.device.clone();
-                let blocks = (len + 255) / 256;
+                let blocks_4 = ((len + 3) / 4 + 255) / 256;
                 if p_c.can_mut() && p_c.is_contiguous() {
-                    let blocks_4 = ((len + 3) / 4 + 255) / 256;
-                    grad_accum_f32_inplace_kernel::launch(
+                    grad_accum_f32_scaled_inplace_kernel::launch(
                         &c_client,
                         grid_2d(blocks_4),
                         CubeDim::new_1d(256),
                         p_c.clone().into_tensor_arg(),
                         g_c.into_tensor_arg(),
+                        scale,
                         dtype_to_storage_type(g_dt),
                     );
                     handles.register_float_tensor::<CubeBackend>(&out_id, p_c);
@@ -2891,13 +3034,14 @@ pub fn fused_grad_accum_f32(prev_f32: BurnTensor<1>, grad: BurnTensor<1>) -> Bur
                         Shape::new([len]),
                         DType::F32,
                     );
-                    grad_accum_f32_kernel::launch(
+                    grad_accum_f32_scaled_kernel::launch(
                         &c_client,
-                        grid_2d(blocks),
+                        grid_2d(blocks_4),
                         CubeDim::new_1d(256),
                         p_c.into_tensor_arg(),
                         g_c.into_tensor_arg(),
                         out_c.clone().into_tensor_arg(),
+                        scale,
                         dtype_to_storage_type(g_dt),
                     );
                     handles.register_float_tensor::<CubeBackend>(&out_id, out_c);
@@ -2907,7 +3051,245 @@ pub fn fused_grad_accum_f32(prev_f32: BurnTensor<1>, grad: BurnTensor<1>) -> Bur
         );
         return BurnTensor::<1>::from_primitive::<Cube>(outputs.pop().unwrap());
     }
-    prev_f32.add(cast_to(grad, DType::F32))
+    let g32 = cast_to(grad, DType::F32);
+    if scale == 1.0 {
+        prev_f32.add(g32)
+    } else {
+        prev_f32.add(g32.mul_scalar(scale))
+    }
+}
+
+/// Batch-4 in-place scaled FP32 gradient accumulation:
+/// `prev_f32[i] += (f32(g0[i]) + f32(g1[i]) + f32(g2[i]) + f32(g3[i])) * scale` in ONE launch.
+/// Cuts 402 MiB FP32 `WTE` read+write HBM traffic 4x while preserving exact FP32 accumulation!
+pub fn fused_grad_accum_f32_scaled4(
+    prev_f32: BurnTensor<1>,
+    g0: BurnTensor<1>,
+    g1: BurnTensor<1>,
+    g2: BurnTensor<1>,
+    g3: BurnTensor<1>,
+    scale: f32,
+) -> BurnTensor<1> {
+    let len = prev_f32.dims()[0];
+    let g_dt = g0.dtype();
+    let same_dt = g1.dtype() == g_dt && g2.dtype() == g_dt && g3.dtype() == g_dt;
+    let is_cube = same_dt
+        && prev_f32.clone().try_into_primitive::<Cube>().is_ok()
+        && g0.clone().try_into_primitive::<Cube>().is_ok()
+        && g1.clone().try_into_primitive::<Cube>().is_ok()
+        && g2.clone().try_into_primitive::<Cube>().is_ok()
+        && g3.clone().try_into_primitive::<Cube>().is_ok();
+    if is_cube {
+        let p_ft = prev_f32.try_into_primitive::<Cube>().unwrap();
+        let g0_ft = g0.try_into_primitive::<Cube>().unwrap();
+        let g1_ft = g1.try_into_primitive::<Cube>().unwrap();
+        let g2_ft = g2.try_into_primitive::<Cube>().unwrap();
+        let g3_ft = g3.try_into_primitive::<Cube>().unwrap();
+        let client = p_ft.client.clone();
+        let stream = StreamId::current();
+        let (p_ir, g0_ir, g1_ir, g2_ir, g3_ir) = (
+            p_ft.into_ir(),
+            g0_ft.into_ir(),
+            g1_ft.into_ir(),
+            g2_ft.into_ir(),
+            g3_ft.into_ir(),
+        );
+        let out_ir =
+            TensorIr::uninit(client.create_empty_handle(), Shape::new([len]), DType::F32);
+        let out_id = out_ir.id;
+        let op_ir = OperationIr::Custom(CustomOpIr::new(
+            "cg_grad_accum_f32_scaled4",
+            &[
+                p_ir.clone(),
+                g0_ir.clone(),
+                g1_ir.clone(),
+                g2_ir.clone(),
+                g3_ir.clone(),
+            ],
+            &[out_ir],
+        ));
+        let mut outputs = client.register(
+            stream,
+            op_ir,
+            OperationFn(move |handles: &mut CubeHandleContainer| {
+                let mut p_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&p_ir));
+                let g0_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&g0_ir));
+                let g1_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&g1_ir));
+                let g2_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&g2_ir));
+                let g3_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&g3_ir));
+                let c_client = p_c.client.clone();
+                if !p_c.can_mut() {
+                    p_c = p_c.copy();
+                }
+                let blocks_4 = ((len + 3) / 4 + 255) / 256;
+                grad_accum_f32_scaled4_inplace_kernel::launch(
+                    &c_client,
+                    grid_2d(blocks_4),
+                    CubeDim::new_1d(256),
+                    p_c.clone().into_tensor_arg(),
+                    g0_c.into_tensor_arg(),
+                    g1_c.into_tensor_arg(),
+                    g2_c.into_tensor_arg(),
+                    g3_c.into_tensor_arg(),
+                    scale,
+                    dtype_to_storage_type(g_dt),
+                );
+                handles.register_float_tensor::<CubeBackend>(&out_id, p_c);
+                Ok(())
+            }),
+        );
+        return BurnTensor::<1>::from_primitive::<Cube>(outputs.pop().unwrap());
+    }
+    let s = cast_to(g0, DType::F32)
+        .add(cast_to(g1, DType::F32))
+        .add(cast_to(g2, DType::F32))
+        .add(cast_to(g3, DType::F32));
+    if scale == 1.0 {
+        prev_f32.add(s)
+    } else {
+        prev_f32.add(s.mul_scalar(scale))
+    }
+}
+
+/// Batch-4 scaled cast-to-FP32 sum: `(f32(g0) + f32(g1) + f32(g2) + f32(g3)) * scale` in ONE launch.
+pub fn fused_scale_sum4_cast_f32(
+    g0: BurnTensor<1>,
+    g1: BurnTensor<1>,
+    g2: BurnTensor<1>,
+    g3: BurnTensor<1>,
+    scale: f32,
+) -> BurnTensor<1> {
+    let len = g0.dims()[0];
+    let g_dt = g0.dtype();
+    let same_dt = g1.dtype() == g_dt && g2.dtype() == g_dt && g3.dtype() == g_dt;
+    let is_cube = same_dt
+        && g0.clone().try_into_primitive::<Cube>().is_ok()
+        && g1.clone().try_into_primitive::<Cube>().is_ok()
+        && g2.clone().try_into_primitive::<Cube>().is_ok()
+        && g3.clone().try_into_primitive::<Cube>().is_ok();
+    if is_cube {
+        let g0_ft = g0.try_into_primitive::<Cube>().unwrap();
+        let g1_ft = g1.try_into_primitive::<Cube>().unwrap();
+        let g2_ft = g2.try_into_primitive::<Cube>().unwrap();
+        let g3_ft = g3.try_into_primitive::<Cube>().unwrap();
+        let client = g0_ft.client.clone();
+        let stream = StreamId::current();
+        let (g0_ir, g1_ir, g2_ir, g3_ir) = (
+            g0_ft.into_ir(),
+            g1_ft.into_ir(),
+            g2_ft.into_ir(),
+            g3_ft.into_ir(),
+        );
+        let out_ir =
+            TensorIr::uninit(client.create_empty_handle(), Shape::new([len]), DType::F32);
+        let out_id = out_ir.id;
+        let op_ir = OperationIr::Custom(CustomOpIr::new(
+            "cg_scale_sum4_cast_f32",
+            &[g0_ir.clone(), g1_ir.clone(), g2_ir.clone(), g3_ir.clone()],
+            &[out_ir],
+        ));
+        let mut outputs = client.register(
+            stream,
+            op_ir,
+            OperationFn(move |handles: &mut CubeHandleContainer| {
+                let g0_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&g0_ir));
+                let g1_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&g1_ir));
+                let g2_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&g2_ir));
+                let g3_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&g3_ir));
+                let c_client = g0_c.client.clone();
+                let c_dev = g0_c.device.clone();
+                let out_c = empty_device_dtype(
+                    c_client.clone(),
+                    c_dev,
+                    Shape::new([len]),
+                    DType::F32,
+                );
+                let blocks_4 = ((len + 3) / 4 + 255) / 256;
+                scale_sum4_cast_f32_kernel::launch(
+                    &c_client,
+                    grid_2d(blocks_4),
+                    CubeDim::new_1d(256),
+                    g0_c.into_tensor_arg(),
+                    g1_c.into_tensor_arg(),
+                    g2_c.into_tensor_arg(),
+                    g3_c.into_tensor_arg(),
+                    out_c.clone().into_tensor_arg(),
+                    scale,
+                    dtype_to_storage_type(g_dt),
+                );
+                handles.register_float_tensor::<CubeBackend>(&out_id, out_c);
+                Ok(())
+            }),
+        );
+        return BurnTensor::<1>::from_primitive::<Cube>(outputs.pop().unwrap());
+    }
+    let s = cast_to(g0, DType::F32)
+        .add(cast_to(g1, DType::F32))
+        .add(cast_to(g2, DType::F32))
+        .add(cast_to(g3, DType::F32));
+    if scale == 1.0 {
+        s
+    } else {
+        s.mul_scalar(scale)
+    }
+}
+
+/// Fused cast-to-FP32 + scalar multiply: `f32(grad) * scale` in ONE 4x-unrolled kernel launch.
+pub fn fused_scale_cast_f32(grad: BurnTensor<1>, scale: f32) -> BurnTensor<1> {
+    let len = grad.dims()[0];
+    let g_dt = grad.dtype();
+    if scale == 1.0 && g_dt == DType::F32 {
+        return grad;
+    }
+    let is_cube = grad.clone().try_into_primitive::<Cube>().is_ok();
+    if is_cube {
+        let g_ft = grad.try_into_primitive::<Cube>().unwrap();
+        let client = g_ft.client.clone();
+        let stream = StreamId::current();
+        let g_ir = g_ft.into_ir();
+        let out_ir =
+            TensorIr::uninit(client.create_empty_handle(), Shape::new([len]), DType::F32);
+        let out_id = out_ir.id;
+        let op_ir = OperationIr::Custom(CustomOpIr::new(
+            "cg_scale_cast_f32",
+            &[g_ir.clone()],
+            &[out_ir],
+        ));
+        let mut outputs = client.register(
+            stream,
+            op_ir,
+            OperationFn(move |handles: &mut CubeHandleContainer| {
+                let g_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&g_ir));
+                let c_client = g_c.client.clone();
+                let c_dev = g_c.device.clone();
+                let out_c = empty_device_dtype(
+                    c_client.clone(),
+                    c_dev,
+                    Shape::new([len]),
+                    DType::F32,
+                );
+                let blocks_4 = ((len + 3) / 4 + 255) / 256;
+                scale_cast_f32_kernel::launch(
+                    &c_client,
+                    grid_2d(blocks_4),
+                    CubeDim::new_1d(256),
+                    g_c.into_tensor_arg(),
+                    out_c.clone().into_tensor_arg(),
+                    scale,
+                    dtype_to_storage_type(g_dt),
+                );
+                handles.register_float_tensor::<CubeBackend>(&out_id, out_c);
+                Ok(())
+            }),
+        );
+        return BurnTensor::<1>::from_primitive::<Cube>(outputs.pop().unwrap());
+    }
+    let g32 = cast_to(grad, DType::F32);
+    if scale == 1.0 {
+        g32
+    } else {
+        g32.mul_scalar(scale)
+    }
 }
 
 /// Fused DeltaNet alpha/beta gate forward: `(ab_raw [B*T, 2*nh], a_bias, b_bias)`

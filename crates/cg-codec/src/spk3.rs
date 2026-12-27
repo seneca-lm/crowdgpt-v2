@@ -17,7 +17,7 @@
 //!   - Optional FP16 error-feedback residual buffer (`e = clamp_f16(e + d - dequantized)`).
 
 use anyhow::{Result, bail};
-use half::f16;
+use half::{bf16, f16};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
@@ -584,6 +584,205 @@ pub fn decode_spk3(raw: &[u8]) -> Result<DecodedSpk3> {
     })
 }
 
+// ============================================================================
+// CrowdGPT v1.7 Engram Sparse Row Delta Codec (`bf16` and `q4` per-128-block)
+// Matches `crowdgpt/client/transfer/engram_delta.py` byte-for-byte!
+// ============================================================================
+
+pub const ENGRAM_Q4_BLOCK: usize = 128;
+pub const ENGRAM_Q4_LEVELS: i32 = 7;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngramDeltaCodec {
+    Bf16,
+    Q4,
+}
+
+impl EngramDeltaCodec {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::Q4 => "q4",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EncodedEngramDelta {
+    pub codec: EngramDeltaCodec,
+    pub row_indices: Vec<u32>,
+    pub row_values_bytes: Vec<u8>,
+    pub covered_mass_frac: f64,
+}
+
+#[inline]
+pub fn engram_q4_row_bytes(dim: usize) -> usize {
+    let n_blocks = dim.div_ceil(ENGRAM_Q4_BLOCK);
+    n_blocks * 2 + dim.div_ceil(2)
+}
+
+/// Encodes one row of length `dim` using CrowdGPT v1.7 `q4` per-128-block symmetric 4-bit + f16 scales.
+pub fn encode_engram_q4_row(delta_row: &[f32], out: &mut [u8]) {
+    let dim = delta_row.len();
+    let n_blocks = dim.div_ceil(ENGRAM_Q4_BLOCK);
+    let scale_len = n_blocks * 2;
+    let packed_len = dim.div_ceil(2);
+    debug_assert_eq!(out.len(), scale_len + packed_len);
+
+    let (scale_bytes, packed) = out.split_at_mut(scale_len);
+    packed.fill(0);
+
+    for b in 0..n_blocks {
+        let start = b * ENGRAM_Q4_BLOCK;
+        let end = (start + ENGRAM_Q4_BLOCK).min(dim);
+        let mut max_abs = 0.0_f32;
+        for &v in &delta_row[start..end] {
+            let a = v.abs();
+            if a.is_finite() && a > max_abs {
+                max_abs = a;
+            }
+        }
+        let s_f16 = f16::from_f32(max_abs / (ENGRAM_Q4_LEVELS as f32));
+        scale_bytes[b * 2..b * 2 + 2].copy_from_slice(&s_f16.to_le_bytes());
+        let s_eff = s_f16.to_f32();
+        let inv = if s_eff > 1e-30 { 1.0 / s_eff } else { 0.0 };
+
+        for i in start..end {
+            let v = delta_row[i];
+            let q = if v.is_finite() {
+                (v * inv).round().clamp(-7.0, 7.0) as i32
+            } else {
+                0
+            };
+            let u = (q + 8) as u8;
+            let byte_i = i >> 1;
+            if (i & 1) == 0 {
+                packed[byte_i] = u;
+            } else {
+                packed[byte_i] |= u << 4;
+            }
+        }
+        if end == dim && dim % 2 == 1 {
+            packed[dim >> 1] |= 8u8 << 4;
+        }
+    }
+}
+
+/// Decodes one `q4` encoded Engram row back into FP32 (for unit tests & verification).
+pub fn decode_engram_q4_row(raw: &[u8], dim: usize) -> Vec<f32> {
+    let n_blocks = dim.div_ceil(ENGRAM_Q4_BLOCK);
+    let scale_len = n_blocks * 2;
+    let (scale_bytes, packed) = raw.split_at(scale_len);
+    let mut scales = Vec::with_capacity(n_blocks);
+    for b in 0..n_blocks {
+        scales.push(f16::from_le_bytes([scale_bytes[b * 2], scale_bytes[b * 2 + 1]]).to_f32());
+    }
+    let mut out = vec![0.0_f32; dim];
+    for i in 0..dim {
+        let byte = packed[i >> 1];
+        let u = if (i & 1) == 0 { byte & 0x0F } else { byte >> 4 };
+        let q = (u as i32) - 8;
+        out[i] = (q as f32) * scales[i / ENGRAM_Q4_BLOCK];
+    }
+    out
+}
+
+/// Selects touched Engram rows covering `mass_frac` (default `0.995`) of total L1 update mass
+/// capped at `max_frac` (default `0.10`), and encodes them as `bf16` or `q4` wire bytes.
+pub fn encode_engram_sparse_delta(
+    current: &[f32],
+    initial: &[f32],
+    dim: usize,
+    codec: EngramDeltaCodec,
+    mass_frac: f64,
+    max_frac: f64,
+) -> Result<EncodedEngramDelta> {
+    if current.len() != initial.len() || dim == 0 || current.len() % dim != 0 {
+        bail!(
+            "engram sparse delta shape mismatch: cur={} init={} dim={dim}",
+            current.len(),
+            initial.len()
+        );
+    }
+    let n_rows = current.len() / dim;
+    let mut row_masses: Vec<(u32, f64)> = (0..n_rows)
+        .into_par_iter()
+        .filter_map(|r| {
+            let base = r * dim;
+            let mut l1 = 0.0_f64;
+            for j in 0..dim {
+                let d = current[base + j] - initial[base + j];
+                if d != 0.0 && d.is_finite() {
+                    l1 += f64::from(d.abs());
+                }
+            }
+            if l1 > 0.0 { Some((r as u32, l1)) } else { None }
+        })
+        .collect();
+
+    if row_masses.is_empty() {
+        return Ok(EncodedEngramDelta {
+            codec,
+            row_indices: Vec::new(),
+            row_values_bytes: Vec::new(),
+            covered_mass_frac: 1.0,
+        });
+    }
+
+    row_masses.par_sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+    let total_mass: f64 = row_masses.iter().map(|(_, m)| *m).sum();
+    let max_rows = ((n_rows as f64) * max_frac.clamp(0.0, 1.0)).floor() as usize;
+    let cap = max_rows.max(1).min(row_masses.len());
+    let target_mass = total_mass * mass_frac.clamp(0.0, 1.0);
+
+    let mut kept = 0usize;
+    let mut acc = 0.0_f64;
+    for &(_, m) in row_masses.iter().take(cap) {
+        kept += 1;
+        acc += m;
+        if acc >= target_mass {
+            break;
+        }
+    }
+    row_masses.truncate(kept);
+    // Keep ascending row indices for clean deterministic server scatter
+    row_masses.sort_unstable_by_key(|&(r, _)| r);
+    let row_indices: Vec<u32> = row_masses.iter().map(|&(r, _)| r).collect();
+
+    let row_bytes = match codec {
+        EngramDeltaCodec::Bf16 => dim * 2,
+        EngramDeltaCodec::Q4 => engram_q4_row_bytes(dim),
+    };
+    let mut row_values_bytes = vec![0u8; kept * row_bytes];
+    row_values_bytes
+        .par_chunks_exact_mut(row_bytes)
+        .zip(row_indices.par_iter())
+        .for_each(|(dst, &row_u32)| {
+            let base = (row_u32 as usize) * dim;
+            match codec {
+                EngramDeltaCodec::Bf16 => {
+                    for (j, slot) in dst.chunks_exact_mut(2).enumerate() {
+                        let d = current[base + j] - initial[base + j];
+                        slot.copy_from_slice(&bf16::from_f32(d).to_le_bytes());
+                    }
+                }
+                EngramDeltaCodec::Q4 => {
+                    let delta_row: Vec<f32> = (0..dim)
+                        .map(|j| current[base + j] - initial[base + j])
+                        .collect();
+                    encode_engram_q4_row(&delta_row, dst);
+                }
+            }
+        });
+
+    Ok(EncodedEngramDelta {
+        codec,
+        row_indices,
+        row_values_bytes,
+        covered_mass_frac: if total_mass > 0.0 { acc / total_mass } else { 1.0 },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,5 +824,32 @@ mod tests {
         let dec = decode_spk2(&blob, 4096).unwrap();
         assert_eq!(dec.indices.len(), 256);
         assert!(dec.values.iter().all(|&v| v > 0.0));
+    }
+
+    #[test]
+    fn engram_q4_sparse_delta_roundtrip() {
+        let n_rows = 64usize;
+        let dim = 1536usize;
+        let init = vec![0.1_f32; n_rows * dim];
+        let mut cur = init.clone();
+        // Modify 3 rows
+        for &r in &[2usize, 19, 51] {
+            for j in 0..dim {
+                cur[r * dim + j] += (((j as f32) * 0.13 + r as f32).sin()) * 0.02;
+            }
+        }
+        let enc = encode_engram_sparse_delta(&cur, &init, dim, EngramDeltaCodec::Q4, 0.995, 0.10)
+            .unwrap();
+        assert_eq!(enc.row_indices, vec![2, 19, 51]);
+        assert_eq!(enc.row_values_bytes.len(), 3 * engram_q4_row_bytes(dim));
+        assert_eq!(engram_q4_row_bytes(1536), 792);
+        // Verify cosine fidelity > 0.99 on decoded Q4 row
+        let dec0 = decode_engram_q4_row(&enc.row_values_bytes[0..792], dim);
+        let orig0: Vec<f32> = (0..dim).map(|j| cur[2 * dim + j] - init[2 * dim + j]).collect();
+        let dot: f64 = dec0.iter().zip(orig0.iter()).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum();
+        let na: f64 = dec0.iter().map(|&a| f64::from(a).powi(2)).sum::<f64>().sqrt();
+        let nb: f64 = orig0.iter().map(|&b| f64::from(b).powi(2)).sum::<f64>().sqrt();
+        let cos = dot / (na * nb).max(1e-12);
+        assert!(cos > 0.99, "engram Q4 cosine too low: {cos}");
     }
 }

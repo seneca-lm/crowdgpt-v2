@@ -5,6 +5,7 @@ pub mod pause;
 pub mod state;
 pub mod tui;
 pub mod updater;
+pub mod v17_coord;
 pub mod web;
 
 use crate::pause::{ActivityPauseConfig, detect_activity_pause};
