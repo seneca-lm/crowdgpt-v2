@@ -59,11 +59,23 @@ pub struct UpdateCheckReport {
 }
 
 pub fn current_target_triple() -> &'static str {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "cuda"))]
+    {
+        "linux-x86_64-cuda"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm", not(feature = "cuda")))]
+    {
+        "linux-x86_64-rocm"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "cuda"), not(feature = "rocm")))]
     {
         "linux-x86_64"
     }
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "windows", target_arch = "x86_64", feature = "cuda"))]
+    {
+        "windows-x86_64-cuda"
+    }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64", not(feature = "cuda")))]
     {
         "windows-x86_64"
     }

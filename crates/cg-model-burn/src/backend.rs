@@ -21,14 +21,19 @@ pub fn open_device(
         BackendChoice::Cuda(_) => bail!("cuda feature was not compiled into this binary"),
         #[cfg(feature = "vulkan")]
         BackendChoice::Vulkan(idx) => {
-            if idx == 0 {
+            if vulkan_has_discrete_gpu() {
+                (
+                    Device::vulkan(DeviceKind::DiscreteGpu(idx)),
+                    format!("burn-vulkan:{idx}"),
+                )
+            } else if idx == 0 {
                 (
                     Device::vulkan(DeviceKind::DefaultDevice),
                     "burn-vulkan:0".to_string(),
                 )
             } else {
                 (
-                    Device::vulkan(DeviceKind::DiscreteGpu(idx)),
+                    Device::vulkan(DeviceKind::IntegratedGpu(idx)),
                     format!("burn-vulkan:{idx}"),
                 )
             }
@@ -65,10 +70,12 @@ pub fn open_device(
                 feature = "vulkan"
             ))]
             {
-                (
-                    Device::vulkan(DeviceKind::DefaultDevice),
-                    "burn-vulkan:0".to_string(),
-                )
+                let kind = if vulkan_has_discrete_gpu() {
+                    DeviceKind::DiscreteGpu(0)
+                } else {
+                    DeviceKind::DefaultDevice
+                };
+                (Device::vulkan(kind), "burn-vulkan:0".to_string())
             }
             #[cfg(all(
                 not(feature = "metal"),
@@ -198,7 +205,13 @@ pub fn cuda_compute_capability_tag(choice: BackendChoice) -> Option<String> {
 }
 
 #[cfg(feature = "vulkan")]
-fn vulkan_device_vram_bytes(dev_idx: usize) -> Option<u64> {
+struct VulkanProbe {
+    discrete_vram: Vec<u64>,
+    other_vram: Vec<u64>,
+}
+
+#[cfg(feature = "vulkan")]
+fn probe_vulkan_devices() -> Option<VulkanProbe> {
     use core::ffi::{c_char, c_void};
 
     const VK_SUCCESS: i32 = 0;
@@ -312,8 +325,8 @@ fn vulkan_device_vram_bytes(dev_idx: usize) -> Option<u64> {
         }
         devs.truncate(count as usize);
 
-        let mut discrete = Vec::new();
-        let mut all = Vec::new();
+        let mut discrete_vram = Vec::new();
+        let mut other_vram = Vec::new();
         for &dev in &devs {
             let mut props: VkPhysicalDevicePropertiesHead = core::mem::zeroed();
             get_props(dev, &mut props);
@@ -327,20 +340,45 @@ fn vulkan_device_vram_bytes(dev_idx: usize) -> Option<u64> {
                 }
             }
             if device_local_bytes > 0 {
-                all.push(device_local_bytes);
                 if props.device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU {
-                    discrete.push(device_local_bytes);
+                    discrete_vram.push(device_local_bytes);
+                } else {
+                    other_vram.push(device_local_bytes);
                 }
             }
         }
 
         destroy_inst(instance, core::ptr::null());
+        Some(VulkanProbe {
+            discrete_vram,
+            other_vram,
+        })
+    }
+}
 
-        if !discrete.is_empty() {
-            discrete.get(dev_idx).or_else(|| discrete.first()).copied()
-        } else {
-            all.get(dev_idx).or_else(|| all.first()).copied()
-        }
+/// Returns `true` when the Vulkan loader exposes at least one discrete GPU (e.g. AMD Radeon RX,
+/// Intel Arc, NVIDIA RTX), ensuring laptops/desktops with an iGPU always pick the dGPU first.
+#[cfg(feature = "vulkan")]
+fn vulkan_has_discrete_gpu() -> bool {
+    static HAS_DGPU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS_DGPU.get_or_init(|| {
+        probe_vulkan_devices().is_some_and(|p| !p.discrete_vram.is_empty())
+    })
+}
+
+#[cfg(feature = "vulkan")]
+fn vulkan_device_vram_bytes(dev_idx: usize) -> Option<u64> {
+    let p = probe_vulkan_devices()?;
+    if !p.discrete_vram.is_empty() {
+        p.discrete_vram
+            .get(dev_idx)
+            .or_else(|| p.discrete_vram.first())
+            .copied()
+    } else {
+        p.other_vram
+            .get(dev_idx)
+            .or_else(|| p.other_vram.first())
+            .copied()
     }
 }
 

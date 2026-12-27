@@ -6,20 +6,34 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   math-oracle-and-security:
-    name: Workspace Tests, FP64 Gradcheck, Poisoning Defense & FineWeb2-HQ Filter Audit
+    name: Workspace Checks (Vulkan+CUDA), Release Tests & FineWeb2-HQ Filter Audit
     runs-on: ubuntu-latest
+    env:
+      # Keep CI test builds fast (~6-8 min instead of 76 min); full Thin-LTO runs on tagged releases.
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.95
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run full workspace test suite (FP64 gradcheck, CGPT2, E2E + 4/4 poisoning, FineWeb2-HQ filter)
+      - name: Compile-check Vulkan workspace & CUDA backend (0 warnings)
+        run: |
+          RUSTFLAGS="-D warnings" cargo check --workspace
+          RUSTFLAGS="-D warnings" cargo check -p cg-model-burn -p cg-client -p cg-bench --no-default-features --features cuda
+
+      - name: Run full workspace test suite (FP64 gradcheck, SPK3/MT19937, CGPT2, E2E + 4/4 poisoning, FineWeb2-HQ filter)
         run: cargo test --workspace --release
 
       - name: Verify FineWeb2-HQ multilingual content filter gate
@@ -36,11 +50,19 @@ jobs:
             target_name: linux-x86_64
             features: vulkan
             bin_ext: ""
+          - os: ubuntu-latest
+            target_name: linux-x86_64-cuda
+            features: cuda
+            bin_ext: ""
           - os: windows-latest
             target_name: windows-x86_64
             features: vulkan
             bin_ext: ".exe"
-          - os: macos-14
+          - os: windows-latest
+            target_name: windows-x86_64-cuda
+            features: cuda
+            bin_ext: ".exe"
+          - os: macos-latest
             target_name: macos-aarch64
             features: metal
             bin_ext: ""
@@ -49,18 +71,39 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.95
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target_name }}
 
-      - name: Build stripped release volunteer client (${{ matrix.features }})
-        run: >
-          cargo build --release -p cg-client
-          --no-default-features --features ${{ matrix.features }}
+      - name: Build release volunteer client (${{ matrix.features }})
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
+            export CARGO_PROFILE_RELEASE_LTO=off
+            export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+          fi
+          RUSTFLAGS="-D warnings" cargo build --release -p cg-client --no-default-features --features ${{ matrix.features }}
 
       - name: Build coordinator, aggregator & sharder on Linux
         if: matrix.target_name == 'linux-x86_64'
-        run: cargo build --release -p cg-coord -p cg-agg -p cg-sharder
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
+            export CARGO_PROFILE_RELEASE_LTO=off
+            export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+          fi
+          cargo build --release -p cg-coord -p cg-agg -p cg-sharder
 
       - name: Hardware & CPU smoke-check
-        run: ./target/release/crowdgpt-client${{ matrix.bin_ext }} check --device cpu --dtype f32
+        shell: bash
+        run: |
+          ./target/release/crowdgpt-client${{ matrix.bin_ext }} --check --device cpu
+          ./target/release/crowdgpt-client${{ matrix.bin_ext }} check --device cpu --dtype f32
+
+      - name: Probe Apple Silicon Metal (best-effort on macOS runner)
+        if: matrix.target_name == 'macos-aarch64'
+        shell: bash
+        run: |
+          ./target/release/crowdgpt-client --check --device metal || echo "Metal device unavailable in virtualized CI runner (compile + CPU smoke OK)"
 
       - name: Package release binary & SHA-256
         shell: bash
@@ -95,6 +138,28 @@ jobs:
         with:
           path: release_assets
           merge-multiple: true
+
+      - name: Generate consolidated SHA256SUMS & Ed25519-signed release-manifest.json
+        shell: bash
+        env:
+          CROWDGPT_RELEASE_ED25519_SEED: ${{ secrets.CROWDGPT_RELEASE_ED25519_SEED }}
+        run: |
+          cd release_assets
+          sha256sum crowdgpt-client-* | grep -v '\.sha256$' > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if [ -n "${CROWDGPT_RELEASE_ED25519_SEED}" ]; then
+            chmod +x crowdgpt-client-linux-x86_64
+            ./crowdgpt-client-linux-x86_64 sign-release \
+              --version "${GITHUB_REF_NAME}" \
+              --secret-seed-hex "${CROWDGPT_RELEASE_ED25519_SEED}" \
+              --assets-dir . \
+              --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}" \
+              --notes "CrowdGPT v2 ${GITHUB_REF_NAME} multi-platform release" \
+              --out release-manifest.json
+            cat release-manifest.json
+          else
+            echo "CROWDGPT_RELEASE_ED25519_SEED secret not configured; skipping Ed25519 manifest signing."
+          fi
 
       - name: Publish GitHub Release with SHA-256 & Ed25519 manifest
         uses: softprops/action-gh-release@v2

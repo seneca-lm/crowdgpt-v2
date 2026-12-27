@@ -153,8 +153,9 @@ mod imp {
     const UID_SCALE: i64 = 6;
     const UID_NEG_INF: i64 = 7;
     const UID_DO: i64 = 8;
-    const UID_KT: i64 = 9;
-    const UID_VT: i64 = 10;
+    const UID_ONE: i64 = 9;
+    const UID_SOFTMAX_SUM: i64 = 10;
+    const UID_DQ_ACCUM: i64 = 14;
     const UID_DQ: i64 = 11;
     const UID_DK: i64 = 12;
     const UID_DV: i64 = 13;
@@ -165,6 +166,7 @@ mod imp {
     type CuStreamSynchronizeFn = unsafe extern "C" fn(*mut c_void) -> c_int;
     type CuMemAllocFn = unsafe extern "C" fn(*mut u64, usize) -> c_int;
     type CuMemFreeFn = unsafe extern "C" fn(u64) -> c_int;
+    type CuMemsetD8AsyncFn = unsafe extern "C" fn(u64, u8, usize, *mut c_void) -> c_int;
 
     type CudnnGetVersionFn = unsafe extern "C" fn() -> usize;
     type CudnnCreateFn = unsafe extern "C" fn(*mut *mut c_void) -> c_int;
@@ -220,6 +222,7 @@ mod imp {
         cu_stream_sync: CuStreamSynchronizeFn,
         cu_mem_alloc: CuMemAllocFn,
         cu_mem_free: CuMemFreeFn,
+        cu_memset_d8_async: Option<CuMemsetD8AsyncFn>,
         cudnn_create: CudnnCreateFn,
         cudnn_set_stream: CudnnSetStreamFn,
         desc_create: CudnnBackendCreateDescFn,
@@ -312,6 +315,10 @@ mod imp {
                 .get::<CuMemFreeFn>(b"cuMemFree_v2\0")
                 .or_else(|_| cu_lib.get::<CuMemFreeFn>(b"cuMemFree\0"))
                 .ok()?;
+            let cu_memset_d8_async = cu_lib
+                .get::<CuMemsetD8AsyncFn>(b"cuMemsetD8Async\0")
+                .ok()
+                .map(|s| *s);
 
             let cudnn_create = *cudnn_lib.get::<CudnnCreateFn>(b"cudnnCreate\0").ok()?;
             let cudnn_set_stream = *cudnn_lib
@@ -346,6 +353,7 @@ mod imp {
                 cu_stream_sync,
                 cu_mem_alloc,
                 cu_mem_free,
+                cu_memset_d8_async,
                 cudnn_create,
                 cudnn_set_stream,
                 desc_create,
@@ -715,7 +723,12 @@ mod imp {
     }
 
     /// Builds a cuDNN 9 Fused Causal GQA SDPA Backward ExecutionPlan (`Q, K, V, O, dO, Stats -> dQ, dK, dV`)
-    /// targeting NVIDIA Ampere (`sm_80`), Ada (`sm_89`), Hopper (`sm_90`), and Blackwell RTX 50-series (`sm_120`).
+    /// matching NVIDIA `cudnn-frontend` `CompositeSDPABackwardNode` (Hopper `sm_90`, Ada `sm_89`,
+    /// Ampere `sm_80`, and Blackwell RTX 50-series `sm_120`):
+    /// - Non-virtual FP32 `softmax_sum` (`D = sum(dO * O) * 1.0`) and `dQ_accum` workspace tensors.
+    /// - Exact causal mask placement: `Q @ K^T -> * scale -> - stats -> causal_mask(-inf) -> exp`.
+    /// - `CUDNN_BACKEND_OPERATION_RESHAPE_DESCRIPTOR` for `P -> P^T`, `dS -> dS^T`, and `K^T -> K`.
+    /// - Direct 4D GQA `REDUCTION_ADD([B, nh, T, hd] -> [B, nk, T, hd])` in `key.dt`.
     unsafe fn build_bwd_plan(
         api: &CudnnApi,
         handle: *mut c_void,
@@ -728,103 +741,123 @@ mod imp {
             key.t as i64,
             key.hd as i64,
         );
-        let group = nh / nk;
         let kt_dims = [b, nk, hd, t];
         let kt_strides = [key.k_s[0], key.k_s[1], key.k_s[3], key.k_s[2]];
         let vt_dims = [b, nk, hd, t];
         let vt_strides = [key.v_s[0], key.v_s[1], key.v_s[3], key.v_s[2]];
         let s_dims = [b, nh, t, t];
         let s_strides = [nh * t * t, t * t, t, 1];
-        let st_strides_t = [nh * t * t, t * t, 1, t]; // transposed [B, nh, T_k, T_q]
+        let s_strides_t = [nh * t * t, t * t, 1, t]; // transposed [B, nh, T_k, T_q]
         let stat_dims = [b, nh, t, 1];
         let stat_strides = [nh * t, t, 1, 1];
         let sc_dims = [1, 1, 1, 1];
         let sc_strides = [1, 1, 1, 1];
         let q_dims = [b, nh, t, hd];
         let k_dims = [b, nk, t, hd];
+        let bhsd_q_strides = [nh * t * hd, t * hd, hd, 1];
 
+        // Non-virtual graph inputs / outputs / workspace intermediates
         let q_d = make_tensor_desc(api, UID_Q, key.dt, &q_dims, &key.q_s, false, false)?;
-        let k_d = make_tensor_desc(api, UID_K, key.dt, &k_dims, &key.k_s, false, false)?;
-        let kt_d = make_tensor_desc(api, UID_KT, key.dt, &kt_dims, &kt_strides, false, false)?;
-        let vt_d = make_tensor_desc(api, UID_VT, key.dt, &vt_dims, &vt_strides, false, false)?;
+        let kt_d = make_tensor_desc(api, UID_K, key.dt, &kt_dims, &kt_strides, false, false)?;
+        let vt_d = make_tensor_desc(api, UID_V, key.dt, &vt_dims, &vt_strides, false, false)?;
         let o_d = make_tensor_desc(api, UID_O, key.dt, &q_dims, &key.o_s, false, false)?;
         let do_d = make_tensor_desc(api, UID_DO, key.dt, &q_dims, &key.o_s, false, false)?;
         let stats_d = make_tensor_desc(api, UID_STATS, CUDNN_DATA_FLOAT, &stat_dims, &stat_strides, false, false)?;
         let scale_d = make_tensor_desc(api, UID_SCALE, CUDNN_DATA_FLOAT, &sc_dims, &sc_strides, false, true)?;
         let neginf_d = make_tensor_desc(api, UID_NEG_INF, CUDNN_DATA_FLOAT, &sc_dims, &sc_strides, false, true)?;
+        let one_d = make_tensor_desc(api, UID_ONE, CUDNN_DATA_FLOAT, &sc_dims, &sc_strides, false, true)?;
+        let softmax_sum_d = make_tensor_desc(
+            api,
+            UID_SOFTMAX_SUM,
+            CUDNN_DATA_FLOAT,
+            &stat_dims,
+            &stat_strides,
+            false,
+            false,
+        )?;
+        let dq_accum_d = make_tensor_desc(
+            api,
+            UID_DQ_ACCUM,
+            CUDNN_DATA_FLOAT,
+            &q_dims,
+            &bhsd_q_strides,
+            false,
+            false,
+        )?;
         let dq_d = make_tensor_desc(api, UID_DQ, key.dt, &q_dims, &key.q_s, false, false)?;
+        let dk_d = make_tensor_desc(api, UID_DK, key.dt, &k_dims, &key.k_s, false, false)?;
+        let dv_d = make_tensor_desc(api, UID_DV, key.dt, &k_dims, &key.v_s, false, false)?;
 
         // Virtual intermediate descriptors
         let mul_do_o = make_tensor_desc(api, 200, CUDNN_DATA_FLOAT, &q_dims, &key.o_s, true, false)?;
-        let d_vec = make_tensor_desc(api, 201, CUDNN_DATA_FLOAT, &stat_dims, &stat_strides, true, false)?;
+        let red_do_o = make_tensor_desc(api, 201, CUDNN_DATA_FLOAT, &stat_dims, &stat_strides, true, false)?;
         let s_raw = make_tensor_desc(api, 202, CUDNN_DATA_FLOAT, &s_dims, &s_strides, true, false)?;
         let s_scaled = make_tensor_desc(api, 203, CUDNN_DATA_FLOAT, &s_dims, &s_strides, true, false)?;
-        let row_idx = make_tensor_desc(api, 204, CUDNN_DATA_INT32, &s_dims, &s_strides, true, false)?;
-        let col_idx = make_tensor_desc(api, 205, CUDNN_DATA_INT32, &s_dims, &s_strides, true, false)?;
-        let mask_b = make_tensor_desc(api, 206, CUDNN_DATA_BOOLEAN, &s_dims, &s_strides, true, false)?;
-        let s_masked = make_tensor_desc(api, 207, CUDNN_DATA_FLOAT, &s_dims, &s_strides, true, false)?;
-        let s_sub = make_tensor_desc(api, 208, CUDNN_DATA_FLOAT, &s_dims, &s_strides, true, false)?;
-        let p_f32 = make_tensor_desc(api, 209, CUDNN_DATA_FLOAT, &s_dims, &s_strides, true, false)?;
-        let p_t_dt = make_tensor_desc(api, 210, key.dt, &s_dims, &st_strides_t, true, false)?;
+        let s_sub = make_tensor_desc(api, 204, CUDNN_DATA_FLOAT, &s_dims, &s_strides, true, false)?;
+        let row_idx = make_tensor_desc(api, 205, CUDNN_DATA_INT32, &s_dims, &s_strides, true, false)?;
+        let col_idx = make_tensor_desc(api, 206, CUDNN_DATA_INT32, &s_dims, &s_strides, true, false)?;
+        let mask_b = make_tensor_desc(api, 207, CUDNN_DATA_BOOLEAN, &s_dims, &s_strides, true, false)?;
+        let s_masked = make_tensor_desc(api, 208, CUDNN_DATA_FLOAT, &s_dims, &s_strides, true, false)?;
+        let exp_s = make_tensor_desc(api, 209, CUDNN_DATA_FLOAT, &s_dims, &s_strides, true, false)?;
+        let p_t_dt = make_tensor_desc(api, 210, key.dt, &s_dims, &s_strides_t, true, false)?;
         let dp_f32 = make_tensor_desc(api, 211, CUDNN_DATA_FLOAT, &s_dims, &s_strides, true, false)?;
         let dp_sub = make_tensor_desc(api, 212, CUDNN_DATA_FLOAT, &s_dims, &s_strides, true, false)?;
         let ds_raw = make_tensor_desc(api, 213, CUDNN_DATA_FLOAT, &s_dims, &s_strides, true, false)?;
-        let ds_dt = make_tensor_desc(api, 214, key.dt, &s_dims, &s_strides, true, false)?;
-        let ds_t_dt = make_tensor_desc(api, 215, key.dt, &s_dims, &st_strides_t, true, false)?;
+        let ds_scaled = make_tensor_desc(api, 214, key.dt, &s_dims, &s_strides, true, false)?;
+        let ds_t_dt = make_tensor_desc(api, 215, key.dt, &s_dims, &s_strides_t, true, false)?;
+        let k_untrans = make_tensor_desc(api, 216, key.dt, &k_dims, &key.k_s, true, false)?;
 
         let mut ops = vec![
+            // 1. softmax_sum = sum(dO * O, dim=-1) * 1.0  (non-virtual FP32 workspace)
             make_pw_op(api, CUDNN_POINTWISE_MUL, CUDNN_DATA_FLOAT, None, &do_d, Some(&o_d), None, &mul_do_o)?,
-            make_reduce_op(api, CUDNN_REDUCE_TENSOR_ADD, &mul_do_o, &d_vec)?,
+            make_reduce_op(api, CUDNN_REDUCE_TENSOR_ADD, &mul_do_o, &red_do_o)?,
+            make_pw_op(api, CUDNN_POINTWISE_MUL, CUDNN_DATA_FLOAT, None, &red_do_o, Some(&one_d), None, &softmax_sum_d)?,
+            // 2. Q @ K^T -> * scale -> - stats -> causal_mask(-inf) -> exp(S) -> reshape_p -> P^T
             make_matmul_op(api, &q_d, &kt_d, &s_raw)?,
             make_pw_op(api, CUDNN_POINTWISE_MUL, CUDNN_DATA_FLOAT, None, &s_raw, Some(&scale_d), None, &s_scaled)?,
-            make_pw_op(api, CUDNN_POINTWISE_GEN_INDEX, CUDNN_DATA_INT32, Some(2), &s_scaled, None, None, &row_idx)?,
-            make_pw_op(api, CUDNN_POINTWISE_GEN_INDEX, CUDNN_DATA_INT32, Some(3), &s_scaled, None, None, &col_idx)?,
+            make_pw_op(api, CUDNN_POINTWISE_SUB, CUDNN_DATA_FLOAT, None, &s_scaled, Some(&stats_d), None, &s_sub)?,
+            make_pw_op(api, CUDNN_POINTWISE_GEN_INDEX, CUDNN_DATA_INT32, Some(2), &s_sub, None, None, &row_idx)?,
+            make_pw_op(api, CUDNN_POINTWISE_GEN_INDEX, CUDNN_DATA_INT32, Some(3), &s_sub, None, None, &col_idx)?,
             make_pw_op(api, CUDNN_POINTWISE_CMP_GE, CUDNN_DATA_INT32, None, &row_idx, Some(&col_idx), None, &mask_b)?,
-            make_pw_op(api, CUDNN_POINTWISE_BINARY_SELECT, CUDNN_DATA_FLOAT, None, &s_scaled, Some(&neginf_d), Some(&mask_b), &s_masked)?,
-            make_pw_op(api, CUDNN_POINTWISE_SUB, CUDNN_DATA_FLOAT, None, &s_masked, Some(&stats_d), None, &s_sub)?,
-            make_pw_op(api, CUDNN_POINTWISE_EXP, CUDNN_DATA_FLOAT, None, &s_sub, None, None, &p_f32)?,
-            make_pw_op(api, CUDNN_POINTWISE_IDENTITY, CUDNN_DATA_FLOAT, None, &p_f32, None, None, &p_t_dt)?,
-            make_matmul_op(api, &do_d, &vt_d, &dp_f32)?,
-            make_pw_op(api, CUDNN_POINTWISE_SUB, CUDNN_DATA_FLOAT, None, &dp_f32, Some(&d_vec), None, &dp_sub)?,
-            make_pw_op(api, CUDNN_POINTWISE_MUL, CUDNN_DATA_FLOAT, None, &p_f32, Some(&dp_sub), None, &ds_raw)?,
-            make_pw_op(api, CUDNN_POINTWISE_MUL, CUDNN_DATA_FLOAT, None, &ds_raw, Some(&scale_d), None, &ds_dt)?,
-            make_pw_op(api, CUDNN_POINTWISE_IDENTITY, CUDNN_DATA_FLOAT, None, &ds_dt, None, None, &ds_t_dt)?,
-            make_matmul_op(api, &ds_dt, &k_d, &dq_d)?,
+            make_pw_op(api, CUDNN_POINTWISE_BINARY_SELECT, CUDNN_DATA_FLOAT, None, &s_sub, Some(&neginf_d), Some(&mask_b), &s_masked)?,
+            make_pw_op(api, CUDNN_POINTWISE_EXP, CUDNN_DATA_FLOAT, None, &s_masked, None, None, &exp_s)?,
+            make_reshape_op(api, &exp_s, &p_t_dt)?,
         ];
 
-        // Keep descriptors alive until `build_plan_from_ops` finalizes the OperationGraph
-        let _keep_descs: Vec<DescGuard<'_>>;
-        if group == 1 {
-            let dk_d = make_tensor_desc(api, UID_DK, key.dt, &k_dims, &key.k_s, false, false)?;
-            let dv_d = make_tensor_desc(api, UID_DV, key.dt, &k_dims, &key.v_s, false, false)?;
-            ops.push(make_matmul_op(api, &ds_t_dt, &q_d, &dk_d)?);
+        // Keep optional GQA full-head descriptors alive until `build_plan_from_ops` finishes
+        let mut _keep_descs: Vec<DescGuard<'_>> = Vec::new();
+
+        // 3. dV = P^T @ dO  (with direct 4D GQA reduction when nh != nk)
+        if nh == nk {
             ops.push(make_matmul_op(api, &p_t_dt, &do_d, &dv_d)?);
-            _keep_descs = vec![dk_d, dv_d];
         } else {
-            // GQA: compute per-query-head dK/dV [B, nh, T, hd], reshape to [B*nk, group, T, hd],
-            // then sum-reduce across `group` directly into [B*nk, 1, T, hd] (= contiguous [B, nk, T, hd]).
-            let exp_strides = [nh * t * hd, t * hd, hd, 1];
-            let gqa_dims = [b * nk, group, t, hd];
-            let gqa_strides = [group * t * hd, t * hd, hd, 1];
-            let out_dims = [b * nk, 1, t, hd];
-            let out_strides_k = [key.k_s[1], key.k_s[1], key.k_s[2], key.k_s[3]];
-            let out_strides_v = [key.v_s[1], key.v_s[1], key.v_s[2], key.v_s[3]];
-
-            let dk_exp = make_tensor_desc(api, 220, CUDNN_DATA_FLOAT, &q_dims, &exp_strides, true, false)?;
-            let dk_grp = make_tensor_desc(api, 221, CUDNN_DATA_FLOAT, &gqa_dims, &gqa_strides, true, false)?;
-            let dk_out = make_tensor_desc(api, UID_DK, key.dt, &out_dims, &out_strides_k, false, false)?;
-            let dv_exp = make_tensor_desc(api, 222, CUDNN_DATA_FLOAT, &q_dims, &exp_strides, true, false)?;
-            let dv_grp = make_tensor_desc(api, 223, CUDNN_DATA_FLOAT, &gqa_dims, &gqa_strides, true, false)?;
-            let dv_out = make_tensor_desc(api, UID_DV, key.dt, &out_dims, &out_strides_v, false, false)?;
-
-            ops.push(make_matmul_op(api, &ds_t_dt, &q_d, &dk_exp)?);
-            ops.push(make_reshape_op(api, &dk_exp, &dk_grp)?);
-            ops.push(make_reduce_op(api, CUDNN_REDUCE_TENSOR_ADD, &dk_grp, &dk_out)?);
-            ops.push(make_matmul_op(api, &p_t_dt, &do_d, &dv_exp)?);
-            ops.push(make_reshape_op(api, &dv_exp, &dv_grp)?);
-            ops.push(make_reduce_op(api, CUDNN_REDUCE_TENSOR_ADD, &dv_grp, &dv_out)?);
-            _keep_descs = vec![dk_exp, dk_grp, dk_out, dv_exp, dv_grp, dv_out];
+            let dv_full = make_tensor_desc(api, 220, key.dt, &q_dims, &bhsd_q_strides, true, false)?;
+            ops.push(make_matmul_op(api, &p_t_dt, &do_d, &dv_full)?);
+            ops.push(make_reduce_op(api, CUDNN_REDUCE_TENSOR_ADD, &dv_full, &dv_d)?);
+            _keep_descs.push(dv_full);
         }
+
+        // 4. dP = dO @ V^T -> (dP - softmax_sum) * P * scale -> reshape_dS -> dS^T
+        ops.push(make_matmul_op(api, &do_d, &vt_d, &dp_f32)?);
+        ops.push(make_pw_op(api, CUDNN_POINTWISE_SUB, CUDNN_DATA_FLOAT, None, &dp_f32, Some(&softmax_sum_d), None, &dp_sub)?);
+        ops.push(make_pw_op(api, CUDNN_POINTWISE_MUL, CUDNN_DATA_FLOAT, None, &dp_sub, Some(&exp_s), None, &ds_raw)?);
+        ops.push(make_pw_op(api, CUDNN_POINTWISE_MUL, CUDNN_DATA_FLOAT, None, &ds_raw, Some(&scale_d), None, &ds_scaled)?);
+        ops.push(make_reshape_op(api, &ds_scaled, &ds_t_dt)?);
+
+        // 5. dK = dS^T @ Q  (with direct 4D GQA reduction when nh != nk)
+        if nh == nk {
+            ops.push(make_matmul_op(api, &ds_t_dt, &q_d, &dk_d)?);
+        } else {
+            let dk_full = make_tensor_desc(api, 221, key.dt, &q_dims, &bhsd_q_strides, true, false)?;
+            ops.push(make_matmul_op(api, &ds_t_dt, &q_d, &dk_full)?);
+            ops.push(make_reduce_op(api, CUDNN_REDUCE_TENSOR_ADD, &dk_full, &dk_d)?);
+            _keep_descs.push(dk_full);
+        }
+
+        // 6. K = reshape(K^T) -> dQ_accum (FP32 workspace) = dS @ K -> identity -> dQ
+        ops.push(make_reshape_op(api, &kt_d, &k_untrans)?);
+        ops.push(make_matmul_op(api, &ds_scaled, &k_untrans, &dq_accum_d)?);
+        ops.push(make_pw_op(api, CUDNN_POINTWISE_IDENTITY, CUDNN_DATA_FLOAT, None, &dq_accum_d, None, None, &dq_d)?);
 
         build_plan_from_ops(api, handle, &ops)
     }
@@ -1077,45 +1110,63 @@ mod imp {
                 let p = ctx.plans.get(&key).unwrap();
                 (p.plan, p.workspace_bytes)
             };
-            let ws_ptr = ensure_workspace(api, ctx, ws_need)?;
+            // Partition single device workspace into:
+            //   [0 .. plan_ws_aligned)                  -> cuDNN ExecutionPlan workspace
+            //   [plan_ws_aligned .. +softmax_sum_bytes) -> non-virtual FP32 `softmax_sum`
+            //   [.. +dq_accum_bytes)                    -> non-virtual FP32 `dQ_accum` (zero-filled)
+            let align256 = |n: usize| (n + 255) & !255;
+            let plan_ws_off = align256(ws_need);
+            let softmax_sum_bytes = align256(b * nh * t * 4);
+            let dq_accum_bytes = align256(b * nh * t * hd * 4);
+            let total_ws_bytes = plan_ws_off + softmax_sum_bytes + dq_accum_bytes;
+            let base_ws_ptr = ensure_workspace(api, ctx, total_ws_bytes)?;
+            let base_ws_addr = base_ws_ptr as usize;
+            let softmax_sum_addr = (base_ws_addr + plan_ws_off) as u64;
+            let dq_accum_addr = (base_ws_addr + plan_ws_off + softmax_sum_bytes) as u64;
+            if let Some(memset_fn) = api.cu_memset_d8_async {
+                let _ = memset_fn(dq_accum_addr, 0, b * nh * t * hd * 4, ctx.stream);
+            }
 
             let mut neg_inf: f32 = -1.0e30_f32;
             let mut scale_v: f32 = scale;
-            let k_ptr = k_res.resource().ptr as usize as *mut c_void;
-            let v_ptr = v_res.resource().ptr as usize as *mut c_void;
-            let uids: [i64; 12] = [
+            let mut one_v: f32 = 1.0_f32;
+            let uids: [i64; 14] = [
                 UID_Q,
                 UID_K,
-                UID_KT,
-                UID_VT,
+                UID_V,
                 UID_O,
                 UID_DO,
                 UID_STATS,
                 UID_SCALE,
                 UID_NEG_INF,
+                UID_ONE,
+                UID_SOFTMAX_SUM,
+                UID_DQ_ACCUM,
                 UID_DQ,
                 UID_DK,
                 UID_DV,
             ];
-            let ptrs: [*mut c_void; 12] = [
+            let ptrs: [*mut c_void; 14] = [
                 q_res.resource().ptr as usize as *mut c_void,
-                k_ptr,
-                k_ptr,
-                v_ptr,
+                k_res.resource().ptr as usize as *mut c_void,
+                v_res.resource().ptr as usize as *mut c_void,
                 o_res.resource().ptr as usize as *mut c_void,
                 do_res.resource().ptr as usize as *mut c_void,
                 s_res.resource().ptr as usize as *mut c_void,
                 (&mut scale_v as *mut f32).cast(),
                 (&mut neg_inf as *mut f32).cast(),
+                (&mut one_v as *mut f32).cast(),
+                softmax_sum_addr as usize as *mut c_void,
+                dq_accum_addr as usize as *mut c_void,
                 dq_res.resource().ptr as usize as *mut c_void,
                 dk_res.resource().ptr as usize as *mut c_void,
                 dv_res.resource().ptr as usize as *mut c_void,
             ];
 
             let vp = DescGuard::new(api, CUDNN_BACKEND_VARIANT_PACK_DESCRIPTOR)?;
-            vp.set_attr(CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS, CUDNN_TYPE_INT64, 12, uids.as_ptr().cast())?;
-            vp.set_attr(CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS, CUDNN_TYPE_VOID_PTR, 12, ptrs.as_ptr().cast())?;
-            vp.set_attr(CUDNN_ATTR_VARIANT_PACK_WORKSPACE, CUDNN_TYPE_VOID_PTR, 1, (&ws_ptr as *const *mut c_void).cast())?;
+            vp.set_attr(CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS, CUDNN_TYPE_INT64, 14, uids.as_ptr().cast())?;
+            vp.set_attr(CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS, CUDNN_TYPE_VOID_PTR, 14, ptrs.as_ptr().cast())?;
+            vp.set_attr(CUDNN_ATTR_VARIANT_PACK_WORKSPACE, CUDNN_TYPE_VOID_PTR, 1, (&base_ws_ptr as *const *mut c_void).cast())?;
             vp.finalize()?;
 
             let st = (api.execute)(ctx.handle, plan_ptr, vp.ptr);

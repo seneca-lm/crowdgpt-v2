@@ -242,11 +242,14 @@ fn main() -> Result<()> {
         }
         Command::Check { device, dtype } => {
             let spec = ModelSpec::tiny_v1_7_oracle();
+            let detected_vram_bytes = cg_model_burn::detect_device_vram_bytes(device);
+            let (resolved_vram_bytes, vram_auto) =
+                cg_model_burn::resolve_vram_limit_bytes(device, None);
             let engine = BurnComputeEngine::new(
                 spec,
                 device,
                 dtype,
-                8 * 1024 * 1024 * 1024,
+                resolved_vram_bytes,
                 1,
                 32,
                 1,
@@ -256,6 +259,9 @@ fn main() -> Result<()> {
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "status": "ok",
+                    "detected_vram_gb": detected_vram_bytes.map(|b| ((b as f64 / (1024.0 * 1024.0 * 1024.0)) * 100.0).round() / 100.0),
+                    "resolved_vram_budget_gb": ((resolved_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0)) * 100.0).round() / 100.0,
+                    "vram_auto_detected": vram_auto,
                     "capabilities": engine.capabilities(),
                 }))?
             );
@@ -438,9 +444,50 @@ fn main() -> Result<()> {
                 let max_dv = dv1_v.iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
                 let cos = upload_f32_1d(&vec![1.0; t * hd / 2], &dev, DType::F32).reshape([t, hd / 2]);
                 let sin = upload_f32_1d(&vec![0.0; t * hd / 2], &dev, DType::F32).reshape([t, hd / 2]);
-                let r1 = download_f32(fused_interleaved_rope(q, cos, sin, false));
+                let r1 = download_f32(fused_interleaved_rope(q.clone(), cos, sin, false));
                 let rel_rope = rel_l2(&r1, &q_v);
                 eprintln!("[diag:attn] det_o={det_o:.5e} det_dq={det_dq:.5e} det_dk={det_dk:.5e} det_dv={det_dv:.5e} max_dq={max_dq:.3e} max_dk={max_dk:.3e} max_dv={max_dv:.3e} rel_rope={rel_rope:.3e}");
+
+                // Optional cuDNN 9 vs CubeCL GQA parity check on NVIDIA Ampere/Ada/Hopper/Blackwell (CROWDGPT_ATTN=cudnn)
+                #[cfg(feature = "cuda")]
+                {
+                    let scale = (hd as f32).sqrt().recip();
+                    let q_c = q.cast(dt);
+                    let k_c = k.cast(dt);
+                    let v_c = v.cast(dt);
+                    let do_c = upload_f32_1d(&do_v, &dev, dt).reshape([b * nh, t, hd]);
+                    if let Some((o_cd, lse_cd)) = cg_model_burn::kernels::cudnn_sdpa::try_cudnn_sdpa_fwd(
+                        q_c.clone(),
+                        k_c.clone(),
+                        v_c.clone(),
+                        nh,
+                        nk,
+                        scale,
+                    ) {
+                        let rel_o_cd = rel_l2(&download_f32(o_cd.clone()), &o1_v);
+                        if let Some((dq_cd, dk_cd, dv_cd)) = cg_model_burn::kernels::cudnn_sdpa::try_cudnn_sdpa_bwd(
+                            q_c,
+                            k_c,
+                            v_c,
+                            o_cd,
+                            do_c,
+                            lse_cd,
+                            nh,
+                            nk,
+                            scale,
+                        ) {
+                            let rel_dq_cd = rel_l2(&download_f32(dq_cd), &dq1_v);
+                            let rel_dk_cd = rel_l2(&download_f32(dk_cd), &dk1_v);
+                            let rel_dv_cd = rel_l2(&download_f32(dv_cd), &dv1_v);
+                            eprintln!(
+                                "[diag:cudnn9-gqa] ver={:?} rel_o={rel_o_cd:.4e} rel_dq={rel_dq_cd:.4e} rel_dk={rel_dk_cd:.4e} rel_dv={rel_dv_cd:.4e}",
+                                cg_model_burn::kernels::cudnn_sdpa::cudnn_version()
+                            );
+                        } else {
+                            eprintln!("[diag:cudnn9-gqa] fwd rel_o={rel_o_cd:.4e}, bwd fell back to CubeCL");
+                        }
+                    }
+                }
             }
             {
                 let (n, d, v) = (512usize, 1536usize, 65536usize);

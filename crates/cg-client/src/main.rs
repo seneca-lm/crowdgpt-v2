@@ -171,16 +171,25 @@ enum Command {
         #[arg(long)]
         target: Option<String>,
     },
-    /// Admin/CI helper: sign a release manifest JSON with an Ed25519 secret seed.
+    /// Admin/CI helper: sign a release manifest JSON (single binary OR full multi-OS assets directory)
+    /// with an Ed25519 secret seed.
     SignRelease {
         #[arg(long)]
         version: String,
         #[arg(long)]
         secret_seed_hex: String,
+        /// Single binary to sign (use together with `--download-url`, or pass `--assets-dir` instead).
         #[arg(long)]
-        binary: PathBuf,
+        binary: Option<PathBuf>,
+        /// Download URL for `--binary`.
         #[arg(long)]
-        download_url: String,
+        download_url: Option<String>,
+        /// Directory of `crowdgpt-client-<target>[.exe]` release binaries to bundle into one manifest.
+        #[arg(long)]
+        assets_dir: Option<PathBuf>,
+        /// Base URL prefix for `--assets-dir` (each artifact URL becomes `<base_url>/<filename>`).
+        #[arg(long)]
+        base_url: Option<String>,
         #[arg(long)]
         target: Option<String>,
         #[arg(long, default_value = "CrowdGPT v2 release")]
@@ -250,11 +259,14 @@ async fn async_main() -> Result<()> {
     };
     match cmd {
         Command::Check { device, dtype } => {
+            let detected_vram_bytes = cg_model_burn::detect_device_vram_bytes(device);
+            let (resolved_vram_bytes, vram_auto) =
+                cg_model_burn::resolve_vram_limit_bytes(device, None);
             let engine = BurnComputeEngine::new(
                 ModelSpec::tiny_v1_7_oracle(),
                 device,
                 dtype,
-                8 * 1024 * 1024 * 1024,
+                resolved_vram_bytes,
                 1,
                 32,
                 1,
@@ -266,6 +278,9 @@ async fn async_main() -> Result<()> {
                     "status": "ok",
                     "version": env!("CARGO_PKG_VERSION"),
                     "target": current_target_triple(),
+                    "detected_vram_gb": detected_vram_bytes.map(|b| ((b as f64 / (1024.0 * 1024.0 * 1024.0)) * 100.0).round() / 100.0),
+                    "resolved_vram_budget_gb": ((resolved_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0)) * 100.0).round() / 100.0,
+                    "vram_auto_detected": vram_auto,
                     "capabilities": engine.capabilities(),
                 }))?
             );
@@ -704,22 +719,68 @@ async fn async_main() -> Result<()> {
             secret_seed_hex,
             binary,
             download_url,
+            assets_dir,
+            base_url,
             target,
             notes,
             out,
         } => {
-            let bytes = std::fs::read(&binary)?;
-            let sha = hex::encode(Sha256::digest(&bytes));
+            let mut artifacts = Vec::new();
+            if let Some(dir) = assets_dir {
+                let base = base_url
+                    .as_deref()
+                    .map(|s| s.trim_end_matches('/'))
+                    .ok_or_else(|| anyhow::anyhow!("--base-url is required with --assets-dir"))?;
+                let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)?
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_file())
+                    .collect();
+                entries.sort();
+                for path in entries {
+                    let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    if !fname.starts_with("crowdgpt-client-") || fname.ends_with(".sha256") {
+                        continue;
+                    }
+                    let tgt = fname
+                        .trim_start_matches("crowdgpt-client-")
+                        .trim_end_matches(".exe")
+                        .to_owned();
+                    let bytes = std::fs::read(&path)?;
+                    let sha = hex::encode(Sha256::digest(&bytes));
+                    artifacts.push(ReleaseArtifact {
+                        target: tgt,
+                        download_url: format!("{base}/{fname}"),
+                        binary_sha256: sha,
+                        size_bytes: bytes.len() as u64,
+                    });
+                }
+                if artifacts.is_empty() {
+                    bail!("no crowdgpt-client-* binaries found in '{}'", dir.display());
+                }
+            } else {
+                let bin_path = binary.ok_or_else(|| {
+                    anyhow::anyhow!("pass either --binary + --download-url or --assets-dir + --base-url")
+                })?;
+                let dl_url = download_url.ok_or_else(|| {
+                    anyhow::anyhow!("--download-url is required with --binary")
+                })?;
+                let bytes = std::fs::read(&bin_path)?;
+                let sha = hex::encode(Sha256::digest(&bytes));
+                artifacts.push(ReleaseArtifact {
+                    target: target.unwrap_or_else(|| current_target_triple().to_owned()),
+                    download_url: dl_url,
+                    binary_sha256: sha,
+                    size_bytes: bytes.len() as u64,
+                });
+            }
             let manifest = ReleaseManifest {
                 version,
                 published_at_unix: unix_now_secs(),
                 release_notes: notes,
-                artifacts: vec![ReleaseArtifact {
-                    target: target.unwrap_or_else(|| current_target_triple().to_owned()),
-                    download_url,
-                    binary_sha256: sha,
-                    size_bytes: bytes.len() as u64,
-                }],
+                artifacts,
             };
             let (signed, pub_hex) = sign_release_manifest(manifest, &secret_seed_hex)?;
             std::fs::write(&out, serde_json::to_string_pretty(&signed)?)?;
@@ -728,6 +789,7 @@ async fn async_main() -> Result<()> {
                 serde_json::to_string_pretty(&serde_json::json!({
                     "status": "signed",
                     "manifest_path": out,
+                    "artifact_count": signed.manifest.artifacts.len(),
                     "release_public_key_hex": pub_hex,
                 }))?
             );
