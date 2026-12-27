@@ -3,18 +3,18 @@
 #
 # Usage:
 #   ./bench-linux.sh [--quick] [--skip-diag] [--vulkan-only] [--preset v17|tiny] [--keep]
-#   curl -fsSL <URL>/bench-linux.sh | bash
-#   curl -fsSL <URL>/bench-linux.sh | bash -s -- --quick
+#   curl -fsSL https://github.com/seneca-lm/crowdgpt-v2-bench/releases/latest/download/bench-linux.sh | bash
+#   curl -fsSL https://github.com/seneca-lm/crowdgpt-v2-bench/releases/latest/download/bench-linux.sh | bash -s -- --quick
 #
 # Environment overrides:
-#   CG_BENCH_REPO     GitHub repository (default: seneca-lm/crowdgpt-v2)
+#   CG_BENCH_REPO     GitHub repository (default: seneca-lm/crowdgpt-v2-bench)
 #   CG_BENCH_TAG      GitHub release tag (default: rtx-bench-v1)
 #   CG_BENCH_ZIP_URL  Direct URL to crowdgpt-v2-rtx-benchmark-linux.zip
 #   GITHUB_TOKEN      GitHub PAT for private release downloads (or GH_TOKEN)
 
 set -euo pipefail
 
-REPO="${CG_BENCH_REPO:-seneca-lm/crowdgpt-v2}"
+REPO="${CG_BENCH_REPO:-seneca-lm/crowdgpt-v2-bench}"
 TAG="${CG_BENCH_TAG:-rtx-bench-v1}"
 ZIP_URL="${CG_BENCH_ZIP_URL:-}"
 TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
@@ -58,7 +58,7 @@ Options:
   --skip-diag        Skip optional cg-bench kernel diagnostics
   --vulkan-only      Skip CUDA and benchmark Vulkan only
   --preset v17|tiny  Model preset (default: v17)
-  --repo OWNER/REPO  Override GitHub repo (default: seneca-lm/crowdgpt-v2)
+  --repo OWNER/REPO  Override GitHub repo (default: seneca-lm/crowdgpt-v2-bench)
   --tag TAG          Override GitHub release tag (default: rtx-bench-v1)
   --zip-url URL      Download ZIP directly from a custom URL
   --keep             Keep temporary extracted files after exit

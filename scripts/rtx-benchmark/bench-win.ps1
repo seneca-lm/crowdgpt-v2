@@ -12,15 +12,15 @@
     # Quick run (~1 minute)
     .\bench-win.ps1 -Quick
 
-    # One-liner from PowerShell (when hosted at a public URL)
-    irm https://github.com/seneca-lm/crowdgpt-v2/releases/download/rtx-bench-v1/bench-win.ps1 | iex
+    # One-liner from PowerShell (no GitHub login required)
+    irm https://github.com/seneca-lm/crowdgpt-v2-bench/releases/latest/download/bench-win.ps1 | iex
 #>
 param(
     [switch]$Quick,
     [switch]$SkipDiag,
     [switch]$VulkanOnly,
     [string]$Preset = "v17",
-    [string]$Repo = $(if ($env:CG_BENCH_REPO) { $env:CG_BENCH_REPO } else { "seneca-lm/crowdgpt-v2" }),
+    [string]$Repo = $(if ($env:CG_BENCH_REPO) { $env:CG_BENCH_REPO } else { "seneca-lm/crowdgpt-v2-bench" }),
     [string]$Tag = $(if ($env:CG_BENCH_TAG) { $env:CG_BENCH_TAG } else { "rtx-bench-v1" }),
     [string]$ZipUrl = $env:CG_BENCH_ZIP_URL,
     [string]$Token = $(if ($env:GITHUB_TOKEN) { $env:GITHUB_TOKEN } elseif ($env:GH_TOKEN) { $env:GH_TOKEN } else { "" }),
