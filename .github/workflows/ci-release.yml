@@ -46,11 +46,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target_name: linux-x86_64
             features: vulkan
             bin_ext: ""
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target_name: linux-x86_64-cuda
             features: cuda
             bin_ext: ""

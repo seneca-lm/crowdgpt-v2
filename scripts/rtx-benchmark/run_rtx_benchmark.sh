@@ -68,6 +68,11 @@ explain_failure() {
   local out="$2"
   local ctx="$3"
   local matched=0
+  if echo "$out" | grep -qiE "GLIBC_.*not found"; then
+    say "$C_YELLOW" "    -> System-glibc ist aelter als die beim Build verwendete Version."
+    say "$C_YELLOW" "    -> Bitte melde deine Distro-Version (Ubuntu/Debian/etc.), damit wir das passende Binary bauen."
+    matched=1
+  fi
   if echo "$out" | grep -qiE "libnvrtc|nvrtc|cannot open shared object"; then
     say "$C_YELLOW" "    -> Fehlende CUDA-Shared-Library (meist libnvrtc.so.12)."
     say "$C_YELLOW" "    -> Loesung: CUDA 12 Runtime installieren ODER PyTorch/CrowdGPT-v1.7-Libs nach ./cuda_libs kopieren."
@@ -211,10 +216,18 @@ SO_NVRTC="$(find_so 'libnvrtc.so.12*' || find_so 'libnvrtc.so.13*' || find_so 'l
 SO_CUBLAS="$(find_so 'libcublas.so.12*' || find_so 'libcublas.so.13*' || find_so 'libcublas.so' || true)"
 SO_CUDNN9="$(find_so 'libcudnn.so.9*' || true)"
 
-say "$C_RESET" "  crowdgpt-client CUDA   : ${CLIENT_CUDA:+OK ($(basename "$CLIENT_CUDA"))}${CLIENT_CUDA:-nicht im Paket}"
-say "$C_RESET" "  crowdgpt-client Vulkan : ${CLIENT_VULKAN:+OK ($(basename "$CLIENT_VULKAN"))}${CLIENT_VULKAN:-nicht im Paket}"
-say "$C_RESET" "  cg-bench CUDA (opt.)   : ${BENCH_CUDA:+OK ($(basename "$BENCH_CUDA"))}${BENCH_CUDA:-nicht im Paket (optional)}"
-say "$C_RESET" "  cg-bench Vulkan (opt.) : ${BENCH_VULKAN:+OK ($(basename "$BENCH_VULKAN"))}${BENCH_VULKAN:-nicht im Paket (optional)}"
+bin_status() {
+  if [[ -n "$1" ]]; then
+    echo "OK ($(basename "$1"))"
+  else
+    echo "$2"
+  fi
+}
+
+say "$C_RESET" "  crowdgpt-client CUDA   : $(bin_status "$CLIENT_CUDA" "nicht im Paket")"
+say "$C_RESET" "  crowdgpt-client Vulkan : $(bin_status "$CLIENT_VULKAN" "nicht im Paket")"
+say "$C_RESET" "  cg-bench CUDA (opt.)   : $(bin_status "$BENCH_CUDA" "nicht im Paket (optional)")"
+say "$C_RESET" "  cg-bench Vulkan (opt.) : $(bin_status "$BENCH_VULKAN" "nicht im Paket (optional)")"
 say "$([[ -n "$SO_CUDA" ]] && echo "$C_GREEN" || echo "$C_YELLOW")"   "  libcuda.so (Treiber)   : ${SO_CUDA:-FEHLT}"
 say "$([[ -n "$SO_NVRTC" ]] && echo "$C_GREEN" || echo "$C_YELLOW")"  "  libnvrtc (CUDA JIT)    : ${SO_NVRTC:-FEHLT -> benoetigt CUDA 12 Runtime / PyTorch}"
 say "$([[ -n "$SO_CUBLAS" ]] && echo "$C_GREEN" || echo "$C_YELLOW")" "  libcublas (cuBLASLt)   : ${SO_CUBLAS:-FEHLT -> CubeCL-Matmul-Fallback aktiv}"

@@ -188,7 +188,7 @@ if ($pyCheck) {
     }
 }
 foreach ($pEntry in ($env:PATH -split ";")) {
-    if ($pEntry -and (Test-Path $pEntry)) { $SearchDirs.Add($pEntry) }
+    if ($pEntry -and (Test-Path $pEntry -ErrorAction SilentlyContinue)) { $SearchDirs.Add($pEntry) }
 }
 $UniqueSearchDirs = $SearchDirs | Select-Object -Unique
 
