@@ -1012,11 +1012,17 @@ mod imp {
         let v_c = into_contiguous(v);
         let client = q_c.client.clone();
 
-        let q_res = client.get_resource::<CudaServer>(q_c.handle.clone()).map_err(|e| format!("{e:?}"))?;
-        let k_res = client.get_resource::<CudaServer>(k_c.handle.clone()).map_err(|e| format!("{e:?}"))?;
-        let v_res = client.get_resource::<CudaServer>(v_c.handle.clone()).map_err(|e| format!("{e:?}"))?;
-        let o_res = client.get_resource::<CudaServer>(o.handle.clone()).map_err(|e| format!("{e:?}"))?;
-        let s_res = client.get_resource::<CudaServer>(lse.handle.clone()).map_err(|e| format!("{e:?}"))?;
+        let res = client
+            .get_resources::<CudaServer>(vec![
+                q_c.handle.clone(),
+                k_c.handle.clone(),
+                v_c.handle.clone(),
+                o.handle.clone(),
+                lse.handle.clone(),
+            ])
+            .map_err(|e| format!("{e:?}"))?;
+        let [q_res, k_res, v_res, o_res, s_res]: [_; 5] =
+            res.try_into().map_err(|_| "cuda sdpa fwd res len".to_string())?;
 
         let cubecl_stream = o_res.resource().stream;
         let use_zero_sync = !cudnn_force_sync()
@@ -1131,15 +1137,21 @@ mod imp {
         let lse_c = into_contiguous(lse);
         let client = q_c.client.clone();
 
-        let q_res = client.get_resource::<CudaServer>(q_c.handle.clone()).map_err(|e| format!("{e:?}"))?;
-        let k_res = client.get_resource::<CudaServer>(k_c.handle.clone()).map_err(|e| format!("{e:?}"))?;
-        let v_res = client.get_resource::<CudaServer>(v_c.handle.clone()).map_err(|e| format!("{e:?}"))?;
-        let o_res = client.get_resource::<CudaServer>(o_c.handle.clone()).map_err(|e| format!("{e:?}"))?;
-        let do_res = client.get_resource::<CudaServer>(do_c.handle.clone()).map_err(|e| format!("{e:?}"))?;
-        let s_res = client.get_resource::<CudaServer>(lse_c.handle.clone()).map_err(|e| format!("{e:?}"))?;
-        let dq_res = client.get_resource::<CudaServer>(dq.handle.clone()).map_err(|e| format!("{e:?}"))?;
-        let dk_res = client.get_resource::<CudaServer>(dk.handle.clone()).map_err(|e| format!("{e:?}"))?;
-        let dv_res = client.get_resource::<CudaServer>(dv.handle.clone()).map_err(|e| format!("{e:?}"))?;
+        let res = client
+            .get_resources::<CudaServer>(vec![
+                q_c.handle.clone(),
+                k_c.handle.clone(),
+                v_c.handle.clone(),
+                o_c.handle.clone(),
+                do_c.handle.clone(),
+                lse_c.handle.clone(),
+                dq.handle.clone(),
+                dk.handle.clone(),
+                dv.handle.clone(),
+            ])
+            .map_err(|e| format!("{e:?}"))?;
+        let [q_res, k_res, v_res, o_res, do_res, s_res, dq_res, dk_res, dv_res]: [_; 9] =
+            res.try_into().map_err(|_| "cuda sdpa bwd res len".to_string())?;
 
         let cubecl_stream = dq_res.resource().stream;
         let use_zero_sync = !cudnn_force_sync()

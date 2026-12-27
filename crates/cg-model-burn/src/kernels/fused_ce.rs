@@ -23,18 +23,18 @@ type CubeHandleContainer =
 
 const BLOCK_SIZE: u32 = 512;
 
-/// One cube (256 threads) per token row `r in 0..N`:
+/// One cube (512 threads) per token row `r in 0..N` with 128-bit vectorized `Vector<E, N>` IO:
 /// - Pass 1: online max + sum_exp in FP32 across vocab `0..V` + shared-memory tree reduction.
 /// - Writes exact `out_nll[r]` and `out_obj[r] = nll + z_weight * lse^2`.
 /// - Pass 2: writes exact scaled `d_logits[r, v] = grad_scale * (p_v * (1 + 2*z_w*lse) - 1_{v==tgt})`
 ///   directly in `E` (`f16` / `bf16` / `f32`) with zero intermediate FP32 `[N, V]` allocations.
 #[cube(launch)]
-fn fused_ce_zloss_kernel<E: Float, I: Numeric>(
-    logits: &Tensor<E>,        // [N, V] contiguous
-    targets: &Tensor<I>,       // [N] contiguous
-    d_logits: &mut Tensor<E>,  // [N, V] contiguous
-    out_obj: &mut Tensor<f32>, // [N]
-    out_nll: &mut Tensor<f32>, // [N]
+fn fused_ce_zloss_kernel<E: Float, I: Numeric, N: Size>(
+    logits: &Tensor<Vector<E, N>>,       // [N_rows, V] contiguous (V % N == 0)
+    targets: &Tensor<I>,                 // [N_rows] contiguous
+    d_logits: &mut Tensor<Vector<E, N>>, // [N_rows, V] contiguous
+    out_obj: &mut Tensor<f32>,           // [N_rows]
+    out_nll: &mut Tensor<f32>,           // [N_rows]
     z_weight: f32,
     grad_scale: f32,
     #[comptime] block_size: u32,
@@ -44,9 +44,10 @@ fn fused_ce_zloss_kernel<E: Float, I: Numeric>(
     let tid = UNIT_POS_X as usize;
     let bs_rt = CUBE_DIM_X as usize;
     let bs_ct = block_size as usize;
-    let v_len = logits.shape(1);
-    let l_base = row * logits.stride(0);
-    let dl_base = row * d_logits.stride(0);
+    let vec_size = logits.vector_size();
+    let v_vecs = logits.shape(1) / vec_size;
+    let l_base = (row * logits.stride(0)) / vec_size;
+    let dl_base = (row * d_logits.stride(0)) / vec_size;
 
     let mut s_max = Shared::<[f32]>::new_slice(bs_ct);
     let mut s_sum = Shared::<[f32]>::new_slice(bs_ct);
@@ -56,40 +57,49 @@ fn fused_ce_zloss_kernel<E: Float, I: Numeric>(
     let mut local_max = f32::new(-1.0e30_f32);
     let mut local_sum = zero;
 
-    let step4 = bs_rt * 4usize;
+    let step2 = bs_rt * 2usize;
     let mut c = tid;
-    while c + bs_rt * 3usize < v_len {
-        let x0 = f32::cast_from(logits[l_base + c]);
-        let x1 = f32::cast_from(logits[l_base + c + bs_rt]);
-        let x2 = f32::cast_from(logits[l_base + c + bs_rt * 2usize]);
-        let x3 = f32::cast_from(logits[l_base + c + bs_rt * 3usize]);
-        let m01 = if x0 > x1 { x0 } else { x1 };
-        let m23 = if x2 > x3 { x2 } else { x3 };
-        let m4 = if m01 > m23 { m01 } else { m23 };
-        if m4 > local_max {
-            if local_sum > zero {
-                local_sum = local_sum * (local_max - m4).exp();
+    while c + bs_rt < v_vecs {
+        let v0 = Vector::<f32, N>::cast_from(logits[l_base + c]);
+        let v1 = Vector::<f32, N>::cast_from(logits[l_base + c + bs_rt]);
+        let mut mv = f32::new(-1.0e30_f32);
+        #[unroll]
+        for k in 0..N::value() {
+            let x0 = v0.extract(k);
+            let x1 = v1.extract(k);
+            let m = if x0 > x1 { x0 } else { x1 };
+            if m > mv {
+                mv = m;
             }
-            local_max = m4;
         }
-        local_sum = local_sum
-            + (x0 - local_max).exp()
-            + (x1 - local_max).exp()
-            + (x2 - local_max).exp()
-            + (x3 - local_max).exp();
-        c += step4;
+        if mv > local_max {
+            if local_sum > zero {
+                local_sum = local_sum * (local_max - mv).exp();
+            }
+            local_max = mv;
+        }
+        let lm_v = Vector::<f32, N>::new(local_max);
+        local_sum = local_sum + (v0 - lm_v).exp().vector_sum() + (v1 - lm_v).exp().vector_sum();
+        c += step2;
     }
-    while c < v_len {
-        let x = f32::cast_from(logits[l_base + c]);
-        if local_sum == zero {
-            local_max = x;
-            local_sum = one;
-        } else if x > local_max {
-            local_sum = local_sum * (local_max - x).exp() + one;
-            local_max = x;
-        } else {
-            local_sum = local_sum + (x - local_max).exp();
+    while c < v_vecs {
+        let v0 = Vector::<f32, N>::cast_from(logits[l_base + c]);
+        let mut mv = f32::new(-1.0e30_f32);
+        #[unroll]
+        for k in 0..N::value() {
+            let x0 = v0.extract(k);
+            if x0 > mv {
+                mv = x0;
+            }
         }
+        if mv > local_max {
+            if local_sum > zero {
+                local_sum = local_sum * (local_max - mv).exp();
+            }
+            local_max = mv;
+        }
+        let lm_v = Vector::<f32, N>::new(local_max);
+        local_sum = local_sum + (v0 - lm_v).exp().vector_sum();
         c += bs_rt;
     }
 
@@ -125,9 +135,18 @@ fn fused_ce_zloss_kernel<E: Float, I: Numeric>(
     let sum_row = s_sum[0];
     let lse = m_row + sum_row.ln();
     let tgt = u32::cast_from(targets[row]) as usize;
+    let tgt_vec = tgt / vec_size;
+    let tgt_lane = tgt % vec_size;
 
+    let mut x_tgt = zero;
     if tid == 0 {
-        let x_tgt = f32::cast_from(logits[l_base + tgt]);
+        let tv = Vector::<f32, N>::cast_from(logits[l_base + tgt_vec]);
+        #[unroll]
+        for k in 0..N::value() {
+            if k == tgt_lane {
+                x_tgt = tv.extract(k);
+            }
+        }
         let nll = lse - x_tgt;
         out_nll[row] = nll;
         out_obj[row] = nll + z_weight * lse * lse;
@@ -135,40 +154,43 @@ fn fused_ce_zloss_kernel<E: Float, I: Numeric>(
 
     let z_factor = one + f32::new(2.0_f32) * z_weight * lse;
     let coeff = z_factor * grad_scale;
+    let lse_v = Vector::<f32, N>::new(lse);
+    let coeff_v = Vector::<f32, N>::new(coeff);
     let mut col = tid;
-    while col + bs_rt * 3usize < v_len {
-        let x0 = f32::cast_from(logits[l_base + col]);
-        let x1 = f32::cast_from(logits[l_base + col + bs_rt]);
-        let x2 = f32::cast_from(logits[l_base + col + bs_rt * 2usize]);
-        let x3 = f32::cast_from(logits[l_base + col + bs_rt * 3usize]);
-        d_logits[dl_base + col] = E::cast_from((x0 - lse).exp() * coeff);
-        d_logits[dl_base + col + bs_rt] = E::cast_from((x1 - lse).exp() * coeff);
-        d_logits[dl_base + col + bs_rt * 2usize] = E::cast_from((x2 - lse).exp() * coeff);
-        d_logits[dl_base + col + bs_rt * 3usize] = E::cast_from((x3 - lse).exp() * coeff);
-        col += step4;
+    while col + bs_rt < v_vecs {
+        let v0 = Vector::<f32, N>::cast_from(logits[l_base + col]);
+        let v1 = Vector::<f32, N>::cast_from(logits[l_base + col + bs_rt]);
+        d_logits[dl_base + col] = Vector::<E, N>::cast_from((v0 - lse_v).exp() * coeff_v);
+        d_logits[dl_base + col + bs_rt] = Vector::<E, N>::cast_from((v1 - lse_v).exp() * coeff_v);
+        col += step2;
     }
-    while col < v_len {
-        let x = f32::cast_from(logits[l_base + col]);
-        let g_scaled = (x - lse).exp() * coeff;
-        d_logits[dl_base + col] = E::cast_from(g_scaled);
+    while col < v_vecs {
+        let v0 = Vector::<f32, N>::cast_from(logits[l_base + col]);
+        d_logits[dl_base + col] = Vector::<E, N>::cast_from((v0 - lse_v).exp() * coeff_v);
         col += bs_rt;
     }
     sync_cube();
     if tid == 0 {
-        let x_tgt = f32::cast_from(logits[l_base + tgt]);
-        let g_tgt = (x_tgt - lse).exp() * coeff - grad_scale;
-        d_logits[dl_base + tgt] = E::cast_from(g_tgt);
+        let mut tv = d_logits[dl_base + tgt_vec];
+        let g_tgt = E::cast_from((x_tgt - lse).exp() * coeff - grad_scale);
+        #[unroll]
+        for k in 0..N::value() {
+            if k == tgt_lane {
+                tv.insert(k, g_tgt);
+            }
+        }
+        d_logits[dl_base + tgt_vec] = tv;
     }
 }
 
-/// True zero-allocation in-place CE+ZLoss kernel: overwrites `logits` directly with `d_logits`!
-/// Eliminates the 268 MiB `d_logits` temporary allocation on every CE chunk (`2048 x 65536`).
+/// True zero-allocation 128-bit vectorized in-place CE+ZLoss kernel: overwrites `logits` directly with `d_logits`!
+/// Eliminates the 268 MiB `d_logits` temporary allocation and cuts CE memory instructions 4x-8x!
 #[cube(launch)]
-fn fused_ce_zloss_inplace_kernel<E: Float, I: Numeric>(
-    logits: &mut Tensor<E>,    // [N, V] contiguous (read -> overwritten in-place with d_logits)
-    targets: &Tensor<I>,       // [N] contiguous
-    out_obj: &mut Tensor<f32>, // [N]
-    out_nll: &mut Tensor<f32>, // [N]
+fn fused_ce_zloss_inplace_kernel<E: Float, I: Numeric, N: Size>(
+    logits: &mut Tensor<Vector<E, N>>, // [N_rows, V] contiguous (read -> overwritten in-place with d_logits)
+    targets: &Tensor<I>,               // [N_rows] contiguous
+    out_obj: &mut Tensor<f32>,         // [N_rows]
+    out_nll: &mut Tensor<f32>,         // [N_rows]
     z_weight: f32,
     grad_scale: f32,
     #[comptime] block_size: u32,
@@ -178,8 +200,9 @@ fn fused_ce_zloss_inplace_kernel<E: Float, I: Numeric>(
     let tid = UNIT_POS_X as usize;
     let bs_rt = CUBE_DIM_X as usize;
     let bs_ct = block_size as usize;
-    let v_len = logits.shape(1);
-    let l_base = row * logits.stride(0);
+    let vec_size = logits.vector_size();
+    let v_vecs = logits.shape(1) / vec_size;
+    let l_base = (row * logits.stride(0)) / vec_size;
 
     let mut s_max = Shared::<[f32]>::new_slice(bs_ct);
     let mut s_sum = Shared::<[f32]>::new_slice(bs_ct);
@@ -189,40 +212,49 @@ fn fused_ce_zloss_inplace_kernel<E: Float, I: Numeric>(
     let mut local_max = f32::new(-1.0e30_f32);
     let mut local_sum = zero;
 
-    let step4 = bs_rt * 4usize;
+    let step2 = bs_rt * 2usize;
     let mut c = tid;
-    while c + bs_rt * 3usize < v_len {
-        let x0 = f32::cast_from(logits[l_base + c]);
-        let x1 = f32::cast_from(logits[l_base + c + bs_rt]);
-        let x2 = f32::cast_from(logits[l_base + c + bs_rt * 2usize]);
-        let x3 = f32::cast_from(logits[l_base + c + bs_rt * 3usize]);
-        let m01 = if x0 > x1 { x0 } else { x1 };
-        let m23 = if x2 > x3 { x2 } else { x3 };
-        let m4 = if m01 > m23 { m01 } else { m23 };
-        if m4 > local_max {
-            if local_sum > zero {
-                local_sum = local_sum * (local_max - m4).exp();
+    while c + bs_rt < v_vecs {
+        let v0 = Vector::<f32, N>::cast_from(logits[l_base + c]);
+        let v1 = Vector::<f32, N>::cast_from(logits[l_base + c + bs_rt]);
+        let mut mv = f32::new(-1.0e30_f32);
+        #[unroll]
+        for k in 0..N::value() {
+            let x0 = v0.extract(k);
+            let x1 = v1.extract(k);
+            let m = if x0 > x1 { x0 } else { x1 };
+            if m > mv {
+                mv = m;
             }
-            local_max = m4;
         }
-        local_sum = local_sum
-            + (x0 - local_max).exp()
-            + (x1 - local_max).exp()
-            + (x2 - local_max).exp()
-            + (x3 - local_max).exp();
-        c += step4;
+        if mv > local_max {
+            if local_sum > zero {
+                local_sum = local_sum * (local_max - mv).exp();
+            }
+            local_max = mv;
+        }
+        let lm_v = Vector::<f32, N>::new(local_max);
+        local_sum = local_sum + (v0 - lm_v).exp().vector_sum() + (v1 - lm_v).exp().vector_sum();
+        c += step2;
     }
-    while c < v_len {
-        let x = f32::cast_from(logits[l_base + c]);
-        if local_sum == zero {
-            local_max = x;
-            local_sum = one;
-        } else if x > local_max {
-            local_sum = local_sum * (local_max - x).exp() + one;
-            local_max = x;
-        } else {
-            local_sum = local_sum + (x - local_max).exp();
+    while c < v_vecs {
+        let v0 = Vector::<f32, N>::cast_from(logits[l_base + c]);
+        let mut mv = f32::new(-1.0e30_f32);
+        #[unroll]
+        for k in 0..N::value() {
+            let x0 = v0.extract(k);
+            if x0 > mv {
+                mv = x0;
+            }
         }
+        if mv > local_max {
+            if local_sum > zero {
+                local_sum = local_sum * (local_max - mv).exp();
+            }
+            local_max = mv;
+        }
+        let lm_v = Vector::<f32, N>::new(local_max);
+        local_sum = local_sum + (v0 - lm_v).exp().vector_sum();
         c += bs_rt;
     }
 
@@ -257,10 +289,18 @@ fn fused_ce_zloss_inplace_kernel<E: Float, I: Numeric>(
     let sum_row = s_sum[0];
     let lse = m_row + sum_row.ln();
     let tgt = u32::cast_from(targets[row]) as usize;
+    let tgt_vec = tgt / vec_size;
+    let tgt_lane = tgt % vec_size;
 
     let mut x_tgt_saved = zero;
     if tid == 0 {
-        x_tgt_saved = f32::cast_from(logits[l_base + tgt]);
+        let tv = Vector::<f32, N>::cast_from(logits[l_base + tgt_vec]);
+        #[unroll]
+        for k in 0..N::value() {
+            if k == tgt_lane {
+                x_tgt_saved = tv.extract(k);
+            }
+        }
         let nll = lse - x_tgt_saved;
         out_nll[row] = nll;
         out_obj[row] = nll + z_weight * lse * lse;
@@ -269,26 +309,32 @@ fn fused_ce_zloss_inplace_kernel<E: Float, I: Numeric>(
 
     let z_factor = one + f32::new(2.0_f32) * z_weight * lse;
     let coeff = z_factor * grad_scale;
+    let lse_v = Vector::<f32, N>::new(lse);
+    let coeff_v = Vector::<f32, N>::new(coeff);
     let mut col = tid;
-    while col + bs_rt * 3usize < v_len {
-        let x0 = f32::cast_from(logits[l_base + col]);
-        let x1 = f32::cast_from(logits[l_base + col + bs_rt]);
-        let x2 = f32::cast_from(logits[l_base + col + bs_rt * 2usize]);
-        let x3 = f32::cast_from(logits[l_base + col + bs_rt * 3usize]);
-        logits[l_base + col] = E::cast_from((x0 - lse).exp() * coeff);
-        logits[l_base + col + bs_rt] = E::cast_from((x1 - lse).exp() * coeff);
-        logits[l_base + col + bs_rt * 2usize] = E::cast_from((x2 - lse).exp() * coeff);
-        logits[l_base + col + bs_rt * 3usize] = E::cast_from((x3 - lse).exp() * coeff);
-        col += step4;
+    while col + bs_rt < v_vecs {
+        let v0 = Vector::<f32, N>::cast_from(logits[l_base + col]);
+        let v1 = Vector::<f32, N>::cast_from(logits[l_base + col + bs_rt]);
+        logits[l_base + col] = Vector::<E, N>::cast_from((v0 - lse_v).exp() * coeff_v);
+        logits[l_base + col + bs_rt] = Vector::<E, N>::cast_from((v1 - lse_v).exp() * coeff_v);
+        col += step2;
     }
-    while col < v_len {
-        let x = f32::cast_from(logits[l_base + col]);
-        logits[l_base + col] = E::cast_from((x - lse).exp() * coeff);
+    while col < v_vecs {
+        let v0 = Vector::<f32, N>::cast_from(logits[l_base + col]);
+        logits[l_base + col] = Vector::<E, N>::cast_from((v0 - lse_v).exp() * coeff_v);
         col += bs_rt;
     }
     sync_cube();
     if tid == 0 {
-        logits[l_base + tgt] = E::cast_from((x_tgt_saved - lse).exp() * coeff - grad_scale);
+        let mut tv = logits[l_base + tgt_vec];
+        let g_tgt = E::cast_from((x_tgt_saved - lse).exp() * coeff - grad_scale);
+        #[unroll]
+        for k in 0..N::value() {
+            if k == tgt_lane {
+                tv.insert(k, g_tgt);
+            }
+        }
+        logits[l_base + tgt_vec] = tv;
     }
 }
 
@@ -375,12 +421,19 @@ fn fused_ce_logits_and_grad(
 
                 let cube_count = CubeCount::Static(n as u32, 1, 1);
                 let cube_dim = CubeDim::new_1d(BLOCK_SIZE);
+                let l_s0 = l_cube.meta.strides()[0];
+                let vec_size = c_client
+                    .io_optimized_vector_sizes(e_dtype.size())
+                    .filter(|&vs| v % vs == 0 && l_s0 % vs == 0)
+                    .max()
+                    .unwrap_or(1);
 
                 if l_cube.can_mut() && l_cube.is_contiguous() {
                     fused_ce_zloss_inplace_kernel::launch(
                         &c_client,
                         cube_count,
                         cube_dim,
+                        vec_size,
                         l_cube.clone().into_tensor_arg(),
                         t_cube.into_tensor_arg(),
                         obj_cube.clone().into_tensor_arg(),
@@ -401,10 +454,17 @@ fn fused_ce_logits_and_grad(
                         Shape::new([n, v]),
                         e_dtype,
                     );
+                    let dl_s0 = d_logits_cube.meta.strides()[0];
+                    let vec_size_oo = c_client
+                        .io_optimized_vector_sizes(e_dtype.size())
+                        .filter(|&vs| v % vs == 0 && l_s0 % vs == 0 && dl_s0 % vs == 0)
+                        .max()
+                        .unwrap_or(1);
                     fused_ce_zloss_kernel::launch(
                         &c_client,
                         cube_count,
                         cube_dim,
+                        vec_size_oo,
                         l_cube.into_tensor_arg(),
                         t_cube.into_tensor_arg(),
                         d_logits_cube.clone().into_tensor_arg(),

@@ -85,6 +85,8 @@ impl VramBudgetPlanner {
         };
         let mut attn_tile = if vram_limit_bytes <= 9 * 1024 * 1024 * 1024 {
             256
+        } else if vram_limit_bytes >= 14 * 1024 * 1024 * 1024 {
+            1024
         } else {
             512
         };

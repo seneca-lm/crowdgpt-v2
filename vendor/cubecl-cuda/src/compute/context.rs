@@ -417,7 +417,24 @@ impl CudaContext {
         let include_option = format!("--include-path={}", include_path.to_str().unwrap());
         let cccl_include_path = cccl_include_path();
         let cccl_include_option = format!("--include-path={}", cccl_include_path.to_str().unwrap());
-        let mut options = vec![arch.as_str(), include_option.as_str(), "-lineinfo"];
+        let strict_math = {
+            static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *STRICT.get_or_init(|| {
+                matches!(
+                    std::env::var("CG_CUDA_STRICT_MATH").ok().as_deref().map(str::trim),
+                    Some("1" | "true" | "TRUE" | "yes" | "on")
+                )
+            })
+        };
+        let mut options = vec![arch.as_str(), include_option.as_str()];
+        if !strict_math {
+            // Enables hardware SFU fast math (`__expf`, `__logf`, `div.approx.f32`, `rsqrt.approx.f32`,
+            // `--ftz=true`, `--fmad=true`) across all CubeCL CUDA kernels (CE, FlashAttn, SwiGLU, RMSNorm).
+            options.push("--use_fast_math");
+        }
+        if std::env::var_os("CG_CUDA_LINEINFO").is_some() {
+            options.push("-lineinfo");
+        }
         if cccl_include_path.exists() {
             options.push(&cccl_include_option);
         }

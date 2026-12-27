@@ -49,13 +49,13 @@ pub struct FlashAttnSaved {
     pub lse: BurnTensor<2>, // [B*nh, T] f32
 }
 
-/// Kernel 3A: Fused Causal Scale + Mask + Online-Softmax + LSE (1 cube = 256 threads per row).
+/// Kernel 3A: Fused Causal Scale + Mask + Online-Softmax + LSE (128-bit vectorized `Vector<E, N>`!).
 /// Storage buffers: 1 in + 2 out = 3 (<= 8). Shared memory: 2 KB.
 #[cube(launch)]
-fn causal_softmax_lse_kernel<E: Float>(
-    scores: &Tensor<E>,       // [B*nh, n_q, end] contiguous
-    probs: &mut Tensor<E>,    // [B*nh, n_q, end] contiguous
-    lse_out: &mut Tensor<f32>,// [B*nh, n_q] contiguous
+fn causal_softmax_lse_kernel<E: Float, N: Size>(
+    scores: &Tensor<Vector<E, N>>,    // [B*nh, n_q, end] contiguous (end % N == 0)
+    probs: &mut Tensor<Vector<E, N>>, // [B*nh, n_q, end] contiguous
+    lse_out: &mut Tensor<f32>,        // [B*nh, n_q] contiguous
     scale: f32,
     q_start: u32,
     #[comptime] block_size: u32,
@@ -72,6 +72,8 @@ fn causal_softmax_lse_kernel<E: Float>(
 
     let n_q = scores.shape(1);
     let end = scores.shape(2);
+    let vec_size = scores.vector_size();
+    let end_vecs = end / vec_size;
     let b_idx = row_flat / n_q;
     let r = row_flat % n_q;
     let row_global = (q_start as usize) + r;
@@ -80,8 +82,10 @@ fn causal_softmax_lse_kernel<E: Float>(
     } else {
         end
     };
-    let s_base = b_idx * scores.stride(0) + r * scores.stride(1);
-    let p_base = b_idx * probs.stride(0) + r * probs.stride(1);
+    let full_vecs = valid_end / vec_size;
+    let tail_rem = valid_end % vec_size;
+    let s_base = (b_idx * scores.stride(0) + r * scores.stride(1)) / vec_size;
+    let p_base = (b_idx * probs.stride(0) + r * probs.stride(1)) / vec_size;
     let lse_idx = b_idx * lse_out.stride(0) + r;
 
     let mut s_max = Shared::<[f32]>::new_slice(bs_ct);
@@ -89,44 +93,47 @@ fn causal_softmax_lse_kernel<E: Float>(
 
     let zero = f32::new(0.0_f32);
     let one = f32::new(1.0_f32);
+    let scale_v = Vector::<f32, N>::new(scale);
     let mut local_max = f32::new(-1.0e30_f32);
     let mut local_sum = zero;
 
-    let step4 = bs_rt * 4usize;
     let mut c = tid;
-    while c + bs_rt * 3usize < valid_end {
-        let x0 = f32::cast_from(scores[s_base + c]) * scale;
-        let x1 = f32::cast_from(scores[s_base + c + bs_rt]) * scale;
-        let x2 = f32::cast_from(scores[s_base + c + bs_rt * 2usize]) * scale;
-        let x3 = f32::cast_from(scores[s_base + c + bs_rt * 3usize]) * scale;
-        let m01 = if x0 > x1 { x0 } else { x1 };
-        let m23 = if x2 > x3 { x2 } else { x3 };
-        let m4 = if m01 > m23 { m01 } else { m23 };
-        if m4 > local_max {
-            if local_sum > zero {
-                local_sum = local_sum * (local_max - m4).exp();
+    while c < full_vecs {
+        let v = Vector::<f32, N>::cast_from(scores[s_base + c]) * scale_v;
+        let mut mv = f32::new(-1.0e30_f32);
+        #[unroll]
+        for k in 0..N::value() {
+            let x = v.extract(k);
+            if x > mv {
+                mv = x;
             }
-            local_max = m4;
         }
-        local_sum = local_sum
-            + (x0 - local_max).exp()
-            + (x1 - local_max).exp()
-            + (x2 - local_max).exp()
-            + (x3 - local_max).exp();
-        c += step4;
-    }
-    while c < valid_end {
-        let x = f32::cast_from(scores[s_base + c]) * scale;
-        if local_sum == zero {
-            local_max = x;
-            local_sum = one;
-        } else if x > local_max {
-            local_sum = local_sum * (local_max - x).exp() + one;
-            local_max = x;
-        } else {
-            local_sum = local_sum + (x - local_max).exp();
+        if mv > local_max {
+            if local_sum > zero {
+                local_sum = local_sum * (local_max - mv).exp();
+            }
+            local_max = mv;
         }
+        local_sum = local_sum + (v - Vector::<f32, N>::new(local_max)).exp().vector_sum();
         c += bs_rt;
+    }
+    if tid == 0 && tail_rem > 0usize {
+        let tv = Vector::<f32, N>::cast_from(scores[s_base + full_vecs]) * scale_v;
+        #[unroll]
+        for k in 0..N::value() {
+            if k < tail_rem {
+                let x = tv.extract(k);
+                if local_sum == zero {
+                    local_max = x;
+                    local_sum = one;
+                } else if x > local_max {
+                    local_sum = local_sum * (local_max - x).exp() + one;
+                    local_max = x;
+                } else {
+                    local_sum = local_sum + (x - local_max).exp();
+                }
+            }
+        }
     }
 
     s_max[tid] = local_max;
@@ -164,36 +171,38 @@ fn causal_softmax_lse_kernel<E: Float>(
         lse_out[lse_idx] = m_row + sum_row.ln();
     }
 
+    let m_v = Vector::<f32, N>::new(m_row);
+    let inv_v = Vector::<f32, N>::new(inv_sum);
+    let zero_e = Vector::<E, N>::new(E::cast_from(zero));
     let mut col = tid;
-    while col + bs_rt * 3usize < valid_end {
-        let x0 = f32::cast_from(scores[s_base + col]) * scale;
-        let x1 = f32::cast_from(scores[s_base + col + bs_rt]) * scale;
-        let x2 = f32::cast_from(scores[s_base + col + bs_rt * 2usize]) * scale;
-        let x3 = f32::cast_from(scores[s_base + col + bs_rt * 3usize]) * scale;
-        probs[p_base + col] = E::cast_from((x0 - m_row).exp() * inv_sum);
-        probs[p_base + col + bs_rt] = E::cast_from((x1 - m_row).exp() * inv_sum);
-        probs[p_base + col + bs_rt * 2usize] = E::cast_from((x2 - m_row).exp() * inv_sum);
-        probs[p_base + col + bs_rt * 3usize] = E::cast_from((x3 - m_row).exp() * inv_sum);
-        col += step4;
-    }
-    while col < end {
-        if col < valid_end {
-            let x = f32::cast_from(scores[s_base + col]) * scale;
-            let p = (x - m_row).exp() * inv_sum;
-            probs[p_base + col] = E::cast_from(p);
+    while col < end_vecs {
+        if col < full_vecs {
+            let v = Vector::<f32, N>::cast_from(scores[s_base + col]) * scale_v;
+            probs[p_base + col] = Vector::<E, N>::cast_from((v - m_v).exp() * inv_v);
+        } else if col == full_vecs && tail_rem > 0usize {
+            let v = Vector::<f32, N>::cast_from(scores[s_base + col]) * scale_v;
+            let p_all = (v - m_v).exp() * inv_v;
+            let mut out_v = zero_e;
+            #[unroll]
+            for k in 0..N::value() {
+                if k < tail_rem {
+                    out_v.insert(k, E::cast_from(p_all.extract(k)));
+                }
+            }
+            probs[p_base + col] = out_v;
         } else {
-            probs[p_base + col] = E::cast_from(zero);
+            probs[p_base + col] = zero_e;
         }
         col += bs_rt;
     }
 }
 
-/// Kernel 3A (In-Place): Overwrites `scores` directly with `probs` while hot in L2/L3 cache!
-/// Eliminates ~3.0 GiB/step of tile allocations + cold HBM writes across 16 GQA blocks.
+/// Kernel 3A (In-Place, 128-bit Vectorized): Overwrites `scores` directly with `probs` while hot in L2/L3 cache!
+/// Eliminates ~3.0 GiB/step of tile allocations + cuts softmax memory ops 4x-8x!
 #[cube(launch)]
-fn causal_softmax_lse_inplace_kernel<E: Float>(
-    scores: &mut Tensor<E>,   // [B*nh, n_q, end] contiguous (overwritten in-place with probs)
-    lse_out: &mut Tensor<f32>,// [B*nh, n_q] contiguous
+fn causal_softmax_lse_inplace_kernel<E: Float, N: Size>(
+    scores: &mut Tensor<Vector<E, N>>, // [B*nh, n_q, end] contiguous (overwritten in-place with probs)
+    lse_out: &mut Tensor<f32>,         // [B*nh, n_q] contiguous
     scale: f32,
     q_start: u32,
     #[comptime] block_size: u32,
@@ -210,6 +219,8 @@ fn causal_softmax_lse_inplace_kernel<E: Float>(
 
     let n_q = scores.shape(1);
     let end = scores.shape(2);
+    let vec_size = scores.vector_size();
+    let end_vecs = end / vec_size;
     let b_idx = row_flat / n_q;
     let r = row_flat % n_q;
     let row_global = (q_start as usize) + r;
@@ -218,7 +229,9 @@ fn causal_softmax_lse_inplace_kernel<E: Float>(
     } else {
         end
     };
-    let s_base = b_idx * scores.stride(0) + r * scores.stride(1);
+    let full_vecs = valid_end / vec_size;
+    let tail_rem = valid_end % vec_size;
+    let s_base = (b_idx * scores.stride(0) + r * scores.stride(1)) / vec_size;
     let lse_idx = b_idx * lse_out.stride(0) + r;
 
     let mut s_max = Shared::<[f32]>::new_slice(bs_ct);
@@ -226,44 +239,47 @@ fn causal_softmax_lse_inplace_kernel<E: Float>(
 
     let zero = f32::new(0.0_f32);
     let one = f32::new(1.0_f32);
+    let scale_v = Vector::<f32, N>::new(scale);
     let mut local_max = f32::new(-1.0e30_f32);
     let mut local_sum = zero;
 
-    let step4 = bs_rt * 4usize;
     let mut c = tid;
-    while c + bs_rt * 3usize < valid_end {
-        let x0 = f32::cast_from(scores[s_base + c]) * scale;
-        let x1 = f32::cast_from(scores[s_base + c + bs_rt]) * scale;
-        let x2 = f32::cast_from(scores[s_base + c + bs_rt * 2usize]) * scale;
-        let x3 = f32::cast_from(scores[s_base + c + bs_rt * 3usize]) * scale;
-        let m01 = if x0 > x1 { x0 } else { x1 };
-        let m23 = if x2 > x3 { x2 } else { x3 };
-        let m4 = if m01 > m23 { m01 } else { m23 };
-        if m4 > local_max {
-            if local_sum > zero {
-                local_sum = local_sum * (local_max - m4).exp();
+    while c < full_vecs {
+        let v = Vector::<f32, N>::cast_from(scores[s_base + c]) * scale_v;
+        let mut mv = f32::new(-1.0e30_f32);
+        #[unroll]
+        for k in 0..N::value() {
+            let x = v.extract(k);
+            if x > mv {
+                mv = x;
             }
-            local_max = m4;
         }
-        local_sum = local_sum
-            + (x0 - local_max).exp()
-            + (x1 - local_max).exp()
-            + (x2 - local_max).exp()
-            + (x3 - local_max).exp();
-        c += step4;
-    }
-    while c < valid_end {
-        let x = f32::cast_from(scores[s_base + c]) * scale;
-        if local_sum == zero {
-            local_max = x;
-            local_sum = one;
-        } else if x > local_max {
-            local_sum = local_sum * (local_max - x).exp() + one;
-            local_max = x;
-        } else {
-            local_sum = local_sum + (x - local_max).exp();
+        if mv > local_max {
+            if local_sum > zero {
+                local_sum = local_sum * (local_max - mv).exp();
+            }
+            local_max = mv;
         }
+        local_sum = local_sum + (v - Vector::<f32, N>::new(local_max)).exp().vector_sum();
         c += bs_rt;
+    }
+    if tid == 0 && tail_rem > 0usize {
+        let tv = Vector::<f32, N>::cast_from(scores[s_base + full_vecs]) * scale_v;
+        #[unroll]
+        for k in 0..N::value() {
+            if k < tail_rem {
+                let x = tv.extract(k);
+                if local_sum == zero {
+                    local_max = x;
+                    local_sum = one;
+                } else if x > local_max {
+                    local_sum = local_sum * (local_max - x).exp() + one;
+                    local_max = x;
+                } else {
+                    local_sum = local_sum + (x - local_max).exp();
+                }
+            }
+        }
     }
 
     s_max[tid] = local_max;
@@ -301,151 +317,158 @@ fn causal_softmax_lse_inplace_kernel<E: Float>(
         lse_out[lse_idx] = m_row + sum_row.ln();
     }
 
+    let m_v = Vector::<f32, N>::new(m_row);
+    let inv_v = Vector::<f32, N>::new(inv_sum);
+    let zero_e = Vector::<E, N>::new(E::cast_from(zero));
     let mut col = tid;
-    while col + bs_rt * 3usize < valid_end {
-        let x0 = f32::cast_from(scores[s_base + col]) * scale;
-        let x1 = f32::cast_from(scores[s_base + col + bs_rt]) * scale;
-        let x2 = f32::cast_from(scores[s_base + col + bs_rt * 2usize]) * scale;
-        let x3 = f32::cast_from(scores[s_base + col + bs_rt * 3usize]) * scale;
-        scores[s_base + col] = E::cast_from((x0 - m_row).exp() * inv_sum);
-        scores[s_base + col + bs_rt] = E::cast_from((x1 - m_row).exp() * inv_sum);
-        scores[s_base + col + bs_rt * 2usize] = E::cast_from((x2 - m_row).exp() * inv_sum);
-        scores[s_base + col + bs_rt * 3usize] = E::cast_from((x3 - m_row).exp() * inv_sum);
-        col += step4;
-    }
-    while col < end {
-        if col < valid_end {
-            let x = f32::cast_from(scores[s_base + col]) * scale;
-            scores[s_base + col] = E::cast_from((x - m_row).exp() * inv_sum);
+    while col < end_vecs {
+        if col < full_vecs {
+            let v = Vector::<f32, N>::cast_from(scores[s_base + col]) * scale_v;
+            scores[s_base + col] = Vector::<E, N>::cast_from((v - m_v).exp() * inv_v);
+        } else if col == full_vecs && tail_rem > 0usize {
+            let v = Vector::<f32, N>::cast_from(scores[s_base + col]) * scale_v;
+            let p_all = (v - m_v).exp() * inv_v;
+            let mut out_v = zero_e;
+            #[unroll]
+            for k in 0..N::value() {
+                if k < tail_rem {
+                    out_v.insert(k, E::cast_from(p_all.extract(k)));
+                }
+            }
+            scores[s_base + col] = out_v;
         } else {
-            scores[s_base + col] = E::cast_from(zero);
+            scores[s_base + col] = zero_e;
         }
         col += bs_rt;
     }
 }
 
-/// Kernel 3B: Fused Causal Attention Backward `P` + scaled `dS` in ONE coalesced 4x-column pass.
+/// Kernel 3B: Fused 128-bit Vectorized Causal Attention Backward `P` + scaled `dS`.
 /// Computes `P = exp(scale * scores - lse)` and `dS_scaled = P * (dP - D) * scale_x_ds`
-/// for `col <= q_start + r`, zeroing upper-triangular entries (loads lse/D once per 4 cols!).
+/// for `col <= q_start + r`, zeroing upper-triangular entries (128-bit vector IO!).
 /// Storage buffers: 4 in + 2 out = 6 (<= 8). Shared memory: 0 bytes.
 #[cube(launch)]
-fn causal_attn_bwd_p_ds_kernel<E: Float>(
-    scores: &Tensor<E>,            // [B*nh, n_q, end]
-    dp: &Tensor<E>,                // [B*nh, n_q, end]
-    lse: &Tensor<f32>,             // [B*nh, n_q]
-    d_vec: &Tensor<f32>,           // [B*nh, n_q]
-    p_out: &mut Tensor<E>,         // [B*nh, n_q, end]
-    ds_scaled_out: &mut Tensor<E>, // [B*nh, n_q, end]
+fn causal_attn_bwd_p_ds_kernel<E: Float, N: Size>(
+    scores: &Tensor<Vector<E, N>>,            // [B*nh, n_q, end]
+    dp: &Tensor<Vector<E, N>>,                // [B*nh, n_q, end]
+    lse: &Tensor<f32>,                        // [B*nh, n_q]
+    d_vec: &Tensor<f32>,                      // [B*nh, n_q]
+    p_out: &mut Tensor<Vector<E, N>>,         // [B*nh, n_q, end]
+    ds_scaled_out: &mut Tensor<Vector<E, N>>, // [B*nh, n_q, end]
     scale: f32,
     scale_x_ds: f32,
     q_start: u32,
     #[define(E)] _dtype: ElemType,
 ) {
-    let col0 = (CUBE_POS_X as usize) * 1024usize + (UNIT_POS_X as usize);
+    let col_v = (CUBE_POS_X as usize) * 256usize + (UNIT_POS_X as usize);
     let row_flat = (CUBE_POS_Z as usize) * (CUBE_COUNT_Y as usize) + (CUBE_POS_Y as usize);
     let total_rows = scores.shape(0) * scores.shape(1);
     let n_q = scores.shape(1);
-    let end = scores.shape(2);
+    let vec_size = scores.vector_size();
+    let end_vecs = scores.shape(2) / vec_size;
 
-    if col0 < end && row_flat < total_rows {
+    if col_v < end_vecs && row_flat < total_rows {
         let b_idx = row_flat / n_q;
         let r = row_flat % n_q;
         let row_global = (q_start as usize) + r;
-        let s_row = b_idx * scores.stride(0) + r * scores.stride(1);
-        let dp_row = b_idx * dp.stride(0) + r * dp.stride(1);
-        let p_row = b_idx * p_out.stride(0) + r * p_out.stride(1);
-        let ds_row = b_idx * ds_scaled_out.stride(0) + r * ds_scaled_out.stride(1);
-        let zero = f32::new(0.0_f32);
+        let s_row = (b_idx * scores.stride(0) + r * scores.stride(1)) / vec_size;
+        let dp_row = (b_idx * dp.stride(0) + r * dp.stride(1)) / vec_size;
+        let p_row = (b_idx * p_out.stride(0) + r * p_out.stride(1)) / vec_size;
+        let ds_row = (b_idx * ds_scaled_out.stride(0) + r * ds_scaled_out.stride(1)) / vec_size;
+        let zero_e = Vector::<E, N>::new(E::cast_from(f32::new(0.0_f32)));
+        let c_start = col_v * vec_size;
 
-        if col0 > row_global {
-            #[unroll]
-            for k in 0..4usize {
-                let col = col0 + k * 256usize;
-                if col < end {
-                    p_out[p_row + col] = E::cast_from(zero);
-                    ds_scaled_out[ds_row + col] = E::cast_from(zero);
-                }
-            }
+        if c_start > row_global {
+            p_out[p_row + col_v] = zero_e;
+            ds_scaled_out[ds_row + col_v] = zero_e;
         } else {
-            let lse_v = lse[b_idx * lse.stride(0) + r];
-            let dv_v = d_vec[b_idx * d_vec.stride(0) + r];
-            #[unroll]
-            for k in 0..4usize {
-                let col = col0 + k * 256usize;
-                if col < end {
-                    if col <= row_global {
-                        let s_val = f32::cast_from(scores[s_row + col]) * scale;
-                        let p_val = (s_val - lse_v).exp();
-                        let dp_val = f32::cast_from(dp[dp_row + col]);
-                        let ds_val = p_val * (dp_val - dv_v) * scale_x_ds;
-                        p_out[p_row + col] = E::cast_from(p_val);
-                        ds_scaled_out[ds_row + col] = E::cast_from(ds_val);
-                    } else {
-                        p_out[p_row + col] = E::cast_from(zero);
-                        ds_scaled_out[ds_row + col] = E::cast_from(zero);
+            let lse_v = Vector::<f32, N>::new(lse[b_idx * lse.stride(0) + r]);
+            let dv_v = Vector::<f32, N>::new(d_vec[b_idx * d_vec.stride(0) + r]);
+            let scale_v = Vector::<f32, N>::new(scale);
+            let sds_v = Vector::<f32, N>::new(scale_x_ds);
+            let s_val = Vector::<f32, N>::cast_from(scores[s_row + col_v]) * scale_v;
+            let p_val = (s_val - lse_v).exp();
+            let dp_val = Vector::<f32, N>::cast_from(dp[dp_row + col_v]);
+            let ds_val = p_val * (dp_val - dv_v) * sds_v;
+
+            if c_start + vec_size - 1usize <= row_global {
+                p_out[p_row + col_v] = Vector::<E, N>::cast_from(p_val);
+                ds_scaled_out[ds_row + col_v] = Vector::<E, N>::cast_from(ds_val);
+            } else {
+                let mut po = zero_e;
+                let mut dso = zero_e;
+                #[unroll]
+                for k in 0..N::value() {
+                    if c_start + k <= row_global {
+                        po.insert(k, E::cast_from(p_val.extract(k)));
+                        dso.insert(k, E::cast_from(ds_val.extract(k)));
                     }
                 }
+                p_out[p_row + col_v] = po;
+                ds_scaled_out[ds_row + col_v] = dso;
             }
         }
     }
 }
 
-/// Kernel 3B (In-Place): Overwrites `scores -> P` and `dp -> dS_scaled` directly in-place!
-/// Eliminates ~6.0 GiB/step of temporary tile allocations + cold HBM writes across 16 GQA blocks!
+/// Kernel 3B (In-Place, 128-bit Vectorized): Overwrites `scores -> P` and `dp -> dS_scaled` directly!
+/// Eliminates ~6.0 GiB/step of temporary tile allocations + cuts attention backward memory ops 4x-8x!
 /// Storage buffers: 2 in + 2 in/out = 4 (<= 8). Shared memory: 0 bytes.
 #[cube(launch)]
-fn causal_attn_bwd_p_ds_inplace_kernel<E: Float>(
-    scores: &mut Tensor<E>,        // [B*nh, n_q, end] (overwritten in-place with P)
-    dp: &mut Tensor<E>,            // [B*nh, n_q, end] (overwritten in-place with dS_scaled)
-    lse: &Tensor<f32>,             // [B*nh, n_q]
-    d_vec: &Tensor<f32>,           // [B*nh, n_q]
+fn causal_attn_bwd_p_ds_inplace_kernel<E: Float, N: Size>(
+    scores: &mut Tensor<Vector<E, N>>, // [B*nh, n_q, end] (overwritten in-place with P)
+    dp: &mut Tensor<Vector<E, N>>,     // [B*nh, n_q, end] (overwritten in-place with dS_scaled)
+    lse: &Tensor<f32>,                 // [B*nh, n_q]
+    d_vec: &Tensor<f32>,               // [B*nh, n_q]
     scale: f32,
     scale_x_ds: f32,
     q_start: u32,
     #[define(E)] _dtype: ElemType,
 ) {
-    let col0 = (CUBE_POS_X as usize) * 1024usize + (UNIT_POS_X as usize);
+    let col_v = (CUBE_POS_X as usize) * 256usize + (UNIT_POS_X as usize);
     let row_flat = (CUBE_POS_Z as usize) * (CUBE_COUNT_Y as usize) + (CUBE_POS_Y as usize);
     let total_rows = scores.shape(0) * scores.shape(1);
     let n_q = scores.shape(1);
-    let end = scores.shape(2);
+    let vec_size = scores.vector_size();
+    let end_vecs = scores.shape(2) / vec_size;
 
-    if col0 < end && row_flat < total_rows {
+    if col_v < end_vecs && row_flat < total_rows {
         let b_idx = row_flat / n_q;
         let r = row_flat % n_q;
         let row_global = (q_start as usize) + r;
-        let s_row = b_idx * scores.stride(0) + r * scores.stride(1);
-        let dp_row = b_idx * dp.stride(0) + r * dp.stride(1);
-        let zero = f32::new(0.0_f32);
+        let s_row = (b_idx * scores.stride(0) + r * scores.stride(1)) / vec_size;
+        let dp_row = (b_idx * dp.stride(0) + r * dp.stride(1)) / vec_size;
+        let zero_e = Vector::<E, N>::new(E::cast_from(f32::new(0.0_f32)));
+        let c_start = col_v * vec_size;
 
-        if col0 > row_global {
-            #[unroll]
-            for k in 0..4usize {
-                let col = col0 + k * 256usize;
-                if col < end {
-                    scores[s_row + col] = E::cast_from(zero);
-                    dp[dp_row + col] = E::cast_from(zero);
-                }
-            }
+        if c_start > row_global {
+            scores[s_row + col_v] = zero_e;
+            dp[dp_row + col_v] = zero_e;
         } else {
-            let lse_v = lse[b_idx * lse.stride(0) + r];
-            let dv_v = d_vec[b_idx * d_vec.stride(0) + r];
-            #[unroll]
-            for k in 0..4usize {
-                let col = col0 + k * 256usize;
-                if col < end {
-                    if col <= row_global {
-                        let s_val = f32::cast_from(scores[s_row + col]) * scale;
-                        let p_val = (s_val - lse_v).exp();
-                        let dp_val = f32::cast_from(dp[dp_row + col]);
-                        let ds_val = p_val * (dp_val - dv_v) * scale_x_ds;
-                        scores[s_row + col] = E::cast_from(p_val);
-                        dp[dp_row + col] = E::cast_from(ds_val);
-                    } else {
-                        scores[s_row + col] = E::cast_from(zero);
-                        dp[dp_row + col] = E::cast_from(zero);
+            let lse_v = Vector::<f32, N>::new(lse[b_idx * lse.stride(0) + r]);
+            let dv_v = Vector::<f32, N>::new(d_vec[b_idx * d_vec.stride(0) + r]);
+            let scale_v = Vector::<f32, N>::new(scale);
+            let sds_v = Vector::<f32, N>::new(scale_x_ds);
+            let s_val = Vector::<f32, N>::cast_from(scores[s_row + col_v]) * scale_v;
+            let p_val = (s_val - lse_v).exp();
+            let dp_val = Vector::<f32, N>::cast_from(dp[dp_row + col_v]);
+            let ds_val = p_val * (dp_val - dv_v) * sds_v;
+
+            if c_start + vec_size - 1usize <= row_global {
+                scores[s_row + col_v] = Vector::<E, N>::cast_from(p_val);
+                dp[dp_row + col_v] = Vector::<E, N>::cast_from(ds_val);
+            } else {
+                let mut po = zero_e;
+                let mut dso = zero_e;
+                #[unroll]
+                for k in 0..N::value() {
+                    if c_start + k <= row_global {
+                        po.insert(k, E::cast_from(p_val.extract(k)));
+                        dso.insert(k, E::cast_from(ds_val.extract(k)));
                     }
                 }
+                scores[s_row + col_v] = po;
+                dp[dp_row + col_v] = dso;
             }
         }
     }
@@ -558,11 +581,19 @@ fn dispatch_causal_softmax_lse(
             let gx = total_rows.min(32768);
             let gy = (total_rows + gx - 1) / gx;
 
+            let s_strides = s_c.meta.strides();
+            let vec_size = c_client
+                .io_optimized_vector_sizes(dt.size())
+                .filter(|&vs| end % vs == 0 && s_strides[0] % vs == 0 && s_strides[1] % vs == 0)
+                .max()
+                .unwrap_or(1);
+
             if s_c.can_mut() && s_c.is_contiguous() {
                 causal_softmax_lse_inplace_kernel::launch(
                     &c_client,
                     CubeCount::Static(gx as u32, gy as u32, 1),
                     CubeDim::new_1d(SOFTMAX_BLOCK),
+                    vec_size,
                     s_c.clone().into_tensor_arg(),
                     lse_c.clone().into_tensor_arg(),
                     scale,
@@ -573,10 +604,23 @@ fn dispatch_causal_softmax_lse(
                 handles.register_float_tensor::<CubeBackend>(&p_id, s_c);
             } else {
                 let p_c = empty_device_dtype(c_client.clone(), c_dev, Shape::new([b_nh, n_q, end]), dt);
+                let p_strides = p_c.meta.strides();
+                let vec_size_oo = c_client
+                    .io_optimized_vector_sizes(dt.size())
+                    .filter(|&vs| {
+                        end % vs == 0
+                            && s_strides[0] % vs == 0
+                            && s_strides[1] % vs == 0
+                            && p_strides[0] % vs == 0
+                            && p_strides[1] % vs == 0
+                    })
+                    .max()
+                    .unwrap_or(1);
                 causal_softmax_lse_kernel::launch(
                     &c_client,
                     CubeCount::Static(gx as u32, gy as u32, 1),
                     CubeDim::new_1d(SOFTMAX_BLOCK),
+                    vec_size_oo,
                     s_c.into_tensor_arg(),
                     p_c.clone().into_tensor_arg(),
                     lse_c.clone().into_tensor_arg(),
@@ -654,16 +698,30 @@ fn dispatch_bwd_p_ds(
             let c_dev = s_c.device.clone();
             let dt = s_c.dtype;
 
-            let col_blocks = ((end + 1023) / 1024) as u32;
             let total_rows = b_nh * n_q;
             let gy = total_rows.min(32768);
             let gz = (total_rows + gy - 1) / gy;
+            let s_strides = s_c.meta.strides();
+            let dp_strides = dp_c.meta.strides();
 
             if s_c.can_mut() && s_c.is_contiguous() && dp_c.can_mut() && dp_c.is_contiguous() {
+                let vec_size = c_client
+                    .io_optimized_vector_sizes(dt.size())
+                    .filter(|&vs| {
+                        end % vs == 0
+                            && s_strides[0] % vs == 0
+                            && s_strides[1] % vs == 0
+                            && dp_strides[0] % vs == 0
+                            && dp_strides[1] % vs == 0
+                    })
+                    .max()
+                    .unwrap_or(1);
+                let col_blocks = (((end / vec_size) + 255) / 256).max(1) as u32;
                 causal_attn_bwd_p_ds_inplace_kernel::launch(
                     &c_client,
                     CubeCount::Static(col_blocks, gy as u32, gz as u32),
                     CubeDim::new_1d(256),
+                    vec_size,
                     s_c.clone().into_tensor_arg(),
                     dp_c.clone().into_tensor_arg(),
                     lse_c.into_tensor_arg(),
@@ -678,10 +736,29 @@ fn dispatch_bwd_p_ds(
             } else {
                 let p_c = empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new([b_nh, n_q, end]), dt);
                 let ds_c = empty_device_dtype(c_client.clone(), c_dev, Shape::new([b_nh, n_q, end]), dt);
+                let p_strides = p_c.meta.strides();
+                let ds_strides = ds_c.meta.strides();
+                let vec_size = c_client
+                    .io_optimized_vector_sizes(dt.size())
+                    .filter(|&vs| {
+                        end % vs == 0
+                            && s_strides[0] % vs == 0
+                            && s_strides[1] % vs == 0
+                            && dp_strides[0] % vs == 0
+                            && dp_strides[1] % vs == 0
+                            && p_strides[0] % vs == 0
+                            && p_strides[1] % vs == 0
+                            && ds_strides[0] % vs == 0
+                            && ds_strides[1] % vs == 0
+                    })
+                    .max()
+                    .unwrap_or(1);
+                let col_blocks = (((end / vec_size) + 255) / 256).max(1) as u32;
                 causal_attn_bwd_p_ds_kernel::launch(
                     &c_client,
                     CubeCount::Static(col_blocks, gy as u32, gz as u32),
                     CubeDim::new_1d(256),
+                    vec_size,
                     s_c.into_tensor_arg(),
                     dp_c.into_tensor_arg(),
                     lse_c.into_tensor_arg(),

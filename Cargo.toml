@@ -62,3 +62,4 @@ strip = "symbols"
 [patch.crates-io]
 cubecl-cuda = { path = "vendor/cubecl-cuda" }
 cubecl-hip = { path = "vendor/cubecl-hip" }
+cubecl-runtime = { path = "vendor/cubecl-runtime" }
