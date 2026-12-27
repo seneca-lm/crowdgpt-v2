@@ -107,11 +107,27 @@ Write-Both "[System Info]" "Yellow"
 $osInfo = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
 $cpuInfo = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
 $ramGiB = if ($osInfo) { [Math]::Round($osInfo.TotalVisibleMemorySize / 1MB, 1) } else { 0 }
-Write-Both ("  OS     : {0} (Build {1})" -f ($osInfo.Caption -replace 'Microsoft ', ''), $osInfo.BuildNumber)
-Write-Both ("  CPU    : {0} ({1} cores / {2} threads)" -f $cpuInfo.Name.Trim(), $cpuInfo.NumberOfCores, $cpuInfo.NumberOfLogicalProcessors)
+$osCaption = if ($osInfo -and $osInfo.Caption) { ($osInfo.Caption -replace 'Microsoft ', '').Trim() } else { "Windows" }
+$osBuild = if ($osInfo -and $osInfo.BuildNumber) { "$($osInfo.BuildNumber)" } else { "?" }
+$cpuName = if ($cpuInfo -and $cpuInfo.Name) { "$($cpuInfo.Name)".Trim() } else { "Unknown CPU" }
+$cpuCores = if ($cpuInfo -and $cpuInfo.NumberOfCores) { $cpuInfo.NumberOfCores } else { "?" }
+$cpuThreads = if ($cpuInfo -and $cpuInfo.NumberOfLogicalProcessors) { $cpuInfo.NumberOfLogicalProcessors } else { "?" }
+Write-Both ("  OS     : {0} (Build {1})" -f $osCaption, $osBuild)
+Write-Both ("  CPU    : {0} ({1} cores / {2} threads)" -f $cpuName, $cpuCores, $cpuThreads)
 Write-Both ("  RAM    : {0} GiB" -f $ramGiB)
 
 $NvidiaSmi = Get-Command "nvidia-smi" -ErrorAction SilentlyContinue
+if (-not $NvidiaSmi) {
+    foreach ($smiCand in @(
+        "C:\Windows\System32\nvidia-smi.exe",
+        "C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe"
+    )) {
+        if (Test-Path $smiCand -ErrorAction SilentlyContinue) {
+            $NvidiaSmi = [pscustomobject]@{ Source = $smiCand }
+            break
+        }
+    }
+}
 $HasNvidia = $false
 $NvidiaGpuName = ""
 $NvidiaDriver = ""
@@ -119,23 +135,32 @@ $NvidiaVramMiB = 0
 $NvidiaCudaVer = ""
 
 if ($NvidiaSmi) {
-    $smiRaw = & $NvidiaSmi.Source --query-gpu=name,driver_version,memory.total,memory.used,temperature.gpu,power.limit --format=csv,noheader,nounits 2>$null
-    if ($LASTEXITCODE -eq 0 -and $smiRaw) {
-        $firstGpu = ($smiRaw | Select-Object -First 1).ToString()
-        $parts = $firstGpu.Split(",") | ForEach-Object { $_.Trim() }
-        if ($parts.Count -ge 4) {
-            $HasNvidia = $true
-            $NvidiaGpuName = $parts[0]
-            $NvidiaDriver = $parts[1]
-            [int]::TryParse($parts[2], [ref]$NvidiaVramMiB) | Out-Null
-            $vramUsed = $parts[3]
-            $tempC = if ($parts.Count -ge 5) { $parts[4] } else { "?" }
-            $pwrLim = if ($parts.Count -ge 6) { $parts[5] } else { "?" }
-            $smiHeader = (& $NvidiaSmi.Source 2>$null | Select-String "CUDA Version:" | Select-Object -First 1).ToString()
-            if ($smiHeader -match "CUDA Version:\s*([0-9.]+)") { $NvidiaCudaVer = $Matches[1] }
-            Write-Both ("  GPU    : {0} ({1:N1} GiB VRAM, used: {2} MiB)" -f $NvidiaGpuName, ($NvidiaVramMiB / 1024.0), $vramUsed) "Green"
-            Write-Both ("  Driver : NVIDIA {0} | Max CUDA {1} | Temp {2} C | PowerLimit {3} W" -f $NvidiaDriver, $NvidiaCudaVer, $tempC, $pwrLim) "Green"
+    try {
+        $smiRaw = & $NvidiaSmi.Source --query-gpu=name,driver_version,memory.total,memory.used,temperature.gpu,power.limit --format=csv,noheader,nounits 2>$null
+        $firstLine = @($smiRaw) | Where-Object { $null -ne $_ -and ("$_").Trim().Length -gt 0 } | Select-Object -First 1
+        if ($LASTEXITCODE -eq 0 -and $null -ne $firstLine) {
+            $firstGpu = "$firstLine"
+            $parts = @($firstGpu.Split(",") | ForEach-Object { ("$_").Trim() })
+            if ($parts.Count -ge 4) {
+                $HasNvidia = $true
+                $NvidiaGpuName = $parts[0]
+                $NvidiaDriver = $parts[1]
+                [int]::TryParse($parts[2], [ref]$NvidiaVramMiB) | Out-Null
+                $vramUsed = $parts[3]
+                $tempC = if ($parts.Count -ge 5 -and $parts[4]) { $parts[4] } else { "?" }
+                $pwrLim = if ($parts.Count -ge 6 -and $parts[5]) { $parts[5] } else { "?" }
+                try {
+                    $smiHeaderHit = & $NvidiaSmi.Source 2>$null | Select-String "CUDA Version:" | Select-Object -First 1
+                    $smiHeader = if ($null -ne $smiHeaderHit) { "$smiHeaderHit" } else { "" }
+                    if ($smiHeader -match "CUDA Version:\s*([0-9.]+)") { $NvidiaCudaVer = $Matches[1] }
+                } catch {}
+                if (-not $NvidiaCudaVer) { $NvidiaCudaVer = "unknown" }
+                Write-Both ("  GPU    : {0} ({1:N1} GiB VRAM, used: {2} MiB)" -f $NvidiaGpuName, ($NvidiaVramMiB / 1024.0), $vramUsed) "Green"
+                Write-Both ("  Driver : NVIDIA {0} | Max CUDA {1} | Temp {2} C | PowerLimit {3} W" -f $NvidiaDriver, $NvidiaCudaVer, $tempC, $pwrLim) "Green"
+            }
         }
+    } catch {
+        Write-Both ("  [WARN] nvidia-smi query failed: {0}" -f $_.Exception.Message) "Yellow"
     }
 }
 if (-not $HasNvidia) {
@@ -178,12 +203,18 @@ if (Test-Path $cudnnRoot -ErrorAction SilentlyContinue) {
 }
 $pyCheck = Get-Command "python" -ErrorAction SilentlyContinue
 if ($pyCheck) {
-    $torchLibs = & $pyCheck.Source -c "import pathlib, importlib.util; s = importlib.util.find_spec('torch'); print(pathlib.Path(s.origin).parent / 'lib' if s and s.origin else '')" 2>$null
-    if ($torchLibs -and (Test-Path $torchLibs.Trim() -ErrorAction SilentlyContinue)) { $SearchDirs.Add($torchLibs.Trim()) }
-    $nvDirs = & $pyCheck.Source -c "import pathlib, site; dirs = []; [dirs.extend(str(p) for p in pathlib.Path(r).glob('nvidia/*/bin')) for r in site.getsitepackages() if pathlib.Path(r).exists()]; print('\n'.join(dirs))" 2>$null
-    foreach ($nd in $nvDirs) {
-        if ($nd -and (Test-Path $nd.Trim() -ErrorAction SilentlyContinue)) { $SearchDirs.Add($nd.Trim()) }
-    }
+    try {
+        $torchLibs = & $pyCheck.Source -c "import pathlib, importlib.util; s = importlib.util.find_spec('torch'); print(pathlib.Path(s.origin).parent / 'lib' if s and s.origin else '')" 2>$null
+        foreach ($tl in @($torchLibs)) {
+            $tlStr = ("$tl").Trim()
+            if ($tlStr -and (Test-Path $tlStr -ErrorAction SilentlyContinue)) { $SearchDirs.Add($tlStr) }
+        }
+        $nvDirs = & $pyCheck.Source -c "import pathlib, site; dirs = []; [dirs.extend(str(p) for p in pathlib.Path(r).glob('nvidia/*/bin')) for r in site.getsitepackages() if pathlib.Path(r).exists()]; print('\n'.join(dirs))" 2>$null
+        foreach ($nd in @($nvDirs)) {
+            $ndStr = ("$nd").Trim()
+            if ($ndStr -and (Test-Path $ndStr -ErrorAction SilentlyContinue)) { $SearchDirs.Add($ndStr) }
+        }
+    } catch {}
 }
 foreach ($pEntry in ($env:PATH -split ";")) {
     if ($pEntry -and (Test-Path $pEntry -ErrorAction SilentlyContinue)) { $SearchDirs.Add($pEntry) }
@@ -352,16 +383,18 @@ function Invoke-TrackedProcess {
             }
         }
         if ($SampleNvidiaVram -and $NvidiaSmi) {
-            $sample = & $NvidiaSmi.Source --query-gpu=memory.used,temperature.gpu,power.draw --format=csv,noheader,nounits 2>$null | Select-Object -First 1
-            if ($sample) {
-                $sp = $sample.ToString().Split(",")
-                if ($sp.Count -ge 3) {
-                    $m = 0; $t = 0; $pw = 0.0
-                    if ([int]::TryParse($sp[0].Trim(), [ref]$m) -and $m -gt $peakMem) { $peakMem = $m }
-                    if ([int]::TryParse($sp[1].Trim(), [ref]$t) -and $t -gt $peakTemp) { $peakTemp = $t }
-                    if ([double]::TryParse($sp[2].Trim(), [System.Globalization.CultureInfo]::InvariantCulture, [ref]$pw) -and $pw -gt $peakPwr) { $peakPwr = $pw }
+            try {
+                $sample = & $NvidiaSmi.Source --query-gpu=memory.used,temperature.gpu,power.draw --format=csv,noheader,nounits 2>$null | Select-Object -First 1
+                if ($null -ne $sample) {
+                    $sp = ("$sample").Split(",")
+                    if ($sp.Count -ge 3) {
+                        $m = 0; $t = 0; $pw = 0.0
+                        if ([int]::TryParse(("$($sp[0])").Trim(), [ref]$m) -and $m -gt $peakMem) { $peakMem = $m }
+                        if ([int]::TryParse(("$($sp[1])").Trim(), [ref]$t) -and $t -gt $peakTemp) { $peakTemp = $t }
+                        if ([double]::TryParse(("$($sp[2])").Trim(), [System.Globalization.CultureInfo]::InvariantCulture, [ref]$pw) -and $pw -gt $peakPwr) { $peakPwr = $pw }
+                    }
                 }
-            }
+            } catch {}
         }
         Start-Sleep -Milliseconds 150
     }
@@ -441,9 +474,9 @@ foreach ($step in $Plan) {
             if ($r.ExitCode -eq 0) {
                 $Summary.DiagStatus = "PASS (0 errors)"
                 $cdLine = ($r.Stderr -split "`n" | Where-Object { $_ -match "\[diag:cudnn9-gqa\]" } | Select-Object -First 1)
-                if ($cdLine) { $Summary.DiagCudnnGqa = $cdLine.Trim() }
+                if ($cdLine) { $Summary.DiagCudnnGqa = ("$cdLine").Trim() }
                 Write-Both ("  [OK] cg-bench diag passed in {0}" -f (Format-Duration $r.ElapsedSec)) "Green"
-                if ($cdLine) { Write-Both ("  " + $cdLine.Trim()) "Green" }
+                if ($cdLine) { Write-Both ("  " + ("$cdLine").Trim()) "Green" }
             } else {
                 $Summary.DiagStatus = "FAIL (exit code $($r.ExitCode))"
                 Write-Both ("  [ERROR] cg-bench diag failed (exit code {0})" -f $r.ExitCode) "Red"
@@ -518,7 +551,8 @@ foreach ($step in $Plan) {
                     $j = $r.Stdout | ConvertFrom-Json
                     $tps = [double]$j.tok_s
                     $Summary.CudaPeakTokS = $tps
-                    if ($r.PeakMemMiB -gt $Summary.CudaPeakVramMiB) { $Summary.CudaPeakVramMiB = $r.PeakMemMiB }
+                    $prevPeak = if ($null -ne $Summary.CudaPeakVramMiB) { [int]$Summary.CudaPeakVramMiB } else { 0 }
+                    if ($r.PeakMemMiB -gt $prevPeak) { $Summary.CudaPeakVramMiB = $r.PeakMemMiB }
                     $optMs = if ($j.warm_optimizer_step) { [double]$j.warm_optimizer_step.step_ms } elseif ($j.optimizer_step) { [double]$j.optimizer_step.step_ms } else { 0 }
                     Write-Both ("  [RESULT] Peak (B={0} T={1}): {2:N1} tok/s | Warm AdamW: {3:N1} ms | Peak VRAM: {4} MiB" -f $PeakBatch, $PeakSeq, $tps, $optMs, $r.PeakMemMiB) "Green"
                 } catch {
