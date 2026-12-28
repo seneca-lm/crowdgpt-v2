@@ -235,40 +235,72 @@ impl HostAdamW {
     /// Executes global L2 gradient clipping + decoupled AdamW step across all parameters in parallel.
     /// Returns `(global_grad_norm, step_ms)`.
     pub fn step(&mut self, grad_scale: f32) -> (f64, f64) {
-        let t0 = Instant::now();
-        self.step_count += 1;
-        let t = self.step_count as i32;
+        let (norm, _skipped, ms) = self.step_checked(grad_scale, None, false);
+        (norm, ms)
+    }
 
-        // Global gradient L2 norm (parallel across AND within large tensors like embed_tokens!)
+    /// Fused non-finite check + global L2 gradient norm + decoupled AdamW step (+ optional
+    /// L1-hot `embShared` WTE row-mean projection in the same update pass, eliminating both
+    /// `has_non_finite_grads()` and duplicate `wte_row_mean_f64()` full-RAM scans!).
+    ///
+    /// Returns `(global_grad_norm, skipped_non_finite, step_ms)`.
+    pub fn step_checked(
+        &mut self,
+        grad_scale: f32,
+        emb_shared: Option<(usize, usize, f64)>,
+        external_non_finite: bool,
+    ) -> (f64, bool, f64) {
+        let t0 = Instant::now();
         const PAR_CHUNK: usize = 65_536;
         let grad_scale_f64 = f64::from(grad_scale);
-        let norm_sq: f64 = self
+
+        // Single parallel pass: global gradient L2 norm + non-finite detection across ALL slots
+        // (including frozen/engram checks so overflow never mutates master weights).
+        let (norm_sq, found_non_finite): (f64, bool) = self
             .slots
             .par_iter()
-            .filter(|(_, s)| !s.is_engram && !s.frozen)
             .map(|(_, s)| {
+                let count_norm = !s.is_engram && !s.frozen;
                 if s.grad.len() >= PAR_CHUNK * 2 {
                     s.grad
                         .par_chunks(PAR_CHUNK)
                         .map(|chunk| {
                             let mut acc = 0.0_f64;
+                            let mut bad = false;
                             for &g in chunk {
-                                let gs = f64::from(g) * grad_scale_f64;
-                                acc += gs * gs;
+                                if !g.is_finite() {
+                                    bad = true;
+                                } else if count_norm {
+                                    let gs = f64::from(g) * grad_scale_f64;
+                                    acc += gs * gs;
+                                }
                             }
-                            acc
+                            (acc, bad)
                         })
-                        .sum::<f64>()
+                        .reduce(|| (0.0_f64, false), |a, b| (a.0 + b.0, a.1 || b.1))
                 } else {
                     let mut acc = 0.0_f64;
+                    let mut bad = false;
                     for &g in &s.grad {
-                        let gs = f64::from(g) * grad_scale_f64;
-                        acc += gs * gs;
+                        if !g.is_finite() {
+                            bad = true;
+                        } else if count_norm {
+                            let gs = f64::from(g) * grad_scale_f64;
+                            acc += gs * gs;
+                        }
                     }
-                    acc
+                    (acc, bad)
                 }
             })
-            .sum();
+            .reduce(|| (0.0_f64, false), |a, b| (a.0 + b.0, a.1 || b.1));
+
+        if found_non_finite || external_non_finite || !norm_sq.is_finite() {
+            self.zero_grads();
+            return (f64::NAN, true, t0.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        self.step_count += 1;
+        let t = self.step_count as i32;
         let grad_norm = norm_sq.sqrt();
         let clip_coef = if self.config.grad_clip_norm > 0.0
             && grad_norm > f64::from(self.config.grad_clip_norm)
@@ -286,6 +318,7 @@ impl HostAdamW {
         let one_minus_b2 = 1.0 - cfg.beta2;
 
         #[inline]
+        #[allow(clippy::too_many_arguments)]
         fn update_dense_slice(
             master: &mut [f32],
             m_buf: &mut [f32],
@@ -337,7 +370,9 @@ impl HostAdamW {
             }
         }
 
-        self.slots.par_iter_mut().for_each(|(_, slot)| {
+        let wte_proj_cfg = emb_shared.filter(|&(rows, cols, beta)| rows > 0 && cols > 0 && beta < 1.0);
+
+        self.slots.par_iter_mut().for_each(|(name, slot)| {
             if slot.frozen {
                 return;
             }
@@ -351,6 +386,73 @@ impl HostAdamW {
             let inv_sqrt_bc2 = 1.0 / bc2.sqrt();
             let decay_mul = 1.0 - lr * wd;
             let apply_wd = wd > 0.0;
+
+            let is_wte = name == "embed_tokens.weight" || name == "wte.weight";
+            if let Some((rows, cols, beta)) = wte_proj_cfg {
+                if is_wte && slot.master.len() == rows.saturating_mul(cols) {
+                    // Fused WTE update + L1-hot per-column FP64 delta sum (eliminates BOTH
+                    // pre-step and post-step `wte_row_mean_f64()` 402 MiB RAM scans!).
+                    const CHUNK_ROWS: usize = 512;
+                    let chunk_elems = CHUNK_ROWS * cols;
+                    let dw_sum = slot
+                        .master
+                        .par_chunks_mut(chunk_elems)
+                        .zip(slot.m.par_chunks_mut(chunk_elems))
+                        .zip(slot.v.par_chunks_mut(chunk_elems))
+                        .zip(slot.grad.par_chunks_mut(chunk_elems))
+                        .map(|(((mw, mm), mv), mg)| {
+                            let mut local = vec![0.0_f64; cols];
+                            for (((rw, rm), rv), rg) in mw
+                                .chunks_exact_mut(cols)
+                                .zip(mm.chunks_exact_mut(cols))
+                                .zip(mv.chunks_exact_mut(cols))
+                                .zip(mg.chunks_exact_mut(cols))
+                            {
+                                for (c, (((w, m_ref), v_ref), g_ref)) in rw
+                                    .iter_mut()
+                                    .zip(rm.iter_mut())
+                                    .zip(rv.iter_mut())
+                                    .zip(rg.iter_mut())
+                                    .enumerate()
+                                {
+                                    let g = *g_ref * eff_scale;
+                                    *g_ref = 0.0;
+                                    let m = cfg.beta1 * *m_ref + one_minus_b1 * g;
+                                    let v = cfg.beta2 * *v_ref + one_minus_b2 * g * g;
+                                    *m_ref = m;
+                                    *v_ref = v;
+                                    let denom = v.sqrt() * inv_sqrt_bc2 + cfg.eps;
+                                    let w_old = *w;
+                                    let w_new = if apply_wd {
+                                        w_old * decay_mul - step_size * (m / denom)
+                                    } else {
+                                        w_old - step_size * (m / denom)
+                                    };
+                                    *w = w_new;
+                                    local[c] += f64::from(w_new) - f64::from(w_old);
+                                }
+                            }
+                            local
+                        })
+                        .reduce(
+                            || vec![0.0_f64; cols],
+                            |mut a, b| {
+                                for (dst, src) in a.iter_mut().zip(b.into_iter()) {
+                                    *dst += src;
+                                }
+                                a
+                            },
+                        );
+                    let scale = (1.0 - beta.clamp(0.0, 1.0)) / (rows as f64);
+                    let dm: Vec<f32> = dw_sum.iter().map(|&s| (s * scale) as f32).collect();
+                    slot.master.par_chunks_mut(cols).for_each(|row| {
+                        for (w, &d) in row.iter_mut().zip(dm.iter()) {
+                            *w -= d;
+                        }
+                    });
+                    return;
+                }
+            }
 
             if slot.is_engram {
                 for (((w, m_ref), v_ref), g_ref) in slot
@@ -417,7 +519,7 @@ impl HostAdamW {
             }
         });
 
-        (grad_norm, t0.elapsed().as_secs_f64() * 1000.0)
+        (grad_norm, false, t0.elapsed().as_secs_f64() * 1000.0)
     }
 
     /// Computes the exact FP64 row mean of `embed_tokens.weight` (shape `[rows, cols]`),
@@ -542,5 +644,34 @@ mod tests {
                 expected
             );
         }
+
+        // Verify fused `step_checked` matches two-pass `wte_row_mean_f64 + step + project_wte_step`
+        let mut opt2 = HostAdamW::new(HostAdamWConfig {
+            lr: 1e-3,
+            weight_decay: 0.01,
+            grad_clip_norm: 0.0,
+            ..Default::default()
+        });
+        opt2.register("embed_tokens.weight".into(), init.clone());
+        opt2.accumulate("embed_tokens.weight", &grad);
+        let (_n2, skipped, _) = opt2.step_checked(1.0, Some((rows, cols, beta)), false);
+        assert!(!skipped);
+        for (i, (&a, &b)) in opt.slots["embed_tokens.weight"]
+            .master
+            .iter()
+            .zip(opt2.slots["embed_tokens.weight"].master.iter())
+            .enumerate()
+        {
+            assert!((a - b).abs() < 1e-6, "idx {i}: legacy={a} fused={b}");
+        }
+
+        // Non-finite guard skips update without mutating master weights
+        let before = opt2.slots["embed_tokens.weight"].master.clone();
+        let mut bad_g = grad.clone();
+        bad_g[7] = f32::NAN;
+        opt2.accumulate("embed_tokens.weight", &bad_g);
+        let (_nb, skipped_bad, _) = opt2.step_checked(1.0, Some((rows, cols, beta)), false);
+        assert!(skipped_bad);
+        assert_eq!(opt2.slots["embed_tokens.weight"].master, before);
     }
 }

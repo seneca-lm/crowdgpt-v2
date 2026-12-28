@@ -75,9 +75,13 @@ enum Command {
         /// for hardware-level peak VRAM sampling across both ROCm and Vulkan.
         #[arg(long)]
         vram_sysfs: Option<PathBuf>,
-        /// Run one HostAdamW optimizer step after timed micro-steps to measure host sync cost.
+        /// Run optimizer steps after timed micro-steps to measure cold & steady-state warm AdamW cost
+        /// and report amortized end-to-end tok/s across `--accum` micro-steps.
         #[arg(long)]
         include_optim: bool,
+        /// Gradient accumulation window used when computing amortized end-to-end tok/s (default: 8).
+        #[arg(long, default_value_t = 8)]
+        accum: usize,
         /// Disable Gated DeltaNet (replace core blocks with full GQA) to isolate DeltaNet cost.
         #[arg(long)]
         no_deltanet: bool,
@@ -674,6 +678,7 @@ fn main() -> Result<()> {
             vram_limit_gb,
             vram_sysfs,
             include_optim,
+            accum,
             no_deltanet,
             ce_chunk,
             ckpt_stages,
@@ -860,6 +865,14 @@ fn main() -> Result<()> {
             let total_tokens = eff_batch * seq_len * steps;
             let tok_s = total_tokens as f64 / elapsed;
             let ms_per_step = (elapsed / steps as f64) * 1000.0;
+            let accum_n = accum.max(1);
+            let warm_optim_total_ms = warm_optim_report
+                .as_ref()
+                .map(|r| r.host_optim_ms + r.weight_sync_ms);
+            let amortized_ms_per_step =
+                warm_optim_total_ms.map(|opt_ms| ms_per_step + opt_ms / (accum_n as f64));
+            let amortized_tok_s = amortized_ms_per_step
+                .map(|ams| ((eff_batch * seq_len) as f64) / (ams / 1000.0));
 
             println!(
                 "{}",
@@ -870,6 +883,7 @@ fn main() -> Result<()> {
                     "engram_params": spec.engram_table_param_count(),
                     "capabilities": engine.capabilities(),
                     "budget_plan": engine.budget_plan(),
+                    "optim_mode": engine.optimizer_mode_label(),
                     "init_ms": (init_ms * 10.0).round() / 10.0,
                     "batch": eff_batch,
                     "seq_len": seq_len,
@@ -878,6 +892,10 @@ fn main() -> Result<()> {
                     "avg_forward_ms": ((sum_fwd / steps as f64) * 100.0).round() / 100.0,
                     "avg_backward_ms": ((sum_bwd / steps as f64) * 100.0).round() / 100.0,
                     "tok_s": (tok_s * 10.0).round() / 10.0,
+                    "amortized_accum": accum_n,
+                    "warm_optim_total_ms": warm_optim_total_ms.map(|v| (v * 100.0).round() / 100.0),
+                    "amortized_ms_per_step": amortized_ms_per_step.map(|v| (v * 100.0).round() / 100.0),
+                    "amortized_tok_s": amortized_tok_s.map(|v| (v * 10.0).round() / 10.0),
                     "peak_vram_abs_mib": abs_vram_mib.map(|v| (v * 10.0).round() / 10.0),
                     "peak_vram_delta_mib": delta_vram_mib.map(|v| (v * 10.0).round() / 10.0),
                     "last_loss": last_loss,

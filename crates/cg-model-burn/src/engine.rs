@@ -25,7 +25,7 @@ use crate::kernels::fused_deltanet::{
     DeltaNetSaved, deltanet_bwd_scale, deltanet_wy_dtype, fused_chunkwise_wy_bwd_prescaled,
     fused_chunkwise_wy_fwd,
 };
-use crate::kernels::gpu_adamw::GpuAdamW;
+use crate::kernels::gpu_adamw::{GpuAdamW, GpuAdamWMode};
 use crate::kernels::native_blas::{
     fast_linear_bwd_2d_accum, fast_linear_bwd_pair_shared_x_accum,
 };
@@ -395,21 +395,21 @@ impl BurnComputeEngine {
         save_hf_checkpoint(dir, &self.spec, &core, engram, dtype, keep_controls_f32)
     }
 
-    /// Plans `(use_gpu_optim, max_cached_fused_blocks)` jointly against `vram_limit_bytes` so:
-    /// - 8 GB floor: `0` cached blocks, `HostAdamW` (~5.4 GiB peak VRAM).
-    /// - 12 GB / 16 GB GPUs: partial selective block caching (~10-22/28 blocks), `HostAdamW` (0 OOM!).
-    /// - 24-32 GB GPUs (RTX 3090/4090/5090, R9700): GPU-resident FP32 AdamW (`~75-105 ms` optim)
-    ///   PLUS up to all 28/28 cached blocks at `B=2, T=2048` (and selective caching at `B=2, T=4096`
-    ///   so GPU AdamW stays active without exceeding the VRAM budget!).
+    /// Plans `(gpu_optim_mode, max_cached_fused_blocks)` jointly against `vram_limit_bytes` so:
+    /// - 8 GB floor (`< 11 GiB`): `0` cached blocks, fused `HostAdamW` (~5.4 GiB peak VRAM).
+    /// - 12–16 GB GPUs (RTX 5080/4080/5070/4070/3060, RX 9070 XT): **compact blockwise 8-bit
+    ///   `GpuAdamW`** (`6.03 B/param = 3.99 GB`, exact FP32 master weights, eliminates the ~1.25 s
+    ///   per-step CPU `HostAdamW` stall in `Vxtzq/CrowdGPT#562`!) PLUS selective block caching!
+    /// - 24–32 GB GPUs (RTX 3090/4090/5090, R9700): full FP32 `GpuAdamW` (`~44–92 ms` optim)
+    ///   PLUS up to all 28/28 cached blocks at `B=2, T=2048` / `T=4096`.
     fn plan_high_vram_policy(
         spec: &ModelSpec,
         caps: &EngineCapabilities,
         budget: &VramBudgetPlan,
         core_params: usize,
-        grad_dtype: DType,
-    ) -> (bool, usize) {
+    ) -> (Option<GpuAdamWMode>, usize) {
         if caps.backend.contains("cpu") || budget.stream_grads_to_host {
-            return (false, 0);
+            return (None, 0);
         }
         let eff_layers = spec.effective_layers();
         let per_block_bytes = (budget.micro_batch as u64)
@@ -417,65 +417,81 @@ impl BurnComputeEngine {
             .saturating_mul(spec.hidden_size as u64)
             .saturating_mul(46)
             .max(1);
-        let optim_bytes = (core_params as u64).saturating_mul(12);
+        let fp32_optim_bytes = (core_params as u64).saturating_mul(12);
+        // 8-bit blockwise GPU AdamW: 4B FP32 master + 2B packed (m_q8, v_q8) + 0.03125B scales
+        let q8_optim_bytes = ((core_params as f64) * GpuAdamWMode::Blockwise8Bit.bytes_per_param())
+            .ceil() as u64;
 
         let gpu_optim_env = std::env::var("CG_GPU_OPTIM")
             .ok()
             .map(|v| v.trim().to_ascii_lowercase());
-        let env_force_on = matches!(
-            gpu_optim_env.as_deref(),
-            Some("1" | "true" | "on" | "yes")
-        );
-        let env_force_off = matches!(
-            gpu_optim_env.as_deref(),
-            Some("0" | "false" | "off" | "no")
-        );
+        let env_mode: Option<Option<GpuAdamWMode>> = match gpu_optim_env.as_deref() {
+            Some("0" | "false" | "off" | "no" | "host") => Some(None),
+            Some("8bit" | "8" | "compact" | "q8") => Some(Some(GpuAdamWMode::Blockwise8Bit)),
+            Some("1" | "true" | "on" | "yes" | "fp32" | "f32" | "32") => {
+                Some(Some(GpuAdamWMode::Fp32))
+            }
+            _ => None,
+        };
 
-        let min_optim_limit: u64 = if caps.backend.contains("rocm") {
+        let min_fp32_limit: u64 = if caps.backend.contains("rocm") {
             25 * 1024 * 1024 * 1024
         } else {
             22 * 1024 * 1024 * 1024
         };
+        let min_q8_limit: u64 = 11 * 1024 * 1024 * 1024;
         let usable_bytes = if budget.vram_limit_bytes >= 22 * 1024 * 1024 * 1024 {
             (budget.vram_limit_bytes as f64 * 0.90) as u64
         } else {
             (budget.vram_limit_bytes as f64 * 0.85) as u64
         };
 
-        // Decide GPU-resident FP32 AdamW first when VRAM >= 22/25 GiB and base + optim + >=50% cache fits.
-        let use_gpu_optim = if env_force_off {
-            false
-        } else if env_force_on {
-            true
-        } else if budget.offload_optimizer_to_host || grad_dtype != DType::F32 {
-            false
+        let gpu_optim_mode = if let Some(forced) = env_mode {
+            forced
+        } else if budget.offload_optimizer_to_host {
+            None
         } else {
-            let min_cache_with_optim = per_block_bytes.saturating_mul((eff_layers / 2) as u64);
-            budget.vram_limit_bytes >= min_optim_limit
+            let min_cache_with_fp32 = per_block_bytes.saturating_mul((eff_layers / 4) as u64);
+            if budget.vram_limit_bytes >= min_fp32_limit
                 && budget
                     .est_gpu_peak_bytes
-                    .saturating_add(optim_bytes)
-                    .saturating_add(min_cache_with_optim)
+                    .saturating_add(fp32_optim_bytes)
+                    .saturating_add(min_cache_with_fp32)
                     <= usable_bytes
+            {
+                Some(GpuAdamWMode::Fp32)
+            } else if budget.vram_limit_bytes >= min_q8_limit
+                && budget
+                    .est_gpu_peak_bytes
+                    .saturating_add(q8_optim_bytes)
+                    <= usable_bytes
+            {
+                Some(GpuAdamWMode::Blockwise8Bit)
+            } else {
+                None
+            }
         };
 
         // Optional explicit override `CG_CACHE_BLOCKS=N`
         if let Ok(raw) = std::env::var("CG_CACHE_BLOCKS") {
             if let Ok(n) = raw.trim().parse::<usize>() {
-                return (use_gpu_optim, n.min(eff_layers));
+                return (gpu_optim_mode, n.min(eff_layers));
             }
         }
 
         if budget.vram_limit_bytes < 10 * 1024 * 1024 * 1024 {
-            return (use_gpu_optim, 0);
+            return (gpu_optim_mode, 0);
         }
 
-        let base_plus_optim = budget
-            .est_gpu_peak_bytes
-            .saturating_add(if use_gpu_optim { optim_bytes } else { 0 });
+        let optim_bytes = match gpu_optim_mode {
+            Some(GpuAdamWMode::Fp32) => fp32_optim_bytes,
+            Some(GpuAdamWMode::Blockwise8Bit) => q8_optim_bytes,
+            None => 0,
+        };
+        let base_plus_optim = budget.est_gpu_peak_bytes.saturating_add(optim_bytes);
         let headroom = usable_bytes.saturating_sub(base_plus_optim);
         let max_blocks = ((headroom / per_block_bytes) as usize).min(eff_layers);
-        (use_gpu_optim, max_blocks)
+        (gpu_optim_mode, max_blocks)
     }
 
     pub fn from_weights(
@@ -487,14 +503,14 @@ impl BurnComputeEngine {
         engram_weights: Option<Vec<f32>>,
     ) -> Result<Self> {
         let compute_dtype = burn_dtype(caps.active_precision);
-        // When host-gradient streaming is active, keep 2D stage grads in `compute_dtype` (F16/BF16),
-        // matching the exact dtype already emitted by `linear_2d_bwd`: 2x less GPU staging VRAM,
-        // 2x less PCIe bandwidth, zero GPU F16->F32 cast, and immediate accumulation into FP32 on CPU!
-        // When unstreamed, keep BF16 grads on tight <=10GB budgets and FP32 otherwise.
+        // When host-gradient streaming is active, keep 2D stage grads in `compute_dtype` (F16/BF16).
+        // When unstreamed, keep BF16 grads on <=14 GiB BF16 GPUs (1.32 GB vs 2.64 GB, giving 12 GB
+        // cards like RTX 3060/4070/5070 plenty of headroom for 8-bit GPU AdamW at B=2, T=4096!)
+        // and FP32 grads on >=15 GiB / F16 / F32 budgets.
         let grad_dtype = if budget.stream_grads_to_host {
             compute_dtype
         } else if compute_dtype == DType::BF16
-            && budget.vram_limit_bytes <= 10 * 1024 * 1024 * 1024
+            && budget.vram_limit_bytes <= 14 * 1024 * 1024 * 1024
         {
             DType::BF16
         } else {
@@ -506,21 +522,17 @@ impl BurnComputeEngine {
         let mut gpu_params = BTreeMap::new();
         let mut host_optim = HostAdamW::new(HostAdamWConfig::default());
         let stream_grads_to_host = budget.stream_grads_to_host;
-        let (use_gpu_optim, max_cached_fused_blocks) = Self::plan_high_vram_policy(
+        let (gpu_optim_mode, max_cached_fused_blocks) = Self::plan_high_vram_policy(
             &spec,
             &caps,
             &budget,
             spec.core_param_count(),
-            grad_dtype,
         );
         let tokens_per_step = budget.micro_batch.saturating_mul(budget.seq_len);
         let save_ffn_act = (budget.vram_limit_bytes >= 22 * 1024 * 1024 * 1024)
             || (budget.vram_limit_bytes >= 14 * 1024 * 1024 * 1024 && tokens_per_step <= 2048);
-        let mut gpu_optim = if use_gpu_optim {
-            Some(GpuAdamW::new(HostAdamWConfig::default()))
-        } else {
-            None
-        };
+        let mut gpu_optim = gpu_optim_mode
+            .map(|mode| GpuAdamW::with_mode(HostAdamWConfig::default(), mode));
 
         let freeze_anchor = spec
             .moe
@@ -610,6 +622,13 @@ impl BurnComputeEngine {
             grad_scaler: GradScaler::disabled(),
             emb_shared_beta: 1.0,
         })
+    }
+
+    pub fn optimizer_mode_label(&self) -> &'static str {
+        match &self.gpu_optim {
+            Some(g) => g.mode().label(),
+            None => "host-adamw-fp32",
+        }
     }
 
     pub fn set_stream_grads_to_host(&mut self, enable: bool) {
@@ -827,6 +846,8 @@ impl BurnComputeEngine {
                 slot.master = None;
                 slot.m = None;
                 slot.v = None;
+                slot.mv_packed = None;
+                slot.mv_scales = None;
                 let master_f32 = upload_f32_1d(src, &self.device, DType::F32);
                 let param_t = if target_dtype == DType::F32 {
                     upload_f32_1d(src, &self.device, DType::F32)
@@ -834,9 +855,13 @@ impl BurnComputeEngine {
                     cast_to(master_f32.clone(), target_dtype)
                 };
                 self.gpu_params.insert(name.clone(), param_t);
+                let (m, v, mv_packed, mv_scales) =
+                    GpuAdamW::alloc_zero_moments(g_opt.mode, slot.numel, &self.device);
                 slot.master = Some(master_f32);
-                slot.m = Some(Tensor::<1>::zeros([slot.numel], &self.device));
-                slot.v = Some(Tensor::<1>::zeros([slot.numel], &self.device));
+                slot.m = m;
+                slot.v = v;
+                slot.mv_packed = mv_packed;
+                slot.mv_scales = mv_scales;
             }
             g_opt.step_count = 0;
             Self::pack_block_projections(&self.spec, &mut self.gpu_params);
@@ -1148,24 +1173,36 @@ impl BurnComputeEngine {
         let mut h2d_ms = 0.0_f64;
         let n_jobs = jobs.len();
 
-        // Batch Rayon conversion in bounded chunks (~16 tensors -> keeps peak host staging RAM low
-        // while saturating all CPU cores across medium & small tensors simultaneously!).
-        for chunk in jobs.chunks(16) {
-            let t0 = Instant::now();
-            let packed_tds: Vec<(&str, TensorData, DType)> = chunk
-                .par_iter()
-                .map(|(name, slices, dt)| {
-                    (name.as_str(), pack_f32_slices_to_tensor_data(slices, *dt), *dt)
-                })
-                .collect();
-            convert_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        // Overlap CPU Rayon FP32->BF16/F16 staging with PCIe H2D upload via a bounded 2-slot
+        // producer/consumer pipeline so chunk `k+1` converts on CPU while chunk `k` uploads!
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(f64, Vec<(&str, TensorData, DType)>)>(2);
+        std::thread::scope(|s| {
+            let jobs_ref = &jobs;
+            s.spawn(move || {
+                for chunk in jobs_ref.chunks(16) {
+                    let t0 = Instant::now();
+                    let packed_tds: Vec<(&str, TensorData, DType)> = chunk
+                        .par_iter()
+                        .map(|(name, slices, dt)| {
+                            (name.as_str(), pack_f32_slices_to_tensor_data(slices, *dt), *dt)
+                        })
+                        .collect();
+                    let c_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    if tx.send((c_ms, packed_tds)).is_err() {
+                        break;
+                    }
+                }
+            });
 
-            let t1 = Instant::now();
-            for (name, td, dt) in packed_tds {
-                gpu_params.insert(name.to_owned(), upload_tensor_data_1d(td, device, dt));
+            for (c_ms, packed_tds) in rx {
+                convert_ms += c_ms;
+                let t1 = Instant::now();
+                for (name, td, dt) in packed_tds {
+                    gpu_params.insert(name.to_owned(), upload_tensor_data_1d(td, device, dt));
+                }
+                h2d_ms += t1.elapsed().as_secs_f64() * 1000.0;
             }
-            h2d_ms += t1.elapsed().as_secs_f64() * 1000.0;
-        }
+        });
 
         if profile {
             eprintln!(
@@ -4224,19 +4261,34 @@ impl ComputeEngine for BurnComputeEngine {
             });
         }
 
-        // Standard 8–16 GB VRAM / CPU path: Rayon-parallel HostAdamW
+        // 8 GB VRAM / CPU path: Fused Rayon-parallel HostAdamW + pipelined H2D weight upload.
+        // Start wall-clock timer BEFORE D2H flush so `host_optim_ms + weight_sync_ms` reports the
+        // complete true optimizer stall (flush + norm/non-finite + AdamW + WTE proj + Engram + H2D).
+        let t_host = Instant::now();
+
         // 1. Download any remaining GPU-resident grads ONCE per optimizer step
         self.flush_gpu_grads_to_host();
 
-        // 2. Dynamic FP16 GradScaler overflow guard (check BEFORE mutating master weights!)
-        let found_inf = self.host_optim.has_non_finite_grads()
-            || self
-                .engram_table
-                .as_ref()
-                .is_some_and(|tbl| tbl.has_non_finite_grads());
+        // 2. Fused non-finite guard + global L2 norm + parallel FP32 AdamW + L1-hot WTE projection
+        let engram_non_finite = self
+            .engram_table
+            .as_ref()
+            .is_some_and(|tbl| tbl.has_non_finite_grads());
+        let eff_scale = grad_scale / self.grad_scaler.scale();
+        let emb_proj = if self.emb_shared_beta < 1.0 {
+            Some((
+                self.spec.vocab_size,
+                self.spec.hidden_size,
+                self.emb_shared_beta,
+            ))
+        } else {
+            None
+        };
+        let (grad_norm, skipped_non_finite, _core_step_ms) =
+            self.host_optim
+                .step_checked(eff_scale, emb_proj, engram_non_finite);
 
-        if found_inf {
-            self.host_optim.zero_grads();
+        if skipped_non_finite {
             if let Some(tbl) = self.engram_table.as_mut() {
                 tbl.zero_grads();
             }
@@ -4246,30 +4298,12 @@ impl ComputeEngine for BurnComputeEngine {
                 grad_norm: f64::NAN,
                 grad_scale: new_scale,
                 skipped_overflow: true,
-                host_optim_ms: 0.0,
+                host_optim_ms: t_host.elapsed().as_secs_f64() * 1000.0,
                 weight_sync_ms: 0.0,
             });
         }
 
-        // 3. Unscale by active GradScaler factor & run parallel FP32 Master + AdamW on CPU
-        let eff_scale = grad_scale / self.grad_scaler.scale();
-        let wte_m0 = if self.emb_shared_beta < 1.0 {
-            self.host_optim
-                .wte_row_mean_f64(self.spec.vocab_size, self.spec.hidden_size)
-        } else {
-            None
-        };
-        let (grad_norm, host_optim_ms) = self.host_optim.step(eff_scale);
-        if let Some(m0) = wte_m0 {
-            self.host_optim.project_wte_step(
-                &m0,
-                self.spec.vocab_size,
-                self.spec.hidden_size,
-                self.emb_shared_beta,
-            );
-        }
-
-        // 4. Sparse Engram AdamW on CPU
+        // 3. Sparse Engram AdamW on CPU
         if let Some(tbl) = self.engram_table.as_mut() {
             let cfg = self.host_optim.config;
             tbl.apply_sparse_adamw(
@@ -4281,8 +4315,9 @@ impl ComputeEngine for BurnComputeEngine {
                 eff_scale,
             );
         }
+        let host_optim_ms = t_host.elapsed().as_secs_f64() * 1000.0;
 
-        // 5. Sync updated weights back to GPU in 2 contiguous Rayon slabs (0 GPU `Tensor::cat`s!)
+        // 4. Pipelined FP32->BF16/F16 staging & H2D upload back to GPU
         let t_sync = Instant::now();
         Self::upload_host_weights_packed_slabs(
             &self.spec,
@@ -4295,7 +4330,7 @@ impl ComputeEngine for BurnComputeEngine {
         );
         let weight_sync_ms = t_sync.elapsed().as_secs_f64() * 1000.0;
 
-        // Non-frozen grads were already zeroed in-place inside `HostAdamW::step` while hot in L1.
+        // Non-frozen grads were already zeroed in-place inside `HostAdamW::step_checked` while hot in L1.
         let new_scale = self.grad_scaler.update(false);
 
         Ok(OptimizerStepReport {

@@ -43,15 +43,29 @@ impl VramBudgetPlanner {
         // GPU-resident weights in compute dtype (BF16/F16 = 2B, F32 = 4B)
         let est_gpu_weights_bytes = core_params * elem_bytes;
 
-        // Host RAM: FP32 master + AdamW m + AdamW v (12 B/param) + Engram table + AdamW (12 B/param)
-        let offload_optimizer_to_host = vram_limit_bytes < 20 * 1024 * 1024 * 1024;
+        // Optimizer residency policy:
+        // - >= 22/25 GiB: full FP32 GPU-resident AdamW (`12.0 B/param`)
+        // - 11–22 GiB (12 GB / 16 GB GPUs, e.g. RTX 5080/4080/4070/3060, RX 9070 XT):
+        //   compact blockwise 8-bit GPU-resident AdamW (`6.03 B/param`, exact FP32 master)
+        // - < 11 GiB (8 GB floor): host-offloaded Rayon FP32 AdamW (`HostAdamW`)
+        let offload_optimizer_to_host = vram_limit_bytes < 11 * 1024 * 1024 * 1024;
         let offload_engram_to_host = spec.engram.is_some();
-        // Auto-enable per-stage host gradient streaming whenever resident weights + full FP32
-        // GPU gradients + 1.5 GiB activation/runtime headroom exceed the target VRAM ceiling.
-        // Leaves 1B models on 8 GB and 2B models on 24 GB completely unstreamed (max speed!),
-        // while allowing 2B Looped Dense to run cleanly inside 8 GB VRAM!
+        // Auto-enable per-stage host gradient streaming whenever resident weights + gradients
+        // + activation/pool headroom exceed the target VRAM ceiling.
+        // Leaves 1B models on >=12 GB and 2B models on 24 GB completely unstreamed (max speed!),
+        // while keeping 8 GB cards safely under budget even at full Crowd-v1.7 `T=4096`!
+        let bf16_compact_grads =
+            precision == PrecisionMode::Bf16 && vram_limit_bytes <= 14 * 1024 * 1024 * 1024;
+        let full_grad_bytes = if bf16_compact_grads {
+            core_params * 2
+        } else {
+            core_params * 4
+        };
         let stream_grads_to_host =
-            est_gpu_weights_bytes + core_params * 4 + 1_500_000_000 > vram_limit_bytes;
+            est_gpu_weights_bytes + full_grad_bytes + 3_500_000_000 > vram_limit_bytes
+                || (core_params >= 100_000_000
+                    && seq_len >= 4096
+                    && vram_limit_bytes <= (8.5 * 1024.0 * 1024.0 * 1024.0) as u64);
 
         // When optimizer is offloaded, GPU holds at most one block's autodiff graph + persistent
         // BF16/FP32 gradient accumulator or streaming grad buffer.
@@ -60,7 +74,17 @@ impl VramBudgetPlanner {
         // - Block-level activation checkpointing keeps only boundary activations:
         //   (effective_layers + 4) * B * T * D * elem_bytes
         // - Single-block backward workspace + chunked CE logits ([ce_chunk, vocab] * 4B)
-        let mut micro_batch = requested_batch.max(1);
+        // For 1B+ models at full T=4096 on <=9.5 GiB GPUs (8 GB cards), step down micro_batch
+        // to 1 (`v17_coord` automatically runs 2 exact sub-batches per micro-step) so real
+        // CubeCL PoolArena + backward activation peak stays safely inside 8 GB VRAM!
+        let mut micro_batch = if core_params >= 100_000_000
+            && seq_len >= 4096
+            && vram_limit_bytes <= (9.5 * 1024.0 * 1024.0 * 1024.0) as u64
+        {
+            1
+        } else {
+            requested_batch.max(1)
+        };
         // For large vocabularies (e.g. Crowd-v1.7 V=65,536):
         // - >=14 GiB GPUs (RTX 4080/5080 16GB, RTX 4090/5090, R9700): `ce_chunk_tokens = 1024`
         //   halves the 201 MiB `embed_tokens` weight re-reads across LM+MTP heads for only +128 MiB VRAM!
@@ -114,16 +138,20 @@ impl VramBudgetPlanner {
                 * 4
                 * 6;
             let act_bytes = boundary_bytes + attn_bytes.max(ce_bytes).max(block_scratch);
-            // Gradient accumulator on GPU (full FP32 when comfortable, batched half-precision
-            // host-streamed on tight VRAM so at most ~384-512 MiB of grads reside on GPU at once)
+            // Gradient accumulator on GPU (FP32 normally, BF16 on <=14 GiB BF16 GPUs to unlock
+            // 12 GB 8-bit GPU AdamW, or host-streamed on tight <=8 GB ceilings).
             let grad_bytes = if stream_grads_to_host {
                 let emb_grad = (spec.vocab_size as u64) * (spec.hidden_size as u64) * elem_bytes;
                 emb_grad.max(384 * 1024 * 1024)
             } else {
-                core_params * 4
+                full_grad_bytes
             };
-            // Runtime allocator & CubeCL cache overhead (~450 MB)
-            let runtime_overhead = 450 * 1024 * 1024;
+            // Runtime allocator, CubeCL PoolArena & cuDNN/hipBLAS workspace overhead:
+            let runtime_overhead = if core_params >= 100_000_000 && seq_len >= 2048 {
+                900 * 1024 * 1024
+            } else {
+                450 * 1024 * 1024
+            };
             let peak = est_gpu_weights_bytes + act_bytes + grad_bytes + runtime_overhead;
             (grad_bytes, act_bytes, peak)
         };
