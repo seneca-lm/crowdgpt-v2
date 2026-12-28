@@ -54,6 +54,10 @@ jobs:
             target_name: linux-x86_64-cuda
             features: cuda
             bin_ext: ""
+          - os: ubuntu-24.04
+            target_name: linux-x86_64-rocm
+            features: rocm
+            bin_ext: ""
           - os: windows-latest
             target_name: windows-x86_64
             features: vulkan
@@ -74,8 +78,22 @@ jobs:
         with:
           key: ${{ matrix.target_name }}
 
+      - name: Cache bundled LLVM toolchain for ROCm backend
+        if: matrix.target_name == 'linux-x86_64-rocm'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/tracel
+            ~/.local/share/tracel
+          key: tracel-llvm-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            tracel-llvm-${{ runner.os }}-
+
       - name: Build release volunteer client (${{ matrix.features }})
         shell: bash
+        env:
+          # Deterministic ROCm 6/7 runtime dlopen bindings on CI runners without hipconfig
+          CUBECL_HIP_SYS_HIP_VERSION_DEFAULT: "60850"
         run: |
           if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
             export CARGO_PROFILE_RELEASE_LTO=off
@@ -101,6 +119,16 @@ jobs:
         run: |
           ./target/release/crowdgpt-client${{ matrix.bin_ext }} --check --device cpu
           ./target/release/crowdgpt-client${{ matrix.bin_ext }} check --device cpu --dtype f32
+
+      - name: Verify ROCm runtime dlopen portability (no hard HIP/LLVM .so links)
+        if: matrix.target_name == 'linux-x86_64-rocm'
+        shell: bash
+        run: |
+          ldd ./target/release/crowdgpt-client
+          if ldd ./target/release/crowdgpt-client | grep -iE 'amdhip|hipblas|rocblas|llvm'; then
+            echo "ERROR: crowdgpt-client-linux-x86_64-rocm unexpectedly links ROCm/LLVM dynamically!"
+            exit 1
+          fi
 
       - name: Probe Apple Silicon Metal (best-effort on macOS runner)
         if: matrix.target_name == 'macos-aarch64'
