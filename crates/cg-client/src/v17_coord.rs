@@ -554,6 +554,8 @@ pub struct V17TaskMetadata {
     #[serde(default)]
     pub cross_check: Option<V17CrossCheckConfig>,
     #[serde(default)]
+    pub ticket: Option<serde_json::Value>,
+    #[serde(default)]
     pub async_peer: Option<serde_json::Value>,
 }
 
@@ -675,6 +677,8 @@ pub struct V17SubmitMeta {
     pub actual_warmup_steps: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub control_codec: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ticket_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub async_peer: Option<serde_json::Value>,
     pub paradigm: String,
@@ -1666,14 +1670,31 @@ impl V17CoordinatorClient {
                     .timeout(Duration::from_secs(30))
                     .send()
                     .await?;
-                if sr.status().as_u16() == 202 {
+                let st = sr.status();
+                let st_code = st.as_u16();
+                if st_code == 202 {
                     continue;
                 }
-                if sr.status().is_success() {
+                if st_code == 401 {
+                    let detail = sr.text().await.unwrap_or_default();
+                    return Err(anyhow::Error::new(V17AuthExpired(detail)));
+                }
+                if st.is_success() {
+                    let body: serde_json::Value = sr.json().await.unwrap_or_default();
+                    let dup = body
+                        .get("duplicate")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let reason = body.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+                    if dup && reason != "already_submitted" {
+                        println!("Not counted by server ({reason})");
+                        return Ok(false);
+                    }
                     println!("Submitted successfully!");
                     return Ok(true);
                 }
-                println!("Round lost — async finalize HTTP {}", sr.status());
+                let detail = sr.text().await.unwrap_or_default();
+                println!("Round lost — async finalize HTTP {st}: {detail}");
                 return Ok(false);
             }
             bail!("async finalize timed out");
@@ -2236,8 +2257,15 @@ impl V17CoordinatorClient {
             }
         }
 
-        // Use SPK3 on canonical 661,049,233 Crowd-v1.7 model; SPK2 on smaller test models.
-        let use_spk3 = total_core == SPK3_MODEL_PARAMS && (sparse_frac - 0.0625).abs() < 1e-6;
+        // Negotiate SPK3 strictly from `crossCheck.controlCodec == "v17-fp32-1"` (matching
+        // upstream `delta_encode.py`): when the coordinator runs with `USE_SPK3=False` and omits
+        // `controlCodec`, we MUST send SPK2 (`controlCodec` omitted) or the server rejects with
+        // HTTP 400 ("wrong sparse container for this server").
+        let use_spk3 = should_use_spk3(
+            cc.and_then(|c| c.control_codec.as_deref()),
+            total_core,
+            sparse_frac,
+        );
         let use_ef = is_solo_task && !cohort_mode;
         let (base_block, base_count, ef_used) = if use_spk3 {
             let ranges = spk3_control_ranges_from_sizes(&sizes);
@@ -2298,10 +2326,7 @@ impl V17CoordinatorClient {
             PrecisionMode::Bf16 | PrecisionMode::F16 => "bf16".to_owned(),
             PrecisionMode::F32 | PrecisionMode::Auto => "fp32".to_owned(),
         };
-        let control_codec = cc
-            .and_then(|c| c.control_codec.clone())
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| use_spk3.then(|| SPK3_WIRE_TAG.to_owned()));
+        let control_codec = use_spk3.then(|| SPK3_WIRE_TAG.to_owned());
         let delta_schema = if emb_beta < 1.0 {
             "embproj1".to_owned()
         } else {
@@ -2334,6 +2359,12 @@ impl V17CoordinatorClient {
             actual_lr: base_lr_f64,
             actual_warmup_steps: warmup_steps,
             control_codec,
+            ticket_id: md
+                .ticket
+                .as_ref()
+                .and_then(|t| t.get("ticketId"))
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
             async_peer: md.async_peer.clone(),
             paradigm: "backprop".to_owned(),
             delta_schema,
@@ -2381,6 +2412,16 @@ impl V17CoordinatorClient {
         }
 
         // 7. Submit to coordinator
+        println!(
+            "[CODEC] base={} ({} B, ctrl={:?}) engram={} rows ({}) schema={} gzip={:.1} MB",
+            meta.base_codec,
+            meta.base_bytes,
+            meta.control_codec,
+            meta.engram_sparse_count,
+            meta.engram_codec,
+            meta.delta_schema,
+            gzip_payload.len() as f64 / (1024.0 * 1024.0),
+        );
         let accepted = self.submit_delta_gzip(&meta, &gzip_payload).await?;
         if let Some(c) = &self.cfg.control {
             c.record_round_complete(
@@ -2526,6 +2567,19 @@ fn infer_initial_gpu_name(choice: BackendChoice) -> String {
         return name.to_owned();
     }
     format!("{choice:?}")
+}
+
+fn should_use_spk3(
+    requested_control_codec: Option<&str>,
+    total_core: usize,
+    sparse_frac: f32,
+) -> bool {
+    let want = requested_control_codec
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    want == Some(SPK3_WIRE_TAG)
+        && total_core == SPK3_MODEL_PARAMS
+        && (sparse_frac - 0.0625).abs() < 1e-6
 }
 
 fn resolve_round_precision(cohort_mode: bool, target_autocast: Option<&str>) -> PrecisionMode {
@@ -3169,7 +3223,8 @@ mod tests {
         assert_eq!(meta["optimizerSteps"], 2);
         assert_eq!(meta["accum"], 2);
         assert_eq!(meta["deltaCodec"], "sparse");
-        assert_eq!(meta["controlCodec"], "v17-fp32-1");
+        // Tiny test model encodes SPK2 (not canonical 661M SPK3), so controlCodec must be omitted.
+        assert!(meta.get("controlCodec").is_none() || meta["controlCodec"].is_null());
         assert_eq!(meta["deltaSchema"], "embproj1");
         assert_eq!(meta["actualOptimizer"], "adamw_fp32");
         assert_eq!(meta["actualAutocast"], "fp32");
@@ -3351,6 +3406,17 @@ mod tests {
             emb_shared_beta(Some(DEFAULT_EMB_SHARED_AT_MS + 1000.0), Some(1.0)),
             1.0
         );
+    }
+
+    #[test]
+    fn spk3_negotiation_follows_server_control_codec() {
+        assert!(!should_use_spk3(None, SPK3_MODEL_PARAMS, 0.0625));
+        assert!(!should_use_spk3(Some(""), SPK3_MODEL_PARAMS, 0.0625));
+        assert!(!should_use_spk3(Some("   "), SPK3_MODEL_PARAMS, 0.0625));
+        assert!(should_use_spk3(Some("v17-fp32-1"), SPK3_MODEL_PARAMS, 0.0625));
+        assert!(!should_use_spk3(Some("v17-fp32-1"), SPK3_MODEL_PARAMS, 0.03125));
+        assert!(!should_use_spk3(Some("v17-fp32-1"), 1_000_000, 0.0625));
+        assert!(!should_use_spk3(Some("other-codec"), SPK3_MODEL_PARAMS, 0.0625));
     }
 
     #[test]
