@@ -419,4 +419,128 @@ impl HostAdamW {
 
         (grad_norm, t0.elapsed().as_secs_f64() * 1000.0)
     }
+
+    /// Computes the exact FP64 row mean of `embed_tokens.weight` (shape `[rows, cols]`),
+    /// matching upstream `crowdgpt/client/training/projection.py::_wte_row_mean`.
+    pub fn wte_row_mean_f64(&self, rows: usize, cols: usize) -> Option<Vec<f64>> {
+        if rows == 0 || cols == 0 {
+            return None;
+        }
+        let slot = self
+            .slots
+            .get("embed_tokens.weight")
+            .or_else(|| self.slots.get("wte.weight"))?;
+        if slot.master.len() != rows.saturating_mul(cols) {
+            return None;
+        }
+        const CHUNK_ROWS: usize = 1024;
+        let mut sum = slot
+            .master
+            .par_chunks(CHUNK_ROWS * cols)
+            .map(|chunk| {
+                let mut local = vec![0.0_f64; cols];
+                for row in chunk.chunks_exact(cols) {
+                    for (acc, &v) in local.iter_mut().zip(row.iter()) {
+                        *acc += f64::from(v);
+                    }
+                }
+                local
+            })
+            .reduce(
+                || vec![0.0_f64; cols],
+                |mut a, b| {
+                    for (dst, src) in a.iter_mut().zip(b.into_iter()) {
+                        *dst += src;
+                    }
+                    a
+                },
+            );
+        let inv_rows = 1.0 / (rows as f64);
+        for v in &mut sum {
+            *v *= inv_rows;
+        }
+        Some(sum)
+    }
+
+    /// Applies shared-mode embedding step projection (`embShared = beta`, `deltaSchema = "embproj1"`):
+    /// `dW <- dW - (1 - beta) * mean_rows(dW)`, matching `projection.py::_wte_project_step` in FP64.
+    pub fn project_wte_step(&mut self, m0: &[f64], rows: usize, cols: usize, beta: f64) {
+        if beta >= 1.0 || m0.len() != cols || rows == 0 || cols == 0 {
+            return;
+        }
+        let Some(m1) = self.wte_row_mean_f64(rows, cols) else {
+            return;
+        };
+        let scale = 1.0 - beta.clamp(0.0, 1.0);
+        let dm: Vec<f32> = m1
+            .iter()
+            .zip(m0.iter())
+            .map(|(&a, &b)| ((a - b) * scale) as f32)
+            .collect();
+        let key = if self.slots.contains_key("embed_tokens.weight") {
+            "embed_tokens.weight"
+        } else {
+            "wte.weight"
+        };
+        let Some(slot) = self.slots.get_mut(key) else {
+            return;
+        };
+        if slot.master.len() != rows.saturating_mul(cols) {
+            return;
+        }
+        slot.master.par_chunks_mut(cols).for_each(|row| {
+            for (w, &d) in row.iter_mut().zip(dm.iter()) {
+                *w -= d;
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wte_shared_mode_projection_retains_exact_beta_of_row_mean_shift() {
+        let rows = 2048usize;
+        let cols = 32usize;
+        let mut init = vec![0.0_f32; rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                init[r * cols + c] = ((r * 31 + c * 17) % 101) as f32 * 0.01 - 0.5;
+            }
+        }
+        let mut opt = HostAdamW::new(HostAdamWConfig {
+            lr: 1e-3,
+            weight_decay: 0.01,
+            grad_clip_norm: 0.0,
+            ..Default::default()
+        });
+        opt.register("embed_tokens.weight".into(), init.clone());
+        let m0 = opt.wte_row_mean_f64(rows, cols).expect("m0");
+
+        // Constant shared shift + per-row varying gradient
+        let mut grad = vec![0.0_f32; rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                grad[r * cols + c] = 0.25 + if r % 2 == 0 { 0.05 } else { -0.05 } * ((c + 1) as f32);
+            }
+        }
+        opt.accumulate("embed_tokens.weight", &grad);
+        let _ = opt.step(1.0);
+        let m_unproj = opt.wte_row_mean_f64(rows, cols).expect("m_unproj");
+        let beta = 0.1_f64;
+        opt.project_wte_step(&m0, rows, cols, beta);
+        let m_proj = opt.wte_row_mean_f64(rows, cols).expect("m_proj");
+
+        for c in 0..cols {
+            let expected = m0[c] + beta * (m_unproj[c] - m0[c]);
+            assert!(
+                (m_proj[c] - expected).abs() < 1e-6,
+                "col {c}: got {}, expected {}",
+                m_proj[c],
+                expected
+            );
+        }
+    }
 }

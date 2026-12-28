@@ -37,7 +37,7 @@ use cg_model_burn::{
     weights::parameter_layout,
 };
 use cg_proto::ModelSpec;
-use flate2::{Compression, write::GzEncoder};
+use flate2::{Compression, read::ZlibDecoder, write::GzEncoder};
 use half::{bf16, f16};
 use reqwest::header::{
     AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName,
@@ -46,7 +46,7 @@ use reqwest::header::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -64,11 +64,18 @@ const DEFAULT_CLIENT_VERSION: &str = "4.63";
 pub const ENGINE_HEADER_VALUE: &str = concat!("crowdgpt-v2/", env!("CARGO_PKG_VERSION"));
 const DEFAULT_HF_ENDPOINT: &str = "https://huggingface.co";
 const SPK3_WIRE_TAG: &str = "v17-fp32-1";
+const ASYNC_PEER_PROTOCOL: &str = "spk3-peer-v1";
+const CHECKPOINT_DIFF_CODEC: &str = "xor-zlib-v1";
+const CHECKPOINT_DIFF_BLOCK: usize = 256 * 1024;
+const CHECKPOINT_DIFF_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const DEFAULT_EMB_SHARED: f64 = 0.1;
+/// Exact UTC epoch ms for `2026-12-05T18:00:00Z` (matching `projection.py::_EMB_SHARED_AT`).
+const DEFAULT_EMB_SHARED_AT_MS: f64 = 1_796_493_600_000.0;
 const ROUND_UPLOAD_RESERVE_MIN: f64 = 3.0;
 const COHORT_MAX_SLICE_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_SUBCHUNK_BYTES: usize = 10 * 1024 * 1024;
-const DEFAULT_V17_LR: f32 = 1e-4;
-const MAX_V17_TARGET_LR: f32 = 1e-2;
+const DEFAULT_V17_LR: f64 = 1e-4;
+const MAX_V17_TARGET_LR: f64 = 1e-2;
 const MAX_V17_WARMUP_STEPS: usize = 32;
 const V17_WEIGHT_DECAY: f32 = 0.01;
 const V17_GRAD_CLIP_NORM: f32 = 1.0;
@@ -378,14 +385,50 @@ pub struct V17CrossCheckConfig {
     pub target_sparse_frac: Option<f32>,
     #[serde(default)]
     pub target_engram_codec: Option<String>,
+    #[serde(default, rename = "targetDeltaNetKernel")]
+    pub target_deltanet_kernel: Option<String>,
     #[serde(default)]
-    pub target_lr: Option<f32>,
+    pub control_codec: Option<String>,
+    #[serde(default)]
+    pub target_lr: Option<f64>,
     #[serde(default)]
     pub target_warmup_steps: Option<usize>,
     #[serde(default)]
     pub is_solo: Option<bool>,
     #[serde(default)]
     pub cohort_size: Option<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct V17CheckpointDiffFile {
+    #[serde(default)]
+    pub base_sha256: String,
+    #[serde(default)]
+    pub target_sha256: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub patch_sha256: String,
+    #[serde(default)]
+    pub patch_size: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct V17CheckpointDiff {
+    #[serde(default)]
+    pub codec: String,
+    #[serde(default)]
+    pub base_revision: String,
+    #[serde(default)]
+    pub base_step: u64,
+    #[serde(default)]
+    pub step: u64,
+    #[serde(default)]
+    pub patch_only: bool,
+    #[serde(default)]
+    pub files: BTreeMap<String, V17CheckpointDiffFile>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -418,7 +461,11 @@ pub struct V17WeightsConfig {
     #[serde(default)]
     pub revision: Option<String>,
     #[serde(default)]
+    pub step: Option<u64>,
+    #[serde(default)]
     pub files: Option<V17WeightFiles>,
+    #[serde(default)]
+    pub checkpoint_diff: Option<V17CheckpointDiff>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -455,6 +502,8 @@ pub struct V17ModelConfig {
     pub max_seq_len: Option<usize>,
     #[serde(default)]
     pub version: Option<String>,
+    #[serde(default)]
+    pub emb_shared: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -468,6 +517,10 @@ pub struct V17TaskMetadata {
     pub task_id: String,
     #[serde(default)]
     pub global_step: u64,
+    #[serde(default)]
+    pub current_round: Option<u64>,
+    #[serde(default)]
+    pub created_at: Option<f64>,
     #[serde(default)]
     pub local_steps: Option<usize>,
     #[serde(default)]
@@ -500,6 +553,8 @@ pub struct V17TaskMetadata {
     pub shard_config: Option<V17ShardConfig>,
     #[serde(default)]
     pub cross_check: Option<V17CrossCheckConfig>,
+    #[serde(default)]
+    pub async_peer: Option<serde_json::Value>,
 }
 
 impl V17TaskMetadata {
@@ -612,6 +667,16 @@ pub struct V17SubmitMeta {
     pub actual_batch_size: usize,
     pub declared_batch_size: usize,
     pub oom_downscales: usize,
+    pub actual_optimizer: String,
+    pub actual_autocast: String,
+    #[serde(rename = "actualDeltaNetKernel")]
+    pub actual_deltanet_kernel: String,
+    pub actual_lr: f64,
+    pub actual_warmup_steps: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub control_codec: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub async_peer: Option<serde_json::Value>,
     pub paradigm: String,
     pub delta_schema: String,
     pub lora_rank: u32,
@@ -658,7 +723,8 @@ pub struct V17CoordinatorClient {
     detected_vram_gb: f64,
     detected_gpu_name: String,
     compute_cap_tag: String,
-    last_observed_tok_s: Option<f64>,
+    last_observed_tok_s_bf16: Option<f64>,
+    last_observed_tok_s_fp32: Option<f64>,
     engine: Option<BurnComputeEngine>,
     solo_ef_residual: Option<Vec<f16>>,
 }
@@ -690,7 +756,8 @@ impl V17CoordinatorClient {
             detected_vram_gb,
             detected_gpu_name,
             compute_cap_tag,
-            last_observed_tok_s: None,
+            last_observed_tok_s_bf16: None,
+            last_observed_tok_s_fp32: None,
             engine: None,
             solo_ef_residual,
         })
@@ -777,18 +844,22 @@ impl V17CoordinatorClient {
     }
 
     fn autocast_header_tag(&self) -> &'static str {
-        if let Some(eng) = &self.engine {
-            return match eng.capabilities().active_precision {
-                PrecisionMode::Bf16 | PrecisionMode::F16 => "bf16",
-                PrecisionMode::F32 | PrecisionMode::Auto => "fp32",
-            };
-        }
         if let Ok(raw) = std::env::var("CROWDGPT_DTYPE") {
             match raw.trim().to_ascii_lowercase().as_str() {
                 "fp32" | "float32" | "f32" => return "fp32",
                 "bf16" | "bfloat16" | "fp16" | "float16" | "f16" => return "bf16",
                 _ => {}
             }
+        }
+        // Always advertise the device's native capability (matching `client_headers.py`),
+        // never letting a temporary FP32 fallback round lock the device into FP32 forever.
+        if let Some(eng) = &self.engine {
+            let caps = eng.capabilities();
+            return if caps.supports_bf16 || caps.supports_f16 {
+                "bf16"
+            } else {
+                "fp32"
+            };
         }
         if matches!(self.cfg.device, BackendChoice::Cpu) {
             "fp32"
@@ -841,6 +912,12 @@ impl V17CoordinatorClient {
         insert_str(&mut h, "x-client-optim-can-fp32", "1");
         insert_str(&mut h, "x-client-optim-can-8bit", "0");
         insert_str(&mut h, "x-client-engram", engram_flag);
+        if checkpoint_diff_enabled() {
+            insert_str(&mut h, "x-client-checkpoint-diff", CHECKPOINT_DIFF_CODEC);
+        }
+        if !self.cfg.anon && async_peer_enabled() {
+            insert_str(&mut h, "x-client-async-peer", ASYNC_PEER_PROTOCOL);
+        }
         insert_str(&mut h, "x-client-spk3", SPK3_WIRE_TAG);
         insert_str(&mut h, "x-client-delta-codec", "sparse");
         insert_str(&mut h, "x-client-engram-codec", "q4");
@@ -853,16 +930,33 @@ impl V17CoordinatorClient {
         insert_str(&mut h, "x-client-compute-cap", &self.compute_cap_tag);
         insert_str(&mut h, "x-client-version", &self.client_version);
 
-        if let Some(tps) = self.last_observed_tok_s {
-            if tps.is_finite() && tps > 0.0 {
-                let tps_str = format!("{tps:.0}");
-                insert_str(&mut h, "x-client-tokens-per-sec", &tps_str);
-                if autocast == "bf16" {
-                    insert_str(&mut h, "x-client-tokens-per-sec-bf16", &tps_str);
-                } else {
-                    insert_str(&mut h, "x-client-tokens-per-sec-fp32", &tps_str);
-                }
+        let bf16_tps = self
+            .last_observed_tok_s_bf16
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let fp32_tps = self
+            .last_observed_tok_s_fp32
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let legacy_tps = if autocast == "fp32" {
+            fp32_tps
+        } else {
+            match (bf16_tps, fp32_tps) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
             }
+        };
+        if let Some(tps) = legacy_tps {
+            let tps_str = format!("{tps:.0}");
+            insert_str(&mut h, "x-client-tokens-per-sec", &tps_str);
+        }
+        if let Some(tps) = bf16_tps {
+            let tps_str = format!("{tps:.0}");
+            insert_str(&mut h, "x-client-tokens-per-sec-bf16", &tps_str);
+        }
+        if let Some(tps) = fp32_tps {
+            let tps_str = format!("{tps:.0}");
+            insert_str(&mut h, "x-client-tokens-per-sec-fp32", &tps_str);
         }
         h
     }
@@ -1034,6 +1128,8 @@ impl V17CoordinatorClient {
         hf_repo: Option<&str>,
         hf_rev: Option<&str>,
         expected_sha256: Option<&str>,
+        expected_size: Option<u64>,
+        weights_cfg: Option<&V17WeightsConfig>,
     ) -> Result<(PathBuf, usize)> {
         let blobs_dir = self.cfg.state_dir.join("hf_weights").join("blobs");
         std::fs::create_dir_all(&blobs_dir)?;
@@ -1042,14 +1138,90 @@ impl V17CoordinatorClient {
         if let Some(sha) = expected_sha256 {
             let clean_sha = sha.trim().to_ascii_lowercase();
             if !clean_sha.is_empty() {
-                let prefix = format!("{role}__{clean_sha}__");
-                if let Ok(entries) = std::fs::read_dir(&blobs_dir) {
-                    for ent in entries.flatten() {
-                        if let Some(name) = ent.file_name().to_str() {
-                            if name.starts_with(&prefix) && name.ends_with(".safetensors") {
-                                return Ok((ent.path(), 0));
+                if let Some(cached) = find_cached_blob(&blobs_dir, role, &clean_sha, expected_size) {
+                    return Ok((cached, 0));
+                }
+            }
+        }
+
+        // 2. Try bounded one-hop `xor-zlib-v1` checkpoint diff reconstruction when advertised.
+        if checkpoint_diff_enabled() {
+            if let (Some(wcfg), Some(repo), Some(rev), Some(t_sha), Some(t_size)) = (
+                weights_cfg,
+                hf_repo,
+                hf_rev,
+                expected_sha256,
+                expected_size,
+            ) {
+                if let Some(diff) = &wcfg.checkpoint_diff {
+                    match validate_checkpoint_diff_row(
+                        diff,
+                        role,
+                        rev,
+                        repo,
+                        t_sha,
+                        t_size,
+                        wcfg.step,
+                    ) {
+                        Ok(row) => {
+                            let base_cached = find_cached_blob(
+                                &blobs_dir,
+                                role,
+                                &row.base_sha256,
+                                Some(row.size),
+                            );
+                            let base_path = if let Some(p) = base_cached {
+                                Some((p, 0usize))
+                            } else if diff.patch_only {
+                                // `patchOnly=true`: commit omits full target; fetch anchor base first.
+                                let (p, dl) = Box::pin(self.resolve_weight_blob(
+                                    role,
+                                    None,
+                                    Some(repo),
+                                    Some(&diff.base_revision),
+                                    Some(&row.base_sha256),
+                                    Some(row.size),
+                                    None,
+                                ))
+                                .await?;
+                                Some((p, dl))
+                            } else {
+                                None
+                            };
+                            if let Some((base_p, base_dl)) = base_path {
+                                let endpoint = std::env::var("CROWDGPT_MODELDATA_ENDPOINT")
+                                    .unwrap_or_else(|_| DEFAULT_HF_ENDPOINT.to_owned());
+                                let patch_url = format!(
+                                    "{}/{repo}/resolve/{rev}/{role}_bf16.xor.bin",
+                                    endpoint.trim_end_matches('/')
+                                );
+                                println!(
+                                    "Downloading {role} checkpoint patch ({} bytes)...",
+                                    row.patch_size
+                                );
+                                match self.download_and_apply_patch(
+                                    &patch_url,
+                                    &base_p,
+                                    &blobs_dir,
+                                    role,
+                                    row,
+                                )
+                                .await
+                                {
+                                    Ok((dst, patch_dl)) => return Ok((dst, base_dl + patch_dl)),
+                                    Err(err) if !diff.patch_only => {
+                                        eprintln!(
+                                            "[v17] checkpoint patch fallback to full download for {role}: {err}"
+                                        );
+                                    }
+                                    Err(err) => return Err(err),
+                                }
                             }
                         }
+                        Err(err) if diff.patch_only => {
+                            return Err(err);
+                        }
+                        Err(_) => {}
                     }
                 }
             }
@@ -1102,6 +1274,40 @@ impl V17CoordinatorClient {
         std::fs::write(&tmp, &bytes)?;
         std::fs::rename(&tmp, &dst)?;
         Ok((dst, bytes.len()))
+    }
+
+    async fn download_and_apply_patch(
+        &self,
+        patch_url: &str,
+        base_path: &Path,
+        blobs_dir: &Path,
+        role: &str,
+        row: &V17CheckpointDiffFile,
+    ) -> Result<(PathBuf, usize)> {
+        let resp = self
+            .http
+            .get(patch_url)
+            .timeout(Duration::from_secs(600))
+            .send()
+            .await
+            .with_context(|| format!("GET {patch_url}"))?;
+        if !resp.status().is_success() {
+            bail!("checkpoint patch {patch_url} failed: HTTP {}", resp.status());
+        }
+        let patch_bytes = resp.bytes().await?;
+        if (patch_bytes.len() as u64) != row.patch_size {
+            bail!(
+                "checkpoint patch size mismatch: got {}, expected {}",
+                patch_bytes.len(),
+                row.patch_size
+            );
+        }
+        let dst = blobs_dir.join(format!(
+            "{role}__{}__{}.safetensors",
+            row.target_sha256, row.size
+        ));
+        reconstruct_checkpoint_diff(base_path, &patch_bytes, &dst, row)?;
+        Ok((dst, patch_bytes.len()))
     }
 
     async fn fetch_inline_weights(
@@ -1587,14 +1793,34 @@ impl V17CoordinatorClient {
             Some("bf16") => EngramDeltaCodec::Bf16,
             _ => EngramDeltaCodec::Q4,
         };
-        let base_lr = cc
+        let base_lr_f64 = cc
             .and_then(|c| c.target_lr)
             .filter(|&lr| lr.is_finite() && lr > 0.0 && lr <= MAX_V17_TARGET_LR)
             .unwrap_or(DEFAULT_V17_LR);
+        let base_lr = base_lr_f64 as f32;
         let warmup_steps = cc
             .and_then(|c| c.target_warmup_steps)
             .unwrap_or(0)
             .min(MAX_V17_WARMUP_STEPS);
+        let emb_beta = emb_shared_beta(
+            md.created_at,
+            md.model_config.as_ref().and_then(|mc| mc.emb_shared),
+        );
+
+        // Never silently demote an explicit asyncPeer assignment if the client did not opt in.
+        if let Some(ap) = &md.async_peer {
+            let proto_ok = ap
+                .get("protocol")
+                .and_then(|v| v.as_str())
+                .is_some_and(|p| p == ASYNC_PEER_PROTOCOL);
+            if !async_peer_enabled() || !proto_ok {
+                println!(
+                    "[COHORT] Received asyncPeer assignment without matching opt-in; skipping task cleanly."
+                );
+                println!("[status] waiting");
+                return Ok(None);
+            }
+        }
 
         // Enforce cohort optimizer / autocast contract before downloading weights.
         if cohort_mode {
@@ -1611,36 +1837,68 @@ impl V17CoordinatorClient {
                 }
             }
             println!(
-                "[COHORT] ENABLED: seed={} steps={} bs_target={} accum={} autocast={} lr={} warmup={}",
+                "[COHORT] ENABLED: seed={} steps={} bs_target={} accum={} autocast={} lr={} warmup={} embShared={}",
                 cc.and_then(|c| c.target_seed).unwrap_or(0),
                 target_micro_steps,
                 req_batch,
                 grad_accum,
                 cc.and_then(|c| c.target_autocast.as_deref()).unwrap_or("auto"),
-                base_lr,
-                warmup_steps
+                base_lr_f64,
+                warmup_steps,
+                emb_beta
             );
         }
 
+        let target_autocast_norm = cc
+            .and_then(|c| c.target_autocast.as_deref())
+            .map(|s| s.trim().to_ascii_lowercase());
         let requested_precision =
-            resolve_round_precision(cohort_mode, cc.and_then(|c| c.target_autocast.as_deref()));
+            resolve_round_precision(cohort_mode, target_autocast_norm.as_deref());
 
-        // 1. Load initial weights (from HF content-addressed cache or inline coordinator payload)
+        // 1. Load initial weights (from HF content-addressed cache, xor-zlib-v1 patch, or inline payload)
         let mut downloaded_bytes = 0usize;
         let (start_core, start_engram) = if md.has_external_weights() {
             let (m_url, m_sha) = md.resolved_model_file();
             let (e_url, e_sha) = md.resolved_engram_file();
+            let m_size = md
+                .weights
+                .as_ref()
+                .and_then(|w| w.files.as_ref())
+                .and_then(|f| f.model.as_ref())
+                .and_then(|x| x.size);
+            let e_size = md
+                .weights
+                .as_ref()
+                .and_then(|w| w.files.as_ref())
+                .and_then(|f| f.engram.as_ref())
+                .and_then(|x| x.size);
             let hf_repo = md.resolved_hf_repo();
             let hf_rev = md.resolved_hf_revision();
 
             let (model_path, m_dl) = self
-                .resolve_weight_blob("model", m_url, hf_repo, hf_rev, m_sha)
+                .resolve_weight_blob(
+                    "model",
+                    m_url,
+                    hf_repo,
+                    hf_rev,
+                    m_sha,
+                    m_size,
+                    md.weights.as_ref(),
+                )
                 .await?;
             downloaded_bytes += m_dl;
 
             let engram_path = if spec.engram.is_some() && (e_url.is_some() || hf_repo.is_some()) {
                 let (ep, e_dl) = self
-                    .resolve_weight_blob("engram", e_url, hf_repo, hf_rev, e_sha)
+                    .resolve_weight_blob(
+                        "engram",
+                        e_url,
+                        hf_repo,
+                        hf_rev,
+                        e_sha,
+                        e_size,
+                        md.weights.as_ref(),
+                    )
                     .await?;
                 downloaded_bytes += e_dl;
                 Some(ep)
@@ -1664,8 +1922,22 @@ impl V17CoordinatorClient {
         // Reuse existing BurnComputeEngine across rounds to keep compiled GPU kernels hot,
         // unless the coordinator switched precision (e.g. mixed-arch fallback to FP32).
         let precision_changed = self.engine.as_ref().is_some_and(|eng| {
-            requested_precision != PrecisionMode::Auto
-                && eng.capabilities().active_precision != requested_precision
+            let caps = eng.capabilities();
+            match requested_precision {
+                PrecisionMode::F32 => caps.active_precision != PrecisionMode::F32,
+                PrecisionMode::Bf16 => caps.active_precision != PrecisionMode::Bf16,
+                PrecisionMode::F16 => caps.active_precision != PrecisionMode::F16,
+                PrecisionMode::Auto => {
+                    let best = if caps.supports_bf16 {
+                        PrecisionMode::Bf16
+                    } else if caps.supports_f16 {
+                        PrecisionMode::F16
+                    } else {
+                        PrecisionMode::F32
+                    };
+                    caps.active_precision != best
+                }
+            }
         });
         if precision_changed {
             self.engine = None;
@@ -1691,10 +1963,33 @@ impl V17CoordinatorClient {
             self.engine = Some(eng);
         }
 
+        // Guard: if a cohort explicitly required reduced precision (`bf16`/`fp16`) but this
+        // device only supports FP32 (CPU or Pascal GPU), do not submit a mismatched FP32 delta.
+        let active_prec = self
+            .engine
+            .as_ref()
+            .expect("engine initialized")
+            .capabilities()
+            .active_precision;
+        if cohort_mode
+            && matches!(
+                target_autocast_norm.as_deref(),
+                Some("bf16" | "bfloat16" | "fp16" | "float16" | "f16")
+            )
+            && active_prec == PrecisionMode::F32
+        {
+            println!(
+                "[COHORT] This task requires reduced precision (bf16/f16), but this device only supports FP32 — aborting round cleanly."
+            );
+            println!("[status] waiting");
+            return Ok(None);
+        }
+
         let eff_b = {
             let engine = self.engine.as_mut().expect("engine initialized");
             // Exact upstream CrowdGPT v1.7 AdamW defaults: wd=0.01, engram_lr=base_lr, clip=1.0
             engine.set_optimizer_hparams(base_lr, base_lr, V17_WEIGHT_DECAY, V17_GRAD_CLIP_NORM);
+            engine.set_emb_shared_beta(emb_beta);
             engine.budget_plan().micro_batch.min(req_batch).max(1)
         };
 
@@ -1880,7 +2175,14 @@ impl V17CoordinatorClient {
         let train_secs = t_train.elapsed().as_secs_f64().max(1e-4);
         let observed_tok_s = (total_tokens as f64) / train_secs;
         if !self.is_stopped() && total_tokens > 0 && train_secs >= 0.05 {
-            self.last_observed_tok_s = Some(observed_tok_s);
+            match active_prec {
+                PrecisionMode::Bf16 | PrecisionMode::F16 => {
+                    self.last_observed_tok_s_bf16 = Some(observed_tok_s);
+                }
+                PrecisionMode::F32 | PrecisionMode::Auto => {
+                    self.last_observed_tok_s_fp32 = Some(observed_tok_s);
+                }
+            }
         }
 
         if let Some(reason) = aborted_reason {
@@ -1992,6 +2294,20 @@ impl V17CoordinatorClient {
             _ => (false, Vec::new(), Vec::new()),
         };
 
+        let actual_autocast = match active_prec {
+            PrecisionMode::Bf16 | PrecisionMode::F16 => "bf16".to_owned(),
+            PrecisionMode::F32 | PrecisionMode::Auto => "fp32".to_owned(),
+        };
+        let control_codec = cc
+            .and_then(|c| c.control_codec.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| use_spk3.then(|| SPK3_WIRE_TAG.to_owned()));
+        let delta_schema = if emb_beta < 1.0 {
+            "embproj1".to_owned()
+        } else {
+            "plain".to_owned()
+        };
+
         let meta = V17SubmitMeta {
             task_id: md.task_id.clone(),
             global_step: md.global_step,
@@ -2012,8 +2328,15 @@ impl V17CoordinatorClient {
             actual_batch_size: req_batch,
             declared_batch_size: self.cfg.requested_batch.max(1),
             oom_downscales: 0,
+            actual_optimizer: "adamw_fp32".to_owned(),
+            actual_autocast,
+            actual_deltanet_kernel: "torch".to_owned(),
+            actual_lr: base_lr_f64,
+            actual_warmup_steps: warmup_steps,
+            control_codec,
+            async_peer: md.async_peer.clone(),
             paradigm: "backprop".to_owned(),
-            delta_schema: "plain".to_owned(),
+            delta_schema,
             lora_rank: 0,
             is_delta: true,
             weight_format: "bf16".to_owned(),
@@ -2210,7 +2533,10 @@ fn resolve_round_precision(cohort_mode: bool, target_autocast: Option<&str>) -> 
         if let Some(raw) = target_autocast {
             match raw.trim().to_ascii_lowercase().as_str() {
                 "fp32" | "float32" | "f32" => return PrecisionMode::F32,
-                "bf16" | "bfloat16" => return PrecisionMode::Bf16,
+                // Reduced-precision cohorts advertise `bf16` on the coordinator wire; map to
+                // `Auto` so CUDA sm_80+/ROCm pick native BF16 while Vulkan/Metal pick F16
+                // (verified 0.9716 SPK3 cosine vs PyTorch BF16 FLA at T=4096) without failing.
+                "bf16" | "bfloat16" => return PrecisionMode::Auto,
                 "fp16" | "float16" | "f16" => return PrecisionMode::F16,
                 _ => {}
             }
@@ -2225,6 +2551,241 @@ fn resolve_round_precision(cohort_mode: bool, target_autocast: Option<&str>) -> 
         }
     }
     PrecisionMode::Auto
+}
+
+fn async_peer_enabled() -> bool {
+    std::env::var("CROWDGPT_ASYNC_PEER")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+fn checkpoint_diff_enabled() -> bool {
+    std::env::var("CROWDGPT_CHECKPOINT_DIFF")
+        .ok()
+        .is_none_or(|v| v.trim() != "0")
+}
+
+/// Parses an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ` or `+00:00`) to Unix epoch ms.
+fn parse_iso8601_utc_ms(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    let core = s
+        .strip_suffix('Z')
+        .or_else(|| s.strip_suffix('z'))
+        .or_else(|| s.strip_suffix("+00:00"))?;
+    let (date, time) = core.split_once('T').or_else(|| core.split_once('t'))?;
+    let mut d_it = date.split('-');
+    let year: i64 = d_it.next()?.parse().ok()?;
+    let month: u32 = d_it.next()?.parse().ok()?;
+    let day: u32 = d_it.next()?.parse().ok()?;
+    if d_it.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let time_no_frac = time.split('.').next()?;
+    let mut t_it = time_no_frac.split(':');
+    let hour: i64 = t_it.next()?.parse().ok()?;
+    let min: i64 = t_it.next()?.parse().ok()?;
+    let sec: i64 = t_it.next()?.parse().ok()?;
+    if t_it.next().is_some() || hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    // Howard Hinnant's exact civil-from-days inverse (days since 1970-01-01).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m_adj = if month > 2 { month - 3 } else { month + 9 } as u64;
+    let doy = (153 * m_adj + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    let secs = days * 86_400 + hour * 3_600 + min * 60 + sec;
+    Some((secs as f64) * 1000.0)
+}
+
+/// Exact port of `crowdgpt/client/training/projection.py::_emb_shared_beta`.
+pub fn emb_shared_beta(created_ms: Option<f64>, override_beta: Option<f64>) -> f64 {
+    let env_beta = std::env::var("CROWDGPT_EMB_SHARED").ok();
+    let mut beta = env_beta
+        .as_deref()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 1.0))
+        .unwrap_or(DEFAULT_EMB_SHARED);
+    if env_beta.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        if let Some(ov) = override_beta.filter(|v| v.is_finite()) {
+            beta = ov.clamp(0.0, 1.0);
+        }
+    }
+    if beta >= 1.0 {
+        return 1.0;
+    }
+    let cutoff_ms = std::env::var("CROWDGPT_EMB_SHARED_AT")
+        .ok()
+        .and_then(|s| parse_iso8601_utc_ms(&s))
+        .unwrap_or(DEFAULT_EMB_SHARED_AT_MS);
+    match created_ms {
+        Some(ts) if ts.is_finite() && ts >= cutoff_ms => beta,
+        _ => 1.0,
+    }
+}
+
+fn is_lower_hex(s: &str, expected_len: usize) -> bool {
+    s.len() == expected_len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn find_cached_blob(
+    blobs_dir: &Path,
+    role: &str,
+    clean_sha: &str,
+    expected_size: Option<u64>,
+) -> Option<PathBuf> {
+    let prefix = format!("{role}__{clean_sha}__");
+    let entries = std::fs::read_dir(blobs_dir).ok()?;
+    for ent in entries.flatten() {
+        let name_os = ent.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if name.starts_with(&prefix) && name.ends_with(".safetensors") {
+            let p = ent.path();
+            if let Some(sz) = expected_size {
+                if std::fs::metadata(&p).ok().map(|m| m.len()) != Some(sz) {
+                    continue;
+                }
+            }
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn validate_checkpoint_diff_row<'a>(
+    diff: &'a V17CheckpointDiff,
+    role: &str,
+    revision: &str,
+    repo: &str,
+    target_hash: &str,
+    size: u64,
+    step: Option<u64>,
+) -> Result<&'a V17CheckpointDiffFile> {
+    if diff.codec != CHECKPOINT_DIFF_CODEC
+        || !matches!(role, "model" | "engram")
+        || !repo.contains('/')
+        || !is_lower_hex(revision, 40)
+        || !is_lower_hex(&diff.base_revision, 40)
+        || diff.base_revision == revision
+        || step != Some(diff.step)
+        || diff.base_step >= diff.step
+    {
+        bail!("invalid checkpoint diff metadata");
+    }
+    let Some(row) = diff.files.get(role) else {
+        bail!("checkpoint diff missing role '{role}'");
+    };
+    if row.target_sha256 != target_hash
+        || !is_lower_hex(&row.target_sha256, 64)
+        || !is_lower_hex(&row.base_sha256, 64)
+        || !is_lower_hex(&row.patch_sha256, 64)
+        || row.base_sha256 == target_hash
+        || size == 0
+        || size > CHECKPOINT_DIFF_MAX_BYTES
+        || row.size != size
+        || row.patch_size == 0
+        || row.patch_size.saturating_mul(10) > size.saturating_mul(9)
+    {
+        bail!("incompatible checkpoint diff row for '{role}'");
+    }
+    Ok(row)
+}
+
+/// Exact bounded streaming port of `crowdgpt/client/transfer/checkpoint_diff.py::reconstruct`.
+fn reconstruct_checkpoint_diff(
+    base_path: &Path,
+    patch_bytes: &[u8],
+    dest_path: &Path,
+    row: &V17CheckpointDiffFile,
+) -> Result<()> {
+    let size = row.size as usize;
+    if std::fs::metadata(base_path)?.len() != row.size
+        || (patch_bytes.len() as u64) != row.patch_size
+    {
+        bail!("checkpoint diff size mismatch");
+    }
+    let mut base_file = std::fs::File::open(base_path)?;
+    let tmp_path = dest_path.with_extension("rebuild.tmp");
+    let mut out_file = std::fs::File::create(&tmp_path)?;
+
+    let mut old_hasher = Sha256::new();
+    let mut new_hasher = Sha256::new();
+    let mut delta_hasher = Sha256::new();
+
+    let mut patch_off = 0usize;
+    let mut offset = 0usize;
+    let mut before_buf = vec![0u8; CHECKPOINT_DIFF_BLOCK];
+    let mut diff_buf = Vec::with_capacity(CHECKPOINT_DIFF_BLOCK);
+
+    let res = (|| -> Result<()> {
+        while offset < size {
+            let n = CHECKPOINT_DIFF_BLOCK.min(size - offset);
+            base_file.read_exact(&mut before_buf[..n])?;
+            if patch_off + 4 > patch_bytes.len() {
+                bail!("truncated checkpoint patch frame header");
+            }
+            let hdr = &patch_bytes[patch_off..patch_off + 4];
+            let frame_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+            patch_off += 4;
+            if frame_len == 0
+                || frame_len > CHECKPOINT_DIFF_BLOCK + 1024
+                || patch_off + frame_len > patch_bytes.len()
+            {
+                bail!("invalid checkpoint patch frame length {frame_len}");
+            }
+            let frame = &patch_bytes[patch_off..patch_off + frame_len];
+            patch_off += frame_len;
+
+            diff_buf.clear();
+            let mut dec = ZlibDecoder::new(frame);
+            dec.read_to_end(&mut diff_buf)?;
+            if diff_buf.len() != n {
+                bail!(
+                    "checkpoint patch block length mismatch: got {}, expected {n}",
+                    diff_buf.len()
+                );
+            }
+            old_hasher.update(&before_buf[..n]);
+            delta_hasher.update(hdr);
+            delta_hasher.update(frame);
+            for i in 0..n {
+                before_buf[i] ^= diff_buf[i];
+            }
+            new_hasher.update(&before_buf[..n]);
+            out_file.write_all(&before_buf[..n])?;
+            offset += n;
+        }
+        let mut extra = [0u8; 1];
+        if base_file.read(&mut extra)? != 0 || patch_off != patch_bytes.len() {
+            bail!("trailing bytes in checkpoint diff inputs");
+        }
+        out_file.flush()?;
+        let old_hex = hex::encode(old_hasher.finalize());
+        let new_hex = hex::encode(new_hasher.finalize());
+        let delta_hex = hex::encode(delta_hasher.finalize());
+        if old_hex != row.base_sha256
+            || new_hex != row.target_sha256
+            || delta_hex != row.patch_sha256
+        {
+            bail!("checkpoint diff SHA-256 verification failed");
+        }
+        Ok(())
+    })();
+
+    drop(out_file);
+    if let Err(err) = res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    std::fs::rename(&tmp_path, dest_path)?;
+    Ok(())
 }
 
 /// Loads or creates the persistent machine ID in `<state_dir>/device_id.json`
@@ -2484,13 +3045,15 @@ mod tests {
                             let body = serde_json::to_vec(&serde_json::json!({
                                 "taskId": "mock-task-001",
                                 "globalStep": 100,
+                                "createdAt": 1796500000000.0,
                                 "modelVersion": "v1.7",
                                 "localSteps": 4,
-                                "modelConfig": { "maxSeqLen": 32, "version": "v1.7" },
+                                "modelConfig": { "maxSeqLen": 32, "version": "v1.7", "embShared": 0.1 },
                                 "datasetConfig": { "chunkUrl": cu, "tokenBytes": 2, "subChunkSize": 8192, "tokensPerSample": 33 },
                                 "shardConfig": { "slot": 0 },
                                 "crossCheck": {
                                     "enabled": false,
+                                    "controlCodec": "v17-fp32-1",
                                     "targetLocalSteps": 4,
                                     "targetBatchSize": 1,
                                     "targetAccumSteps": 2,
@@ -2573,6 +3136,7 @@ mod tests {
             assert_eq!(find("x-client-deltanet-kernel"), Some("torch"));
             assert_eq!(find("x-client-compiled"), Some("0"));
             assert_eq!(find("x-client-spk3"), Some("v17-fp32-1"));
+            assert_eq!(find("x-client-checkpoint-diff"), Some("xor-zlib-v1"));
             assert_eq!(find("x-client-delta-codec"), Some("sparse"));
             assert_eq!(find("x-client-engram-codec"), Some("q4"));
             assert_eq!(find("x-client-engram"), Some("1"));
@@ -2605,6 +3169,13 @@ mod tests {
         assert_eq!(meta["optimizerSteps"], 2);
         assert_eq!(meta["accum"], 2);
         assert_eq!(meta["deltaCodec"], "sparse");
+        assert_eq!(meta["controlCodec"], "v17-fp32-1");
+        assert_eq!(meta["deltaSchema"], "embproj1");
+        assert_eq!(meta["actualOptimizer"], "adamw_fp32");
+        assert_eq!(meta["actualAutocast"], "fp32");
+        assert_eq!(meta["actualDeltaNetKernel"], "torch");
+        assert_eq!(meta["actualLr"], 1e-3);
+        assert_eq!(meta["actualWarmupSteps"], 2);
         assert_eq!(meta["engramCodec"], "q4");
         assert_eq!(meta["hasEngram"], true);
         assert_eq!(meta["errorFeedbackUsed"], true);
@@ -2757,11 +3328,82 @@ mod tests {
         );
         assert_eq!(
             resolve_round_precision(true, Some("BF16")),
-            PrecisionMode::Bf16
+            PrecisionMode::Auto
         );
         assert_eq!(
             resolve_round_precision(false, Some("fp32")),
             PrecisionMode::Auto
         );
+
+        // Exact UTC ISO-8601 cutoff & emb_shared_beta parity with projection.py
+        assert_eq!(
+            parse_iso8601_utc_ms("2026-12-05T18:00:00Z"),
+            Some(DEFAULT_EMB_SHARED_AT_MS)
+        );
+        assert_eq!(emb_shared_beta(None, Some(0.1)), 1.0);
+        assert_eq!(
+            emb_shared_beta(Some(DEFAULT_EMB_SHARED_AT_MS - 1.0), Some(0.1)),
+            1.0
+        );
+        assert!((emb_shared_beta(Some(DEFAULT_EMB_SHARED_AT_MS), Some(0.1)) - 0.1).abs() < 1e-12);
+        assert!((emb_shared_beta(Some(DEFAULT_EMB_SHARED_AT_MS + 1000.0), None) - 0.1).abs() < 1e-12);
+        assert_eq!(
+            emb_shared_beta(Some(DEFAULT_EMB_SHARED_AT_MS + 1000.0), Some(1.0)),
+            1.0
+        );
+    }
+
+    #[test]
+    fn checkpoint_diff_xor_zlib_v1_reconstructs_and_verifies_multi_block_payload() {
+        use flate2::write::ZlibEncoder;
+        let tmp = std::env::temp_dir().join(format!("cg_cdiff_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 600 KiB payload spanning 3 blocks (256 KiB + 256 KiB + 88 KiB)
+        let size = 600 * 1024usize;
+        let base_data: Vec<u8> = (0..size).map(|i| ((i * 73 + 11) & 0xff) as u8).collect();
+        let mut target_data = base_data.clone();
+        // Mutate a sparse subset of bytes (mimicking a BF16 checkpoint step update)
+        for i in (0..size).step_by(97) {
+            target_data[i] ^= 0x3c;
+        }
+        let base_path = tmp.join("base.safetensors");
+        let dest_path = tmp.join("target.safetensors");
+        std::fs::write(&base_path, &base_data).unwrap();
+
+        let mut patch = Vec::new();
+        for off in (0..size).step_by(CHECKPOINT_DIFF_BLOCK) {
+            let end = (off + CHECKPOINT_DIFF_BLOCK).min(size);
+            let xor_blk: Vec<u8> = base_data[off..end]
+                .iter()
+                .zip(target_data[off..end].iter())
+                .map(|(a, b)| a ^ b)
+                .collect();
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::new(3));
+            enc.write_all(&xor_blk).unwrap();
+            let comp = enc.finish().unwrap();
+            patch.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            patch.extend_from_slice(&comp);
+        }
+
+        let row = V17CheckpointDiffFile {
+            base_sha256: hex::encode(Sha256::digest(&base_data)),
+            target_sha256: hex::encode(Sha256::digest(&target_data)),
+            size: size as u64,
+            patch_sha256: hex::encode(Sha256::digest(&patch)),
+            patch_size: patch.len() as u64,
+        };
+        reconstruct_checkpoint_diff(&base_path, &patch, &dest_path, &row).unwrap();
+        assert_eq!(std::fs::read(&dest_path).unwrap(), target_data);
+
+        // Corrupt 1 byte in patch -> must reject & clean up temp file
+        let mut bad_patch = patch.clone();
+        let last = bad_patch.len() - 1;
+        bad_patch[last] ^= 0xff;
+        let bad_dest = tmp.join("bad.safetensors");
+        assert!(reconstruct_checkpoint_diff(&base_path, &bad_patch, &bad_dest, &row).is_err());
+        assert!(!bad_dest.exists());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -177,6 +177,87 @@ fn fused_adamw_inplace_kernel<EP: Float, EG: Float>(
     }
 }
 
+/// Pass 1 of shared-mode projected `embed_tokens.weight` AdamW (`embShared < 1.0`):
+/// updates `master`, `m`, `v` in-place along coalesced columns and accumulates each 256-row
+/// chunk's exact step delta `dw = w_new - w_old` into `partial_dw[chunk_y, col]` (avoiding
+/// FP32 catastrophic cancellation on 65k-row sums). Buffers: 5 (<= 8). SMEM: 0 B.
+#[cube(launch)]
+fn wte_adamw_row_partial_kernel<EG: Float>(
+    master: &mut Tensor<f32>,
+    m_buf: &mut Tensor<f32>,
+    v_buf: &mut Tensor<f32>,
+    grad: &Tensor<EG>,
+    partial_dw: &mut Tensor<f32>,
+    rows: u32,
+    cols: u32,
+    rows_per_chunk: u32,
+    eff_scale: f32,
+    beta1: f32,
+    one_minus_b1: f32,
+    beta2: f32,
+    one_minus_b2: f32,
+    step_size: f32,
+    inv_sqrt_bc2: f32,
+    eps: f32,
+    decay_mul: f32,
+    #[define(EG)] _dtype: ElemType,
+) {
+    let col = (CUBE_POS_X as usize) * 256usize + (UNIT_POS_X as usize);
+    let cols_u = cols as usize;
+    if col >= cols_u {
+        terminate!();
+    }
+    let chunk_y = CUBE_POS_Y as usize;
+    let r_start = chunk_y * (rows_per_chunk as usize);
+    let rows_u = rows as usize;
+    let r_end = (r_start + (rows_per_chunk as usize)).min(rows_u);
+
+    let mut dw_acc = f32::new(0.0_f32);
+    let mut r = r_start;
+    while r < r_end {
+        let idx = r * cols_u + col;
+        let g = f32::cast_from(grad[idx]) * eff_scale;
+        let m = beta1 * m_buf[idx] + one_minus_b1 * g;
+        let v = beta2 * v_buf[idx] + one_minus_b2 * g * g;
+        m_buf[idx] = m;
+        v_buf[idx] = v;
+        let denom = v.sqrt() * inv_sqrt_bc2 + eps;
+        let w_old = master[idx];
+        let w_new = w_old * decay_mul - step_size * (m / denom);
+        master[idx] = w_new;
+        dw_acc = dw_acc + (w_new - w_old);
+        r += 1usize;
+    }
+    partial_dw[chunk_y * cols_u + col] = dw_acc;
+}
+
+/// Pass 2 of shared-mode projected `embed_tokens.weight` AdamW: subtracts the FP64-reduced
+/// shared-mode shift `dm[col] = (1 - beta) * mean_rows(dw)[col]` from every row of `master`
+/// and writes updated `param_out` in `EP` in one coalesced pass. Buffers: 3 (<= 8). SMEM: 0 B.
+#[cube(launch)]
+fn wte_apply_row_proj_kernel<EP: Float>(
+    master: &mut Tensor<f32>,
+    param_out: &mut Tensor<EP>,
+    dm: &Tensor<f32>,
+    cols: u32,
+    #[define(EP)] _dtype: ElemType,
+) {
+    let block_id = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
+    let base = (block_id * 256usize + (UNIT_POS_X as usize)) * 4usize;
+    let len = master.shape(0);
+    let cols_u = cols as usize;
+    #[unroll]
+    for k in 0..4usize {
+        let idx = base + k;
+        if idx < len {
+            let col = idx % cols_u;
+            let w = master[idx] - dm[col];
+            master[idx] = w;
+            param_out[idx] = EP::cast_from(w);
+        }
+    }
+}
+
 /// Computes `[sum_sq, non_finite_flag]` (`[2]` FP32) for a single GPU gradient tensor.
 fn tensor_norm_sq_gpu(grad: &BurnTensor<1>) -> BurnTensor<1> {
     let len = grad.dims()[0];
@@ -388,6 +469,240 @@ fn fused_adamw_update_tensor(
     (w_new, m_new, v_new, p_new)
 }
 
+/// Runs fused GPU AdamW on `embed_tokens.weight` (`[rows, cols]`) with exact shared-mode
+/// projection (`dW <- dW - (1 - beta) * mean_rows(dW)`), reducing chunk deltas in CPU FP64.
+#[allow(clippy::too_many_arguments)]
+fn fused_adamw_wte_projected(
+    master: BurnTensor<1>,
+    m_buf: BurnTensor<1>,
+    v_buf: BurnTensor<1>,
+    grad: BurnTensor<1>,
+    param_out: BurnTensor<1>,
+    rows: usize,
+    cols: usize,
+    emb_shared_beta: f64,
+    eff_scale: f32,
+    beta1: f32,
+    one_minus_b1: f32,
+    beta2: f32,
+    one_minus_b2: f32,
+    step_size: f32,
+    inv_sqrt_bc2: f32,
+    eps: f32,
+    decay_mul: f32,
+) -> (BurnTensor<1>, BurnTensor<1>, BurnTensor<1>, BurnTensor<1>) {
+    let len = master.dims()[0];
+    let dev = master.device();
+    let p_dt = param_out.dtype();
+    let g_dt = grad.dtype();
+
+    let is_cube = master.clone().try_into_primitive::<Cube>().is_ok()
+        && m_buf.clone().try_into_primitive::<Cube>().is_ok()
+        && v_buf.clone().try_into_primitive::<Cube>().is_ok()
+        && grad.clone().try_into_primitive::<Cube>().is_ok()
+        && param_out.clone().try_into_primitive::<Cube>().is_ok();
+
+    if is_cube {
+        const ROWS_PER_CHUNK: usize = 256;
+        let n_row_chunks = (rows + ROWS_PER_CHUNK - 1) / ROWS_PER_CHUNK;
+        let partial_len = n_row_chunks * cols;
+
+        let master_ft = master.try_into_primitive::<Cube>().unwrap();
+        let m_ft = m_buf.try_into_primitive::<Cube>().unwrap();
+        let v_ft = v_buf.try_into_primitive::<Cube>().unwrap();
+        let g_ft = grad.try_into_primitive::<Cube>().unwrap();
+
+        let client = master_ft.client.clone();
+        let stream = StreamId::current();
+        let (master_ir, m_ir, v_ir, g_ir) = (
+            master_ft.into_ir(),
+            m_ft.into_ir(),
+            v_ft.into_ir(),
+            g_ft.into_ir(),
+        );
+        let out_w_ir =
+            TensorIr::uninit(client.create_empty_handle(), Shape::new([len]), DType::F32);
+        let out_m_ir =
+            TensorIr::uninit(client.create_empty_handle(), Shape::new([len]), DType::F32);
+        let out_v_ir =
+            TensorIr::uninit(client.create_empty_handle(), Shape::new([len]), DType::F32);
+        let out_part_ir =
+            TensorIr::uninit(client.create_empty_handle(), Shape::new([partial_len]), DType::F32);
+        let (ow_id, om_id, ov_id, opart_id) =
+            (out_w_ir.id, out_m_ir.id, out_v_ir.id, out_part_ir.id);
+
+        let op1 = OperationIr::Custom(CustomOpIr::new(
+            "cg_fused_gpu_adamw_wte_p1",
+            &[master_ir.clone(), m_ir.clone(), v_ir.clone(), g_ir.clone()],
+            &[out_w_ir, out_m_ir, out_v_ir, out_part_ir],
+        ));
+        let mut outs1 = client.register(
+            stream,
+            op1,
+            OperationFn(move |handles: &mut CubeHandleContainer| {
+                let mut w_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&master_ir));
+                let mut m_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&m_ir));
+                let mut v_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&v_ir));
+                let g_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&g_ir));
+                let c_client = w_c.client.clone();
+                let c_dev = w_c.device.clone();
+
+                if !w_c.can_mut() {
+                    w_c = w_c.copy();
+                }
+                if !m_c.can_mut() {
+                    m_c = m_c.copy();
+                }
+                if !v_c.can_mut() {
+                    v_c = v_c.copy();
+                }
+                let part_c = empty_device_dtype(
+                    c_client.clone(),
+                    c_dev,
+                    Shape::new([partial_len]),
+                    DType::F32,
+                );
+                let col_blocks = ((cols + 255) / 256).max(1);
+                wte_adamw_row_partial_kernel::launch(
+                    &c_client,
+                    CubeCount::Static(col_blocks as u32, n_row_chunks as u32, 1),
+                    CubeDim::new_1d(256),
+                    w_c.clone().into_tensor_arg(),
+                    m_c.clone().into_tensor_arg(),
+                    v_c.clone().into_tensor_arg(),
+                    g_c.into_tensor_arg(),
+                    part_c.clone().into_tensor_arg(),
+                    rows as u32,
+                    cols as u32,
+                    ROWS_PER_CHUNK as u32,
+                    eff_scale,
+                    beta1,
+                    one_minus_b1,
+                    beta2,
+                    one_minus_b2,
+                    step_size,
+                    inv_sqrt_bc2,
+                    eps,
+                    decay_mul,
+                    dtype_to_storage_type(g_dt),
+                );
+                handles.register_float_tensor::<CubeBackend>(&ow_id, w_c);
+                handles.register_float_tensor::<CubeBackend>(&om_id, m_c);
+                handles.register_float_tensor::<CubeBackend>(&ov_id, v_c);
+                handles.register_float_tensor::<CubeBackend>(&opart_id, part_c);
+                Ok(())
+            }),
+        );
+        let part_t = BurnTensor::<1>::from_primitive::<Cube>(outs1.pop().unwrap());
+        let v_out = BurnTensor::<1>::from_primitive::<Cube>(outs1.pop().unwrap());
+        let m_out = BurnTensor::<1>::from_primitive::<Cube>(outs1.pop().unwrap());
+        let w_mid = BurnTensor::<1>::from_primitive::<Cube>(outs1.pop().unwrap());
+
+        // Reduce chunk sums (`[n_row_chunks, cols]`, ~1.5 MiB) in exact CPU FP64!
+        let part_vec = part_t.into_data().try_into_vec::<f32>().expect("partial_dw f32");
+        let mut col_sum = vec![0.0_f64; cols];
+        for row_chunk in part_vec.chunks_exact(cols) {
+            for (acc, &val) in col_sum.iter_mut().zip(row_chunk.iter()) {
+                *acc += f64::from(val);
+            }
+        }
+        let scale = (1.0 - emb_shared_beta.clamp(0.0, 1.0)) / (rows as f64);
+        let dm_vec: Vec<f32> = col_sum.iter().map(|&s| (s * scale) as f32).collect();
+        let dm_t = BurnTensor::<1>::from_data(dm_vec.as_slice(), &dev);
+
+        let w_ft = w_mid.try_into_primitive::<Cube>().unwrap();
+        let p_ft = param_out.try_into_primitive::<Cube>().unwrap();
+        let dm_ft = dm_t.try_into_primitive::<Cube>().unwrap();
+        let (w_ir2, p_ir2, dm_ir2) = (w_ft.into_ir(), p_ft.into_ir(), dm_ft.into_ir());
+        let out_w2 =
+            TensorIr::uninit(client.create_empty_handle(), Shape::new([len]), DType::F32);
+        let out_p2 =
+            TensorIr::uninit(client.create_empty_handle(), Shape::new([len]), p_dt);
+        let (ow2_id, op2_id) = (out_w2.id, out_p2.id);
+
+        let op2 = OperationIr::Custom(CustomOpIr::new(
+            "cg_fused_gpu_adamw_wte_p2",
+            &[w_ir2.clone(), p_ir2.clone(), dm_ir2.clone()],
+            &[out_w2, out_p2],
+        ));
+        let mut outs2 = client.register(
+            stream,
+            op2,
+            OperationFn(move |handles: &mut CubeHandleContainer| {
+                let mut w_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&w_ir2));
+                let mut p_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&p_ir2));
+                let dm_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&dm_ir2));
+                let c_client = w_c.client.clone();
+                let c_dev = w_c.device.clone();
+
+                if !w_c.can_mut() {
+                    w_c = w_c.copy();
+                }
+                if !p_c.can_mut() {
+                    p_c = empty_device_dtype(c_client.clone(), c_dev, Shape::new([len]), p_dt);
+                }
+                let blocks = ((len + 3) / 4 + 255) / 256;
+                wte_apply_row_proj_kernel::launch(
+                    &c_client,
+                    grid_2d(blocks),
+                    CubeDim::new_1d(256),
+                    w_c.clone().into_tensor_arg(),
+                    p_c.clone().into_tensor_arg(),
+                    dm_c.into_tensor_arg(),
+                    cols as u32,
+                    dtype_to_storage_type(p_dt),
+                );
+                handles.register_float_tensor::<CubeBackend>(&ow2_id, w_c);
+                handles.register_float_tensor::<CubeBackend>(&op2_id, p_c);
+                Ok(())
+            }),
+        );
+        let p_out = BurnTensor::<1>::from_primitive::<Cube>(outs2.pop().unwrap());
+        let w_out = BurnTensor::<1>::from_primitive::<Cube>(outs2.pop().unwrap());
+        return (w_out, m_out, v_out, p_out);
+    }
+
+    // Exact Burn CPU fallback
+    let w_old_vec = master.clone().into_data().try_into_vec::<f32>().expect("w_old f32");
+    let (w_mid, m_new, v_new, _) = fused_adamw_update_tensor(
+        master,
+        m_buf,
+        v_buf,
+        grad,
+        param_out,
+        eff_scale,
+        beta1,
+        one_minus_b1,
+        beta2,
+        one_minus_b2,
+        step_size,
+        inv_sqrt_bc2,
+        eps,
+        decay_mul,
+    );
+    let mut w_vec = w_mid.into_data().try_into_vec::<f32>().expect("w_mid f32");
+    let mut col_sum = vec![0.0_f64; cols];
+    for (rn, ro) in w_vec.chunks_exact(cols).zip(w_old_vec.chunks_exact(cols)) {
+        for ((acc, &a), &b) in col_sum.iter_mut().zip(rn.iter()).zip(ro.iter()) {
+            *acc += f64::from(a) - f64::from(b);
+        }
+    }
+    let scale = (1.0 - emb_shared_beta.clamp(0.0, 1.0)) / (rows as f64);
+    let dm: Vec<f32> = col_sum.iter().map(|&s| (s * scale) as f32).collect();
+    for row in w_vec.chunks_exact_mut(cols) {
+        for (w, &d) in row.iter_mut().zip(dm.iter()) {
+            *w -= d;
+        }
+    }
+    let w_new = BurnTensor::<1>::from_data(w_vec.as_slice(), &dev);
+    let p_new = if p_dt == DType::F32 {
+        w_new.clone()
+    } else {
+        w_new.clone().cast(p_dt)
+    };
+    (w_new, m_new, v_new, p_new)
+}
+
 pub struct GpuParamSlot {
     pub master: Option<BurnTensor<1>>,
     pub m: Option<BurnTensor<1>>,
@@ -490,6 +805,7 @@ impl GpuAdamW {
         gpu_params: &mut BTreeMap<String, BurnTensor<1>>,
         grad_scale: f32,
         precomputed_norm: f64,
+        emb_shared: Option<(usize, usize, f64)>,
     ) {
         self.step_count += 1;
         let t = self.step_count as i32;
@@ -529,22 +845,48 @@ impl GpuAdamW {
                 1.0
             };
 
-            let (w_new, m_new, v_new, p_new) = fused_adamw_update_tensor(
-                master,
-                m,
-                v,
-                g,
-                p,
-                eff_scale,
-                cfg.beta1,
-                one_minus_b1,
-                cfg.beta2,
-                one_minus_b2,
-                step_size,
-                inv_sqrt_bc2,
-                cfg.eps,
-                decay_mul,
-            );
+            let is_wte = name == "embed_tokens.weight" || name == "wte.weight";
+            let (w_new, m_new, v_new, p_new) = match emb_shared {
+                Some((rows, cols, beta))
+                    if is_wte && beta < 1.0 && slot.numel == rows.saturating_mul(cols) =>
+                {
+                    fused_adamw_wte_projected(
+                        master,
+                        m,
+                        v,
+                        g,
+                        p,
+                        rows,
+                        cols,
+                        beta,
+                        eff_scale,
+                        cfg.beta1,
+                        one_minus_b1,
+                        cfg.beta2,
+                        one_minus_b2,
+                        step_size,
+                        inv_sqrt_bc2,
+                        cfg.eps,
+                        decay_mul,
+                    )
+                }
+                _ => fused_adamw_update_tensor(
+                    master,
+                    m,
+                    v,
+                    g,
+                    p,
+                    eff_scale,
+                    cfg.beta1,
+                    one_minus_b1,
+                    cfg.beta2,
+                    one_minus_b2,
+                    step_size,
+                    inv_sqrt_bc2,
+                    cfg.eps,
+                    decay_mul,
+                ),
+            };
             slot.master = Some(w_new);
             slot.m = Some(m_new);
             slot.v = Some(v_new);

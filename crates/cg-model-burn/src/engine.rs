@@ -204,6 +204,9 @@ pub struct BurnComputeEngine {
     /// Dynamic FP16 GradScaler (auto-enabled on FP16 in `new`/`from_hf_checkpoint`/`from_v17_flat_blobs`,
     /// disabled by default in `from_weights` for exact unscaled parity/gradcheck).
     grad_scaler: GradScaler,
+    /// Shared-mode embedding step projection factor (`embShared`, default `1.0` = disabled;
+    /// live Crowd-v1.7 uses `0.1` -> `deltaSchema: "embproj1"`).
+    emb_shared_beta: f64,
 }
 
 struct FfnSaved {
@@ -605,6 +608,7 @@ impl BurnComputeEngine {
             stream_flush_threshold_bytes: 384 * 1024 * 1024,
             step_cache,
             grad_scaler: GradScaler::disabled(),
+            emb_shared_beta: 1.0,
         })
     }
 
@@ -628,6 +632,15 @@ impl BurnComputeEngine {
 
     pub fn set_stream_flush_threshold_bytes(&mut self, bytes: usize) {
         self.stream_flush_threshold_bytes = bytes.max(1);
+    }
+
+    /// Configures shared-mode embedding step projection (`beta < 1.0` enables `embproj1`).
+    pub fn set_emb_shared_beta(&mut self, beta: f64) {
+        self.emb_shared_beta = if beta.is_finite() {
+            beta.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
     }
 
     /// Updates the inner AdamW learning rate (both GPU-resident and HostAdamW optimizers).
@@ -4169,7 +4182,18 @@ impl ComputeEngine for BurnComputeEngine {
 
             // Drop packed views first so every weight tensor in `gpu_params` has refcount == 1!
             self.gpu_params.retain(|k, _| !k.contains(".__packed_"));
-            g_opt.step(&mut self.gpu_grads, &mut self.gpu_params, eff_scale, grad_norm);
+            let emb_proj = if self.emb_shared_beta < 1.0 {
+                Some((self.spec.vocab_size, self.spec.hidden_size, self.emb_shared_beta))
+            } else {
+                None
+            };
+            g_opt.step(
+                &mut self.gpu_grads,
+                &mut self.gpu_params,
+                eff_scale,
+                grad_norm,
+                emb_proj,
+            );
             self.pending_gpu_grad_bytes = 0;
 
             let step = g_opt.step_count;
@@ -4229,7 +4253,21 @@ impl ComputeEngine for BurnComputeEngine {
 
         // 3. Unscale by active GradScaler factor & run parallel FP32 Master + AdamW on CPU
         let eff_scale = grad_scale / self.grad_scaler.scale();
+        let wte_m0 = if self.emb_shared_beta < 1.0 {
+            self.host_optim
+                .wte_row_mean_f64(self.spec.vocab_size, self.spec.hidden_size)
+        } else {
+            None
+        };
         let (grad_norm, host_optim_ms) = self.host_optim.step(eff_scale);
+        if let Some(m0) = wte_m0 {
+            self.host_optim.project_wte_step(
+                &m0,
+                self.spec.vocab_size,
+                self.spec.hidden_size,
+                self.emb_shared_beta,
+            );
+        }
 
         // 4. Sparse Engram AdamW on CPU
         if let Some(tbl) = self.engram_table.as_mut() {
