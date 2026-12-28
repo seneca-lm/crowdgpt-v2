@@ -1,0 +1,77 @@
+name: Build Linux ROCm Release Asset
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref or tag to build (e.g. v0.1.2-v17-optin)"
+        required: true
+        default: "v0.1.2-v17-optin"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux-rocm:
+    name: Build & Smoke-Test (linux-x86_64-rocm Thin-LTO)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@1.95
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-x86_64-rocm
+
+      - name: Cache bundled LLVM toolchain for ROCm backend
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/tracel
+            ~/.local/share/tracel
+          key: tracel-llvm-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            tracel-llvm-${{ runner.os }}-
+
+      - name: Build Thin-LTO release volunteer client & benchmark (rocm)
+        shell: bash
+        env:
+          CUBECL_HIP_SYS_HIP_VERSION_DEFAULT: "60850"
+        run: |
+          RUSTFLAGS="-D warnings" cargo build --release -p cg-client --no-default-features --features rocm
+          RUSTFLAGS="-D warnings" cargo build --release -p cg-bench --no-default-features --features rocm
+
+      - name: Hardware & CPU smoke-check
+        shell: bash
+        run: |
+          ./target/release/crowdgpt-client --check --device cpu
+          ./target/release/crowdgpt-client check --device cpu --dtype f32
+
+      - name: Verify ROCm runtime dlopen portability (no hard HIP/LLVM .so links)
+        shell: bash
+        run: |
+          ldd ./target/release/crowdgpt-client
+          if ldd ./target/release/crowdgpt-client | grep -iE 'amdhip|hipblas|rocblas|llvm'; then
+            echo "ERROR: crowdgpt-client-linux-x86_64-rocm unexpectedly links ROCm/LLVM dynamically!"
+            exit 1
+          fi
+
+      - name: Package release binary & SHA-256
+        shell: bash
+        run: |
+          mkdir -p dist
+          BIN="crowdgpt-client-linux-x86_64-rocm"
+          cp "target/release/crowdgpt-client" "dist/${BIN}"
+          ls -lh "dist/${BIN}"
+          sha256sum "dist/${BIN}" > "dist/${BIN}.sha256"
+          cat "dist/${BIN}.sha256"
+          BENCH_BIN="cg-bench-linux-x86_64-rocm"
+          cp "target/release/cg-bench" "dist/${BENCH_BIN}"
+          ls -lh "dist/${BENCH_BIN}"
+
+      - name: Upload Linux ROCm build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: crowdgpt-v2-linux-x86_64-rocm
+          path: dist/*
