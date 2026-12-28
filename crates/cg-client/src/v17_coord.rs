@@ -56,7 +56,12 @@ use std::time::{Duration, Instant};
 
 const MAX_DIRECT_UPLOAD_BYTES: usize = 95 * 1024 * 1024;
 const DEFAULT_CHUNK_UPLOAD_BYTES: usize = 8 * 1024 * 1024;
-const DEFAULT_CLIENT_VERSION: &str = "4.10.0";
+const DEFAULT_CLIENT_VERSION: &str = "4.63";
+/// Identifies this engine to the CrowdGPT v1.7 coordinator (`X-Client-Engine`).
+/// The coordinator isolates engines by name in `_hw_signature` index 10 so
+/// `crowdgpt-v2` only forms cross-check cohorts with other `crowdgpt-v2` peers
+/// and never mixes with PyTorch, Burn, or `crowdgpt-rs`.
+pub const ENGINE_HEADER_VALUE: &str = concat!("crowdgpt-v2/", env!("CARGO_PKG_VERSION"));
 const DEFAULT_HF_ENDPOINT: &str = "https://huggingface.co";
 const SPK3_WIRE_TAG: &str = "v17-fp32-1";
 const ROUND_UPLOAD_RESERVE_MIN: f64 = 3.0;
@@ -67,6 +72,20 @@ const MAX_V17_TARGET_LR: f32 = 1e-2;
 const MAX_V17_WARMUP_STEPS: usize = 32;
 const V17_WEIGHT_DECAY: f32 = 0.01;
 const V17_GRAD_CLIP_NORM: f32 = 1.0;
+
+/// Returned when the coordinator responds with HTTP 401 (expired/invalid session).
+/// `crowdgpt-client run --v17` translates this to exit code `2` so the parent
+/// CrowdGPT client UI clears the expired token and prompts the user to log in again.
+#[derive(Debug)]
+pub struct V17AuthExpired(pub String);
+
+impl std::fmt::Display for V17AuthExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "coordinator session expired (HTTP 401): {}", self.0)
+    }
+}
+
+impl std::error::Error for V17AuthExpired {}
 
 // ============================================================================
 // Bit-Exact NumPy Legacy RandomState (MT19937 + rk_interval + permutation)
@@ -764,6 +783,13 @@ impl V17CoordinatorClient {
                 PrecisionMode::F32 | PrecisionMode::Auto => "fp32",
             };
         }
+        if let Ok(raw) = std::env::var("CROWDGPT_DTYPE") {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "fp32" | "float32" | "f32" => return "fp32",
+                "bf16" | "bfloat16" | "fp16" | "float16" | "f16" => return "bf16",
+                _ => {}
+            }
+        }
         if matches!(self.cfg.device, BackendChoice::Cpu) {
             "fp32"
         } else {
@@ -802,6 +828,7 @@ impl V17CoordinatorClient {
         let autocast = self.autocast_header_tag();
 
         insert_str(&mut h, "x-client-backend", self.backend_header_tag());
+        insert_str(&mut h, "x-client-engine", ENGINE_HEADER_VALUE);
         insert_str(&mut h, "x-client-batch-size", &bs_str);
         insert_str(&mut h, "x-client-batch-size-declared", &bs_str);
         insert_str(&mut h, "x-client-batch-size-v17", &bs_str);
@@ -819,9 +846,9 @@ impl V17CoordinatorClient {
         insert_str(&mut h, "x-client-engram-codec", "q4");
         insert_str(&mut h, "x-client-target-lr", "1");
         insert_str(&mut h, "x-client-target-warmup", "1");
-        insert_str(&mut h, "x-client-compiled", "1");
-        insert_str(&mut h, "x-client-model-versions", "v1.6,v1.7");
-        insert_str(&mut h, "x-client-deltanet-kernel", "cubecl");
+        insert_str(&mut h, "x-client-compiled", "0");
+        insert_str(&mut h, "x-client-model-versions", "v1.7");
+        insert_str(&mut h, "x-client-deltanet-kernel", "torch");
         insert_str(&mut h, "x-client-device", &self.device_id);
         insert_str(&mut h, "x-client-compute-cap", &self.compute_cap_tag);
         insert_str(&mut h, "x-client-version", &self.client_version);
@@ -854,6 +881,10 @@ impl V17CoordinatorClient {
             .send()
             .await
             .context("GET /fl/round_status")?;
+        if resp.status().as_u16() == 401 {
+            let detail = resp.text().await.unwrap_or_default();
+            return Err(anyhow::Error::new(V17AuthExpired(detail)));
+        }
         if resp.status().as_u16() == 403 || resp.status().as_u16() == 426 {
             let status = resp.status();
             let detail = resp.text().await.unwrap_or_default();
@@ -949,6 +980,10 @@ impl V17CoordinatorClient {
             .context("GET /fl/task?format=bf16&skip_weights=true")?;
 
         let code = resp.status().as_u16();
+        if code == 401 {
+            let detail = resp.text().await.unwrap_or_default();
+            return Err(anyhow::Error::new(V17AuthExpired(detail)));
+        }
         if code == 403 || code == 426 {
             let detail = resp.text().await.unwrap_or_default();
             bail!("coordinator rejected /fl/task (HTTP {code}): {detail}");
@@ -1289,6 +1324,10 @@ impl V17CoordinatorClient {
                 .await
                 .context("POST /fl/submit")?;
             let status = resp.status().as_u16();
+            if status == 401 {
+                let detail = resp.text().await.unwrap_or_default();
+                return Err(anyhow::Error::new(V17AuthExpired(detail)));
+            }
             if status == 200 {
                 let body: serde_json::Value = resp.json().await.unwrap_or_default();
                 let dup = body
@@ -1340,6 +1379,9 @@ impl V17CoordinatorClient {
         if !init_resp.status().is_success() {
             let code = init_resp.status().as_u16();
             let detail = init_resp.text().await.unwrap_or_default();
+            if code == 401 {
+                return Err(anyhow::Error::new(V17AuthExpired(detail)));
+            }
             println!("Round lost — chunked init failed (HTTP {code}): {detail}");
             return Ok(false);
         }
@@ -1554,6 +1596,35 @@ impl V17CoordinatorClient {
             .unwrap_or(0)
             .min(MAX_V17_WARMUP_STEPS);
 
+        // Enforce cohort optimizer / autocast contract before downloading weights.
+        if cohort_mode {
+            if let Some(opt) = cc
+                .and_then(|c| c.target_optimizer.as_deref())
+                .map(|s| s.trim().to_ascii_lowercase())
+            {
+                if matches!(opt.as_str(), "adamw8bit" | "adamw8" | "adamw_8bit" | "8bit") {
+                    println!(
+                        "[COHORT] This task requires AdamW8bit; crowdgpt-v2 runs FP32 AdamW — aborting round cleanly."
+                    );
+                    println!("[status] waiting");
+                    return Ok(None);
+                }
+            }
+            println!(
+                "[COHORT] ENABLED: seed={} steps={} bs_target={} accum={} autocast={} lr={} warmup={}",
+                cc.and_then(|c| c.target_seed).unwrap_or(0),
+                target_micro_steps,
+                req_batch,
+                grad_accum,
+                cc.and_then(|c| c.target_autocast.as_deref()).unwrap_or("auto"),
+                base_lr,
+                warmup_steps
+            );
+        }
+
+        let requested_precision =
+            resolve_round_precision(cohort_mode, cc.and_then(|c| c.target_autocast.as_deref()));
+
         // 1. Load initial weights (from HF content-addressed cache or inline coordinator payload)
         let mut downloaded_bytes = 0usize;
         let (start_core, start_engram) = if md.has_external_weights() {
@@ -1590,7 +1661,15 @@ impl V17CoordinatorClient {
 
         println!("[status] preparing");
         self.ctrl_status("Preparing");
-        // Reuse existing BurnComputeEngine across rounds to keep compiled GPU kernels hot!
+        // Reuse existing BurnComputeEngine across rounds to keep compiled GPU kernels hot,
+        // unless the coordinator switched precision (e.g. mixed-arch fallback to FP32).
+        let precision_changed = self.engine.as_ref().is_some_and(|eng| {
+            requested_precision != PrecisionMode::Auto
+                && eng.capabilities().active_precision != requested_precision
+        });
+        if precision_changed {
+            self.engine = None;
+        }
         if let Some(eng) = self.engine.as_mut() {
             let mut combined = start_core.clone();
             if let Some(eg) = &start_engram {
@@ -1603,7 +1682,7 @@ impl V17CoordinatorClient {
                 start_core.clone(),
                 start_engram.clone(),
                 self.cfg.device,
-                PrecisionMode::Auto,
+                requested_precision,
                 self.cfg.vram_limit_bytes,
                 req_batch,
                 seq_len,
@@ -2046,6 +2125,11 @@ impl V17CoordinatorClient {
                     if self.is_stopped() {
                         break;
                     }
+                    if e.downcast_ref::<V17AuthExpired>().is_some() {
+                        println!("[status] idle");
+                        self.ctrl_status("Idle");
+                        return Err(e);
+                    }
                     consecutive_failures += 1;
                     println!(
                         "Round failed ({consecutive_failures} in a row). Retrying in 5s... ({e})"
@@ -2121,22 +2205,92 @@ fn infer_initial_gpu_name(choice: BackendChoice) -> String {
     format!("{choice:?}")
 }
 
-fn load_or_create_device_id(state_dir: &Path) -> Result<String> {
-    let p = state_dir.join("device_id.txt");
-    if let Ok(s) = std::fs::read_to_string(&p) {
-        let clean = s.trim();
-        if !clean.is_empty() {
-            return Ok(clean.to_owned());
+fn resolve_round_precision(cohort_mode: bool, target_autocast: Option<&str>) -> PrecisionMode {
+    if cohort_mode {
+        if let Some(raw) = target_autocast {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "fp32" | "float32" | "f32" => return PrecisionMode::F32,
+                "bf16" | "bfloat16" => return PrecisionMode::Bf16,
+                "fp16" | "float16" | "f16" => return PrecisionMode::F16,
+                _ => {}
+            }
         }
     }
-    let id = format!(
-        "cgv2-{:016x}",
-        cg_proto::unix_now_secs()
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1)
-    );
-    let _ = std::fs::write(&p, &id);
-    Ok(id)
+    if let Ok(raw) = std::env::var("CROWDGPT_DTYPE") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fp32" | "float32" | "f32" => return PrecisionMode::F32,
+            "bf16" | "bfloat16" => return PrecisionMode::Bf16,
+            "fp16" | "float16" | "f16" => return PrecisionMode::F16,
+            _ => {}
+        }
+    }
+    PrecisionMode::Auto
+}
+
+/// Loads or creates the persistent machine ID in `<state_dir>/device_id.json`
+/// (`{"id": "<16-hex>", "created": <unix_s>}`), matching `crowdgpt/client/core/device_id.py`
+/// and `crowdgpt-rs` so switching engines keeps the same coordinator device identity.
+fn load_or_create_device_id(state_dir: &Path) -> Result<String> {
+    let json_path = state_dir.join("device_id.json");
+    let read_json_id = |p: &Path| -> Option<String> {
+        let raw = std::fs::read_to_string(p).ok()?;
+        let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let id = val.get("id")?.as_str()?.trim();
+        if (8..=32).contains(&id.len()) {
+            Some(id.to_owned())
+        } else {
+            None
+        }
+    };
+    if let Some(id) = read_json_id(&json_path) {
+        return Ok(id);
+    }
+
+    // Legacy fallback: migrate `device_id.txt` if present from earlier standalone runs.
+    let legacy_path = state_dir.join("device_id.txt");
+    let initial_id = std::fs::read_to_string(&legacy_path)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| (8..=32).contains(&s.len()))
+        .unwrap_or_else(|| {
+            let now_ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            let mixed = now_ns
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add((std::process::id() as u64) << 32)
+                ^ 0x9e37_79b9_7f4a_7c15;
+            format!("{mixed:016x}")
+        });
+
+    let created = cg_proto::unix_now_secs() as f64;
+    let payload = serde_json::json!({ "id": initial_id, "created": created }).to_string();
+    for _ in 0..3 {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&json_path)
+        {
+            Ok(mut f) => {
+                let _ = f.write_all(payload.as_bytes());
+                let _ = f.flush();
+                let _ = f.sync_all();
+                return Ok(initial_id);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                for _ in 0..20 {
+                    if let Some(winner) = read_json_id(&json_path) {
+                        return Ok(winner);
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                let _ = std::fs::remove_file(&json_path);
+            }
+            Err(_) => return Ok(initial_id),
+        }
+    }
+    Ok(initial_id)
 }
 
 // ============================================================================
@@ -2414,6 +2568,10 @@ mod tests {
         {
             let hdrs = state.received_task_headers.lock().unwrap();
             let find = |name: &str| hdrs.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+            assert_eq!(find("x-client-engine"), Some(ENGINE_HEADER_VALUE));
+            assert_eq!(find("x-client-model-versions"), Some("v1.7"));
+            assert_eq!(find("x-client-deltanet-kernel"), Some("torch"));
+            assert_eq!(find("x-client-compiled"), Some("0"));
             assert_eq!(find("x-client-spk3"), Some("v17-fp32-1"));
             assert_eq!(find("x-client-delta-codec"), Some("sparse"));
             assert_eq!(find("x-client-engram-codec"), Some("q4"));
@@ -2423,6 +2581,14 @@ mod tests {
             assert_eq!(find("x-client-optim"), Some("adamw32"));
             assert_eq!(find("x-client-backend"), Some("CPU"));
         }
+
+        // Verify device_id.json was created in upstream CrowdGPT format
+        let dev_json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp_state.join("device_id.json")).unwrap(),
+        )
+        .unwrap();
+        let dev_id = dev_json["id"].as_str().expect("device_id.json id");
+        assert!((8..=32).contains(&dev_id.len()));
 
         // Verify Solo-EF residual was persisted atomically to disk
         assert!(solo_ef_path(&tmp_state).exists());
@@ -2570,5 +2736,32 @@ mod tests {
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&tmp_state);
+    }
+
+    #[test]
+    fn device_id_reuses_python_client_json_and_resolves_cohort_precision() {
+        let tmp = std::env::temp_dir().join(format!("cg_devid_interop_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("device_id.json"),
+            r#"{"id":"a1b2c3d4e5f60708","created":1700000000.0}"#,
+        )
+        .unwrap();
+        assert_eq!(load_or_create_device_id(&tmp).unwrap(), "a1b2c3d4e5f60708");
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert_eq!(
+            resolve_round_precision(true, Some("fp32")),
+            PrecisionMode::F32
+        );
+        assert_eq!(
+            resolve_round_precision(true, Some("BF16")),
+            PrecisionMode::Bf16
+        );
+        assert_eq!(
+            resolve_round_precision(false, Some("fp32")),
+            PrecisionMode::Auto
+        );
     }
 }

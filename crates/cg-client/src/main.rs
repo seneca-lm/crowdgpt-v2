@@ -8,7 +8,7 @@ use cg_client::{
         ReleaseArtifact, ReleaseManifest, check_or_apply_update, current_target_triple,
         sign_release_manifest,
     },
-    v17_coord::{V17ClientConfig, V17CoordinatorClient},
+    v17_coord::{V17AuthExpired, V17ClientConfig, V17CoordinatorClient},
     web::spawn_web_dashboard,
 };
 use cg_engine::{BackendChoice, ComputeEngine, PrecisionMode};
@@ -197,6 +197,22 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
+}
+
+fn load_saved_auth_token(state_dir: &std::path::Path, server_url: &str) -> Option<String> {
+    let raw = std::fs::read_to_string(state_dir.join("auth_token.json")).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let saved_server = val.get("server")?.as_str()?.trim().trim_end_matches('/');
+    let want_server = server_url.trim().trim_end_matches('/');
+    if saved_server != want_server {
+        return None;
+    }
+    let tok = val.get("token")?.as_str()?.trim();
+    if tok.is_empty() {
+        None
+    } else {
+        Some(tok.to_owned())
+    }
 }
 
 fn preset_spec(name: &str) -> Result<ModelSpec> {
@@ -560,9 +576,16 @@ async fn async_main() -> Result<()> {
                     "VRAM budget: {resolved_vram_gb:.2} GiB ({})",
                     if vram_auto { "auto-detected" } else { "configured" }
                 );
-                let token = std::env::var("CROWDGPT_TOKEN").ok().filter(|s| !s.is_empty());
                 let resolved_state_dir =
                     state_dir.unwrap_or_else(|| PathBuf::from("./crowdgpt-v17-state"));
+                let token = if anon {
+                    None
+                } else {
+                    std::env::var("CROWDGPT_TOKEN")
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| load_saved_auth_token(&resolved_state_dir, &server))
+                };
 
                 let stop_flag = Arc::new(AtomicBool::new(false));
                 let stop_for_sig = stop_flag.clone();
@@ -650,6 +673,12 @@ async fn async_main() -> Result<()> {
                 sig_task.abort();
                 if let Some(h) = web_handle {
                     h.abort();
+                }
+                if let Err(ref err) = res {
+                    if err.downcast_ref::<V17AuthExpired>().is_some() {
+                        eprintln!("[auth] {err}");
+                        std::process::exit(2);
+                    }
                 }
                 return res;
             }
