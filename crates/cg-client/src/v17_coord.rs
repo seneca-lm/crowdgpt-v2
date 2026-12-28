@@ -473,6 +473,12 @@ pub struct V17WeightsConfig {
 pub struct V17ShardConfig {
     #[serde(default)]
     pub slot: Option<u64>,
+    #[serde(default)]
+    pub shard_id: Option<String>,
+    #[serde(default)]
+    pub total: Option<usize>,
+    #[serde(default)]
+    pub peer_gpus: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -482,6 +488,8 @@ pub struct V17DatasetConfig {
     pub repo_id: Option<String>,
     #[serde(default)]
     pub chunk_idx: Option<usize>,
+    #[serde(default)]
+    pub epoch: Option<u64>,
     #[serde(default, alias = "sliceSize")]
     pub sub_chunk_size: Option<usize>,
     #[serde(default)]
@@ -1049,7 +1057,7 @@ impl V17CoordinatorClient {
                     if let Some(exp) = expected_round {
                         if st.current_round != exp {
                             return HeartbeatVerdict::EndRound(format!(
-                                "The coordinator moved on from round {exp} to round {}.",
+                                "Round {exp} ended before local training finished (coordinator moved on to round {}). Partial progress was not submitted.",
                                 st.current_round
                             ));
                         }
@@ -1547,14 +1555,21 @@ impl V17CoordinatorClient {
                 let reason = body.get("reason").and_then(|v| v.as_str()).unwrap_or("");
                 if dup && reason != "already_submitted" {
                     println!("Not counted by server ({reason})");
+                    emit_task_end(&meta.task_id, "not_counted", reason);
                     return Ok(false);
                 }
                 println!("Submitted successfully!");
+                emit_task_end(&meta.task_id, "submitted", "");
                 return Ok(true);
             }
             if !matches!(status, 413 | 429 | 500 | 502 | 503 | 504 | 524) {
                 let detail = resp.text().await.unwrap_or_default();
                 println!("Round lost — submit failed (HTTP {status}): {detail}");
+                emit_task_end(
+                    &meta.task_id,
+                    "lost",
+                    &format!("HTTP {status}: {detail}"),
+                );
                 return Ok(false);
             }
         }
@@ -1593,6 +1608,7 @@ impl V17CoordinatorClient {
                 return Err(anyhow::Error::new(V17AuthExpired(detail)));
             }
             println!("Round lost — chunked init failed (HTTP {code}): {detail}");
+            emit_task_end(&meta.task_id, "lost", &format!("HTTP {code}: {detail}"));
             return Ok(false);
         }
         let init_json: serde_json::Value = init_resp.json().await?;
@@ -1688,23 +1704,32 @@ impl V17CoordinatorClient {
                     let reason = body.get("reason").and_then(|v| v.as_str()).unwrap_or("");
                     if dup && reason != "already_submitted" {
                         println!("Not counted by server ({reason})");
+                        emit_task_end(&meta.task_id, "not_counted", reason);
                         return Ok(false);
                     }
                     println!("Submitted successfully!");
+                    emit_task_end(&meta.task_id, "submitted", "");
                     return Ok(true);
                 }
                 let detail = sr.text().await.unwrap_or_default();
                 println!("Round lost — async finalize HTTP {st}: {detail}");
+                emit_task_end(&meta.task_id, "lost", &format!("HTTP {st}: {detail}"));
                 return Ok(false);
             }
             bail!("async finalize timed out");
         }
         if fin_status == 200 {
             println!("Submitted successfully!");
+            emit_task_end(&meta.task_id, "submitted", "");
             return Ok(true);
         }
         let detail = fin_resp.text().await.unwrap_or_default();
         println!("Round lost — finalize failed (HTTP {fin_status}): {detail}");
+        emit_task_end(
+            &meta.task_id,
+            "lost",
+            &format!("HTTP {fin_status}: {detail}"),
+        );
         Ok(false)
     }
 
@@ -2034,6 +2059,26 @@ impl V17CoordinatorClient {
         let n_windows = (shard_tokens.len() / tps).max(1);
 
         // 3. Train local micro-steps matching upstream `rounds.py` + `warmup.py` + `guard.py`
+        let task_round = active_round_id.or(md.current_round);
+        let sc = md.shard_config.as_ref();
+        let peers: Option<Vec<String>> = sc.and_then(|s| s.peer_gpus.as_ref()).map(|list| {
+            list.iter()
+                .take(8)
+                .map(|p| p.chars().take(64).collect())
+                .collect()
+        });
+        if let Ok(json) = serde_json::to_string(&serde_json::json!({
+            "taskId": md.task_id,
+            "pool": sc.and_then(|s| s.shard_id.as_deref()),
+            "chunk": ds_cfg.chunk_idx,
+            "steps": target_micro_steps,
+            "round": task_round,
+            "epoch": ds_cfg.epoch,
+            "poolSize": sc.and_then(|s| s.total),
+            "peers": peers,
+        })) {
+            println!("[task] {json}");
+        }
         println!("[status] training");
         if let Some(c) = &self.cfg.control {
             c.begin_round(round_num, md.global_step, target_micro_steps as u32);
@@ -2105,16 +2150,25 @@ impl V17CoordinatorClient {
                 let mut micro_loss_sum = 0.0_f64;
                 let mut micro_chunks = 0usize;
                 let mut micro_tokens = 0usize;
+                let next_step = micro_step + 1;
+                let want_preview = next_step == 1 || next_step % 10 == 0;
+                let mut preview_cards = Vec::new();
 
                 let engine = self.engine.as_mut().expect("engine initialized");
-                for chunk in window_ids.chunks(eff_b) {
+                for (chunk_idx, chunk) in window_ids.chunks(eff_b).enumerate() {
                     let cb = chunk.len();
                     let mut batch_toks = Vec::with_capacity(cb * (seq_len + 1));
                     for &w_idx in chunk {
                         let start_off = w_idx * tps;
                         batch_toks.extend_from_slice(&shard_tokens[start_off..start_off + seq_len + 1]);
                     }
+                    let capture = want_preview && chunk_idx == 0;
+                    engine.set_capture_preview(capture);
                     let rep = engine.forward_backward_microbatch(&batch_toks, cb, seq_len)?;
+                    if capture {
+                        engine.set_capture_preview(false);
+                        preview_cards = engine.take_preview_cards();
+                    }
                     if rep.total_loss.is_finite() {
                         micro_loss_sum += f64::from(rep.total_loss) * (cb as f64);
                     }
@@ -2148,6 +2202,14 @@ impl V17CoordinatorClient {
                     "[train] step {micro_step}/{target_micro_steps} loss={step_loss:.4} tps={} left={left_min:.2}m",
                     live_tps.round() as u64
                 );
+                if !preview_cards.is_empty() {
+                    if let Ok(json) = serde_json::to_string(&serde_json::json!({
+                        "step": micro_step,
+                        "cards": preview_cards,
+                    })) {
+                        println!("[preview] {json}");
+                    }
+                }
                 if let Some(c) = &self.cfg.control {
                     c.record_local_step(micro_step as u32, f64::from(step_loss), live_tps);
                 }
@@ -2422,7 +2484,13 @@ impl V17CoordinatorClient {
             meta.delta_schema,
             gzip_payload.len() as f64 / (1024.0 * 1024.0),
         );
-        let accepted = self.submit_delta_gzip(&meta, &gzip_payload).await?;
+        let accepted = match self.submit_delta_gzip(&meta, &gzip_payload).await {
+            Ok(ok) => ok,
+            Err(err) => {
+                emit_task_end(&meta.task_id, "lost", &err.to_string());
+                return Err(err);
+            }
+        };
         if let Some(c) = &self.cfg.control {
             c.record_round_complete(
                 total_tokens as u64,
@@ -2520,6 +2588,17 @@ impl V17CoordinatorClient {
 // ============================================================================
 // Persistence & Helpers
 // ============================================================================
+
+fn emit_task_end(task_id: &str, result: &str, detail: &str) {
+    let truncated: String = detail.chars().take(160).collect();
+    if let Ok(json) = serde_json::to_string(&serde_json::json!({
+        "taskId": task_id,
+        "result": result,
+        "detail": truncated,
+    })) {
+        println!("[task_end] {json}");
+    }
+}
 
 fn solo_ef_path(state_dir: &Path) -> PathBuf {
     state_dir.join("solo_ef_residual.f16")
@@ -3471,5 +3550,38 @@ mod tests {
         assert!(reconstruct_checkpoint_diff(&base_path, &bad_patch, &bad_dest, &row).is_err());
         assert!(!bad_dest.exists());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn task_metadata_deserializes_dashboard_shard_and_epoch_fields() {
+        let raw = serde_json::json!({
+            "taskId": "task-abc-123",
+            "globalStep": 500,
+            "currentRound": 42,
+            "shardConfig": {
+                "slot": 7,
+                "shardId": "pool_r42_9",
+                "total": 2,
+                "peerGpus": ["NVIDIA GeForce RTX 5080"]
+            },
+            "datasetConfig": {
+                "chunkIdx": 1234,
+                "epoch": 3,
+                "tokensPerSample": 4097
+            }
+        });
+        let md: V17TaskMetadata = serde_json::from_value(raw).expect("parse task metadata");
+        let sc = md.shard_config.as_ref().expect("shardConfig");
+        let dc = md.dataset_config.as_ref().expect("datasetConfig");
+        assert_eq!(md.task_id, "task-abc-123");
+        assert_eq!(md.current_round, Some(42));
+        assert_eq!(sc.shard_id.as_deref(), Some("pool_r42_9"));
+        assert_eq!(sc.total, Some(2));
+        assert_eq!(
+            sc.peer_gpus.as_deref(),
+            Some(&["NVIDIA GeForce RTX 5080".to_owned()][..])
+        );
+        assert_eq!(dc.chunk_idx, Some(1234));
+        assert_eq!(dc.epoch, Some(3));
     }
 }

@@ -43,8 +43,8 @@ use burn::tensor::{
 };
 use cg_engine::{
     BackendChoice, ComputeEngine, EngineCapabilities, GradScaler, HostAdamW, HostAdamWConfig,
-    MicroStepReport, OptimizerStepReport, PackedGradDType, PrecisionMode, VramBudgetPlan,
-    VramBudgetPlanner,
+    MicroStepReport, OptimizerStepReport, PackedGradDType, PrecisionMode, PreviewCard,
+    VramBudgetPlan, VramBudgetPlanner,
 };
 use cg_proto::{BlockSection, ModelSpec, MoeMode};
 use rayon::prelude::*;
@@ -207,6 +207,11 @@ pub struct BurnComputeEngine {
     /// Shared-mode embedding step projection factor (`embShared`, default `1.0` = disabled;
     /// live Crowd-v1.7 uses `0.1` -> `deltaSchema: "embproj1"`).
     emb_shared_beta: f64,
+    /// When true, captures up to 6 next-token prediction preview cards on the next micro-step
+    /// without adding any extra GPU synchronization point.
+    capture_preview: bool,
+    /// Preview cards captured during the most recent micro-step (taken via `take_preview_cards`).
+    last_preview_cards: Vec<PreviewCard>,
 }
 
 struct FfnSaved {
@@ -621,7 +626,69 @@ impl BurnComputeEngine {
             step_cache,
             grad_scaler: GradScaler::disabled(),
             emb_shared_beta: 1.0,
+            capture_preview: false,
+            last_preview_cards: Vec::new(),
         })
+    }
+
+    pub fn set_capture_preview(&mut self, enable: bool) {
+        self.capture_preview = enable;
+        if !enable {
+            self.last_preview_cards.clear();
+        }
+    }
+
+    pub fn take_preview_cards(&mut self) -> Vec<PreviewCard> {
+        std::mem::take(&mut self.last_preview_cards)
+    }
+
+    /// Picks up to 6 `(batch_idx, token_pos)` positions matching upstream `client.py` /
+    /// `crowdgpt_burn` and computes their FP32 logits `[k, vocab]` on GPU without forcing a sync.
+    fn build_preview_logits(
+        &self,
+        hidden_inner: &Tensor<3>,
+        batch: usize,
+        seq_len: usize,
+    ) -> Option<(Vec<(usize, usize)>, Tensor<2>)> {
+        let mut items: Vec<(usize, usize)> = Vec::with_capacity(6);
+        if seq_len > 0 {
+            for b in 0..batch.min(3) {
+                items.push((b, seq_len - 1));
+            }
+            for offset in [24usize, 48, 72] {
+                if let Some(p) = seq_len.checked_sub(offset + 1) {
+                    if p >= 9 {
+                        items.push((0, p));
+                    }
+                }
+            }
+        }
+        items.truncate(6);
+        if items.is_empty() {
+            return None;
+        }
+        let d = self.spec.hidden_size;
+        let v = self.spec.vocab_size;
+        let wte_raw = self.gpu_params[WTE].clone().reshape([v, d]);
+        let w_dt = wte_raw.dtype();
+        let rows: Vec<Tensor<2>> = items
+            .iter()
+            .map(|&(b, p)| {
+                let row = hidden_inner
+                    .clone()
+                    .narrow(0, b, 1)
+                    .narrow(1, p, 1)
+                    .reshape([1, d]);
+                cast_to(row, w_dt)
+            })
+            .collect();
+        let h_rows = if rows.len() == 1 {
+            rows.into_iter().next().unwrap()
+        } else {
+            Tensor::cat(rows, 0)
+        };
+        let logits = h_rows.matmul(wte_raw.transpose());
+        Some((items, cast_to(logits, DType::F32)))
     }
 
     pub fn optimizer_mode_label(&self) -> &'static str {
@@ -3663,6 +3730,12 @@ impl ComputeEngine for BurnComputeEngine {
         }
 
         // 4. Chunked LM-Head + MTP forward/backward (ZERO mid-step GPU sync!)
+        let preview_pending = if self.capture_preview {
+            self.build_preview_logits(&hidden_inner, batch, seq_len)
+        } else {
+            self.last_preview_cards.clear();
+            None
+        };
         let t_bwd = Instant::now();
         let t_h = Instant::now();
         let (scalars_gpu, mut dx, d_emb_mtp) =
@@ -4145,18 +4218,46 @@ impl ComputeEngine for BurnComputeEngine {
             self.flush_gpu_grads_to_host();
         }
 
-        // 5. Single unified end-of-step GPU->CPU Transaction (loss scalars + CPU-Engram gradient)
+        // 5. Single unified end-of-step GPU->CPU Transaction (loss scalars + CPU-Engram gradient + optional preview logits)
         //    Eliminates mid-step pipeline stall completely!
         let t_eg = Instant::now();
-        let (total_loss, next_token_ce, mtp_ce) = if let (Some((h2, h3, _)), Some(deg_gpu), Some(tbl)) =
-            (engram_ctx, d_engram_gpu, self.engram_table.as_mut())
-        {
-            let datas = Transaction::default()
-                .register(scalars_gpu)
-                .register(deg_gpu)
-                .execute();
+        let has_engram = matches!(
+            (&engram_ctx, &d_engram_gpu, &self.engram_table),
+            (Some(_), Some(_), Some(_))
+        );
+        let (total_loss, next_token_ce, mtp_ce) = if has_engram || preview_pending.is_some() {
+            let mut tx = Transaction::default().register(scalars_gpu);
+            if has_engram {
+                if let Some(deg_gpu) = d_engram_gpu.take() {
+                    tx = tx.register(deg_gpu);
+                }
+            }
+            let preview_items = if let Some((items, logits_gpu)) = preview_pending {
+                tx = tx.register(logits_gpu);
+                Some(items)
+            } else {
+                None
+            };
+            let datas = tx.execute();
             let scalars: Vec<f32> = datas[0].try_to_vec::<f32>().unwrap_or_else(|_| vec![0.0; 3]);
-            tbl.scatter_grad_data(&h2, &h3, &datas[1]);
+            let mut next_idx = 1usize;
+            if has_engram {
+                if let (Some((h2, h3, _)), Some(tbl)) = (engram_ctx, self.engram_table.as_mut()) {
+                    tbl.scatter_grad_data(&h2, &h3, &datas[next_idx]);
+                }
+                next_idx += 1;
+            }
+            if let Some(items) = preview_items {
+                let logits_f32: Vec<f32> = datas[next_idx].try_to_vec::<f32>().unwrap_or_default();
+                self.last_preview_cards = decode_preview_cards(
+                    &items,
+                    &logits_f32,
+                    self.spec.vocab_size,
+                    &inputs_flat,
+                    &targets_flat,
+                    seq_len,
+                );
+            }
             (scalars[0], scalars[1], scalars[2])
         } else {
             let scalars = download_f32(scalars_gpu);
@@ -4391,5 +4492,105 @@ impl ComputeEngine for BurnComputeEngine {
             out.insert("engram.table.weight".into(), tbl.weights.clone());
         }
         out
+    }
+}
+
+fn decode_preview_cards(
+    items: &[(usize, usize)],
+    logits_f32: &[f32],
+    vocab_size: usize,
+    inputs_flat: &[i64],
+    targets_flat: &[i64],
+    seq_len: usize,
+) -> Vec<PreviewCard> {
+    if vocab_size == 0 || logits_f32.len() < items.len().saturating_mul(vocab_size) {
+        return Vec::new();
+    }
+    let mut cards = Vec::with_capacity(items.len());
+    for (i, &(b, p)) in items.iter().enumerate() {
+        let row = &logits_f32[i * vocab_size..(i + 1) * vocab_size];
+        let (mut pred, mut top) = (0usize, f32::NEG_INFINITY);
+        for (j, &val) in row.iter().enumerate() {
+            if val.is_finite() && val > top {
+                top = val;
+                pred = j;
+            }
+        }
+        let prob = if top.is_finite() {
+            let sum: f32 = row
+                .iter()
+                .map(|&val| if val.is_finite() { (val - top).exp() } else { 0.0 })
+                .sum();
+            if sum.is_finite() && sum > 0.0 {
+                1.0 / sum
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let start = p.saturating_sub(9);
+        let base = b * seq_len;
+        let context_ids: Vec<u32> = inputs_flat[base + start..=base + p]
+            .iter()
+            .map(|&id| id.clamp(0, i64::from(u32::MAX)) as u32)
+            .collect();
+        let target_id = targets_flat[base + p].clamp(0, i64::from(u32::MAX)) as u32;
+        cards.push(PreviewCard {
+            context_ids,
+            target_id,
+            pred_id: pred as u32,
+            prob,
+        });
+    }
+    cards
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    #[test]
+    fn preview_cards_capture_valid_predictions_on_cpu() {
+        let spec = ModelSpec::tiny_v1_7_oracle();
+        let batch = 2usize;
+        let seq = 96usize;
+        let mut engine = BurnComputeEngine::new(
+            spec.clone(),
+            BackendChoice::Cpu,
+            PrecisionMode::F32,
+            2 * 1024 * 1024 * 1024,
+            batch,
+            seq,
+            42,
+        )
+        .expect("init tiny CPU engine");
+        let vocab = spec.vocab_size as i64;
+        let tokens: Vec<i64> = (0..(batch * (seq + 1)))
+            .map(|i| ((i * 17 + 3) as i64) % vocab)
+            .collect();
+
+        engine.set_capture_preview(true);
+        let rep = engine
+            .forward_backward_microbatch(&tokens, batch, seq)
+            .expect("fwd+bwd with preview");
+        assert!(rep.total_loss.is_finite());
+        let cards = engine.take_preview_cards();
+        // batch=2 gives (0,79),(1,79) plus offsets 24,48,72 -> 5 cards (all p >= 9)
+        assert_eq!(cards.len(), 5);
+        for c in &cards {
+            assert_eq!(c.context_ids.len(), 10);
+            assert!((c.pred_id as usize) < spec.vocab_size);
+            assert!((c.target_id as usize) < spec.vocab_size);
+            assert!(c.prob.is_finite() && c.prob > 0.0 && c.prob <= 1.0);
+        }
+        // Second take is empty; disabling capture produces no cards.
+        assert!(engine.take_preview_cards().is_empty());
+        engine.set_capture_preview(false);
+        engine.zero_grads();
+        engine
+            .forward_backward_microbatch(&tokens, batch, seq)
+            .expect("fwd+bwd without preview");
+        assert!(engine.take_preview_cards().is_empty());
     }
 }

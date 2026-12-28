@@ -1114,12 +1114,25 @@ fn fused_adamw_8bit_update_tensor(
 
     // Exact CPU reference fallback (matches GPU dynamic-exponent quantization bit-for-bit)
     let dev = master.device();
+    let mv_orig_dtype = mv_packed.dtype();
     let mut w_vec = master.into_data().try_into_vec::<f32>().expect("w f32");
-    let mut mv_vec = mv_packed
-        .into_data()
-        .convert::<u32>()
-        .try_into_vec::<u32>()
-        .expect("mv u32");
+    let mv_data = mv_packed.into_data();
+    let mut mv_vec: Vec<u32> = match mv_data.dtype() {
+        DType::U32 => mv_data.try_into_vec::<u32>().expect("mv u32"),
+        DType::I32 => mv_data
+            .try_into_vec::<i32>()
+            .expect("mv i32")
+            .into_iter()
+            .map(|x| x as u32)
+            .collect(),
+        _ => mv_data
+            .convert::<i64>()
+            .try_into_vec::<i64>()
+            .expect("mv i64")
+            .into_iter()
+            .map(|x| x as u32)
+            .collect(),
+    };
     let mut sc_vec = scales.into_data().try_into_vec::<f32>().expect("scales f32");
     let g_vec = if g_dt == DType::F32 {
         grad.into_data().try_into_vec::<f32>().expect("g f32")
@@ -1186,11 +1199,18 @@ fn fused_adamw_8bit_update_tensor(
     }
 
     let w_new = BurnTensor::<1>::from_data(w_vec.as_slice(), &dev);
-    let mv_new = BurnTensor::<1, Int>::from_data(
-        burn::tensor::TensorData::new(mv_vec, [packed_len]),
-        &dev,
-    )
-    .cast(DType::U32);
+    let mv_new = if mv_orig_dtype == DType::U32 {
+        BurnTensor::<1, Int>::from_data(
+            burn::tensor::TensorData::new(mv_vec, [packed_len]),
+            (&dev, DType::U32),
+        )
+    } else {
+        let mv_i32: Vec<i32> = mv_vec.into_iter().map(|x| x as i32).collect();
+        BurnTensor::<1, Int>::from_data(
+            burn::tensor::TensorData::new(mv_i32, [packed_len]),
+            (&dev, DType::I32),
+        )
+    };
     let sc_new = BurnTensor::<1>::from_data(sc_vec.as_slice(), &dev);
     let p_new = if p_dt == DType::F32 {
         w_new.clone()
@@ -1660,11 +1680,13 @@ impl GpuAdamW {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burn::tensor::Device;
+    use crate::backend::open_device;
+    use cg_engine::{BackendChoice, PrecisionMode};
 
     #[test]
     fn blockwise_8bit_adamw_matches_fp32_host_adamw_across_steps_and_wte_projection() {
-        let dev = Device::default();
+        let (dev, _) =
+            open_device(BackendChoice::Cpu, PrecisionMode::F32, None).expect("cpu device");
         let cfg = HostAdamWConfig {
             lr: 4e-4,
             weight_decay: 0.01,

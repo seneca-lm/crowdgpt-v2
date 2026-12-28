@@ -5,6 +5,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewCard {
+    pub context_ids: Vec<u32>,
+    pub target_id: u32,
+    pub pred_id: u32,
+    pub prob: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MicroStepReport {
     pub total_loss: f32,
     pub next_token_ce: f32,
