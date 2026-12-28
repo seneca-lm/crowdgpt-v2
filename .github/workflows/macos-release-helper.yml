@@ -1,0 +1,61 @@
+name: Build macOS aarch64 Release Asset
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref or tag to build (e.g. v0.1.1-v17-optin)"
+        required: true
+        default: "v0.1.1-v17-optin"
+      runner_os:
+        description: "macOS arm64 GitHub runner label"
+        required: true
+        default: "macos-14"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-macos-aarch64:
+    name: Build & Smoke-Test (macos-aarch64 on ${{ inputs.runner_os }})
+    runs-on: ${{ inputs.runner_os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@1.95
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-aarch64
+
+      - name: Build release volunteer client (metal)
+        shell: bash
+        run: |
+          RUSTFLAGS="-D warnings" cargo build --release -p cg-client --no-default-features --features metal
+
+      - name: Hardware & CPU smoke-check
+        shell: bash
+        run: |
+          ./target/release/crowdgpt-client --check --device cpu
+          ./target/release/crowdgpt-client check --device cpu --dtype f32
+
+      - name: Probe Apple Silicon Metal (best-effort on macOS runner)
+        shell: bash
+        run: |
+          ./target/release/crowdgpt-client --check --device metal || echo "Metal device unavailable in virtualized CI runner (compile + CPU smoke OK)"
+
+      - name: Package release binary & SHA-256
+        shell: bash
+        run: |
+          mkdir -p dist
+          BIN="crowdgpt-client-macos-aarch64"
+          cp "target/release/crowdgpt-client" "dist/${BIN}"
+          ls -lh "dist/${BIN}"
+          shasum -a 256 "dist/${BIN}" > "dist/${BIN}.sha256"
+          cat "dist/${BIN}.sha256"
+
+      - name: Upload macOS build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: crowdgpt-v2-macos-aarch64
+          path: dist/*
