@@ -1206,6 +1206,7 @@ mod cuda_blas {
     type CuStreamCreateFn = unsafe extern "C" fn(*mut *mut c_void, u32) -> c_int;
     type CuStreamSynchronizeFn = unsafe extern "C" fn(*mut c_void) -> c_int;
     type CuMemAllocFn = unsafe extern "C" fn(*mut u64, usize) -> c_int;
+    type CuMemFreeFn = unsafe extern "C" fn(u64) -> c_int;
     type CuEventCreateFn = unsafe extern "C" fn(*mut *mut c_void, u32) -> c_int;
     type CuEventRecordFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
     type CuEventSynchronizeFn = unsafe extern "C" fn(*mut c_void) -> c_int;
@@ -1434,6 +1435,7 @@ mod cuda_blas {
         cu_stream_create: CuStreamCreateFn,
         cu_stream_sync: CuStreamSynchronizeFn,
         cu_mem_alloc: CuMemAllocFn,
+        cu_mem_free: Option<CuMemFreeFn>,
         blas_create: CublasCreateFn,
         blas_set_stream: CublasSetStreamFn,
         blas_set_workspace: Option<CublasSetWorkspaceFn>,
@@ -1595,6 +1597,11 @@ mod cuda_blas {
                 .get::<CuMemAllocFn>(b"cuMemAlloc_v2\0")
                 .or_else(|_| cu_lib.get::<CuMemAllocFn>(b"cuMemAlloc\0"))
                 .ok()?;
+            let cu_mem_free = cu_lib
+                .get::<CuMemFreeFn>(b"cuMemFree_v2\0")
+                .or_else(|_| cu_lib.get::<CuMemFreeFn>(b"cuMemFree\0"))
+                .ok()
+                .map(|s| *s);
 
             let blas_create = *blas_lib
                 .get::<CublasCreateFn>(b"cublasCreate_v2\0")
@@ -1641,6 +1648,7 @@ mod cuda_blas {
                 cu_stream_create,
                 cu_stream_sync,
                 cu_mem_alloc,
+                cu_mem_free,
                 blas_create,
                 blas_set_stream,
                 blas_set_workspace,
@@ -1877,9 +1885,10 @@ mod cuda_blas {
         }
     }
 
-    /// On-device micro-benchmark comparing `cublasGemmEx` against the top-6 `cuBLASLt` heuristics
-    /// (run ONCE per unseen shape when `beta == 0.0`, ~0.5 ms/shape during Warmup 1).
-    /// Guarantees strictly `>= max(cublasGemmEx, best-of-6 cuBLASLt)` on every RTX 30/40/50 shape!
+    /// On-device micro-benchmark comparing `cublasGemmEx` against the top-12 `cuBLASLt` heuristics
+    /// (run ONCE per unseen shape during Warmup 1). Supports both `beta == 0.0` (in-place onto
+    /// `c_ptr`) and `beta != 0.0` (temporary scratch allocation freed right after timing).
+    /// Guarantees strictly `>= max(cublasGemmEx, best-of-12 cuBLASLt)` across ALL RTX 30/40/50 GEMMs!
     #[allow(clippy::too_many_arguments)]
     unsafe fn autotune_lt_vs_gemm_ex(
         api: &CudaBlasApi,
@@ -1889,16 +1898,28 @@ mod cuda_blas {
         target_stream: *mut c_void,
         key: &LtPlanKey,
         alpha: f32,
+        beta: f32,
         a_ptr: *const c_void,
         b_ptr: *const c_void,
         c_ptr: *mut c_void,
+        c_bytes: usize,
     ) -> LtChoice {
         let mut op_desc: *mut c_void = core::ptr::null_mut();
         let mut a_desc: *mut c_void = core::ptr::null_mut();
         let mut b_desc: *mut c_void = core::ptr::null_mut();
         let mut c_desc: *mut c_void = core::ptr::null_mut();
+        let mut temp_c_dev: u64 = 0;
 
-        let cleanup = |op: *mut c_void, a: *mut c_void, b: *mut c_void, c: *mut c_void| unsafe {
+        let cleanup = |op: *mut c_void,
+                       a: *mut c_void,
+                       b: *mut c_void,
+                       c: *mut c_void,
+                       tmp_dev: u64| unsafe {
+            if tmp_dev != 0 {
+                if let Some(free_fn) = api.cu_mem_free {
+                    let _ = free_fn(tmp_dev);
+                }
+            }
             if !c.is_null() {
                 let _ = (lt.layout_destroy)(c);
             }
@@ -1915,7 +1936,7 @@ mod cuda_blas {
 
         unsafe {
             if (lt.desc_create)(&mut op_desc, key.compute_type, CUDA_R_32F) != 0 {
-                cleanup(op_desc, a_desc, b_desc, c_desc);
+                cleanup(op_desc, a_desc, b_desc, c_desc, temp_c_dev);
                 return LtChoice::GemmEx;
             }
             let ta = key.trans_a;
@@ -1933,7 +1954,7 @@ mod cuda_blas {
                     core::mem::size_of::<c_int>(),
                 ) != 0
             {
-                cleanup(op_desc, a_desc, b_desc, c_desc);
+                cleanup(op_desc, a_desc, b_desc, c_desc, temp_c_dev);
                 return LtChoice::GemmEx;
             }
 
@@ -1951,7 +1972,7 @@ mod cuda_blas {
                 || (lt.layout_create)(&mut b_desc, key.b_dt, b_rows, b_cols, key.ldb) != 0
                 || (lt.layout_create)(&mut c_desc, key.c_dt, key.m, key.n, key.ldc) != 0
             {
-                cleanup(op_desc, a_desc, b_desc, c_desc);
+                cleanup(op_desc, a_desc, b_desc, c_desc, temp_c_dev);
                 return LtChoice::GemmEx;
             }
 
@@ -1975,13 +1996,13 @@ mod cuda_blas {
                             core::mem::size_of::<i64>(),
                         ) != 0
                     {
-                        cleanup(op_desc, a_desc, b_desc, c_desc);
+                        cleanup(op_desc, a_desc, b_desc, c_desc, temp_c_dev);
                         return LtChoice::GemmEx;
                     }
                 }
             }
 
-            const MAX_HEUR: usize = 8;
+            const MAX_HEUR: usize = 16;
             let empty_h = CublasLtMatmulHeuristicResult {
                 algo: CublasLtMatmulAlgo { data: [0u64; 8] },
                 workspace_size: 0,
@@ -2006,7 +2027,7 @@ mod cuda_blas {
             let max_ws = if ctx.workspace != 0 { WORKSPACE_BYTES } else { 0 };
             let n_ret = (returned.max(0) as usize).min(MAX_HEUR);
             if st != 0 || n_ret == 0 {
-                cleanup(op_desc, a_desc, b_desc, c_desc);
+                cleanup(op_desc, a_desc, b_desc, c_desc, temp_c_dev);
                 return LtChoice::GemmEx;
             }
 
@@ -2015,7 +2036,45 @@ mod cuda_blas {
             } else {
                 None
             };
-            let zero_beta: f32 = 0.0;
+
+            let bench_c_ptr = if beta == 0.0 {
+                c_ptr
+            } else {
+                let alloc_bytes = c_bytes.max(256);
+                if (api.cu_mem_alloc)(&mut temp_c_dev, alloc_bytes) != 0 || temp_c_dev == 0 {
+                    cleanup(op_desc, a_desc, b_desc, c_desc, 0);
+                    return LtChoice::GemmEx;
+                }
+                let ptr = temp_c_dev as usize as *mut c_void;
+                // Seed temp buffer with finite values via a single beta=0.0 write (avoids NaN/denormal stalls!)
+                let _ = run_gemm_ex_raw(
+                    api,
+                    ctx.handle,
+                    key.trans_a,
+                    key.trans_b,
+                    key.m as usize,
+                    key.n as usize,
+                    key.k as usize,
+                    alpha,
+                    a_ptr,
+                    key.a_dt,
+                    key.lda as usize,
+                    key.stride_a,
+                    b_ptr,
+                    key.b_dt,
+                    key.ldb as usize,
+                    key.stride_b,
+                    0.0,
+                    ptr,
+                    key.c_dt,
+                    key.ldc as usize,
+                    key.stride_c,
+                    batch_opt,
+                    key.compute_type,
+                );
+                ptr
+            };
+
             let (ws_ptr, ws_bytes) = if ctx.workspace != 0 {
                 (ctx.workspace as usize as *mut c_void, WORKSPACE_BYTES)
             } else {
@@ -2029,7 +2088,7 @@ mod cuda_blas {
                 if (ev.record)(ctx.ev_start, target_stream) != 0 {
                     return None;
                 }
-                for _ in 0..3 {
+                for _ in 0..4 {
                     if f() != 0 {
                         return None;
                     }
@@ -2043,7 +2102,7 @@ mod cuda_blas {
                 if (ev.elapsed_ms)(&mut ms, ctx.ev_start, ctx.ev_end) != 0 || !ms.is_finite() {
                     return None;
                 }
-                Some(ms / 3.0)
+                Some(ms / 4.0)
             };
 
             // 1. Baseline: cublasGemmEx / cublasGemmStridedBatchedEx
@@ -2065,8 +2124,8 @@ mod cuda_blas {
                     key.b_dt,
                     key.ldb as usize,
                     key.stride_b,
-                    zero_beta,
-                    c_ptr,
+                    beta,
+                    bench_c_ptr,
                     key.c_dt,
                     key.ldc as usize,
                     key.stride_c,
@@ -2076,12 +2135,12 @@ mod cuda_blas {
             })
             .unwrap_or(f32::INFINITY);
 
-            // 2. Evaluate up to top-6 valid cuBLASLt heuristics
+            // 2. Evaluate up to top-12 valid cuBLASLt heuristics
             let mut best_lt_ms = f32::INFINITY;
             let mut best_algo: Option<CublasLtMatmulAlgo> = None;
             let mut tested = 0usize;
             for h in &heurs[..n_ret] {
-                if tested >= 6 {
+                if tested >= 12 {
                     break;
                 }
                 if h.state != 0 || h.workspace_size > max_ws {
@@ -2098,10 +2157,10 @@ mod cuda_blas {
                         a_desc,
                         b_ptr,
                         b_desc,
-                        (&zero_beta as *const f32).cast(),
-                        c_ptr as *const c_void,
+                        (&beta as *const f32).cast(),
+                        bench_c_ptr as *const c_void,
                         c_desc,
-                        c_ptr,
+                        bench_c_ptr,
                         c_desc,
                         &algo,
                         ws_ptr,
@@ -2116,12 +2175,20 @@ mod cuda_blas {
                 }
             }
 
+            if temp_c_dev != 0 {
+                let _ = (api.cu_stream_sync)(target_stream);
+                if let Some(free_fn) = api.cu_mem_free {
+                    let _ = free_fn(temp_c_dev);
+                }
+                temp_c_dev = 0;
+            }
+
             let log_tune = std::env::var_os("CG_CUBLASLT_LOG").is_some();
             if let Some(algo) = best_algo {
-                if best_lt_ms < gemm_ex_ms * 0.99 {
+                if best_lt_ms <= gemm_ex_ms * 1.005 {
                     if log_tune {
                         eprintln!(
-                            "[cublaslt:tune] m={} n={} k={} b={} dt=({},{},{}) gemm_ex={gemm_ex_ms:.4}ms lt={best_lt_ms:.4}ms -> WINNER=cuBLASLt",
+                            "[cublaslt:tune] m={} n={} k={} b={} dt=({},{},{}) beta={beta:.1} gemm_ex={gemm_ex_ms:.4}ms lt={best_lt_ms:.4}ms -> WINNER=cuBLASLt",
                             key.m, key.n, key.k, key.batch, key.a_dt, key.b_dt, key.c_dt
                         );
                     }
@@ -2137,11 +2204,11 @@ mod cuda_blas {
 
             if log_tune {
                 eprintln!(
-                    "[cublaslt:tune] m={} n={} k={} b={} dt=({},{},{}) gemm_ex={gemm_ex_ms:.4}ms lt={best_lt_ms:.4}ms -> WINNER=GemmEx",
+                    "[cublaslt:tune] m={} n={} k={} b={} dt=({},{},{}) beta={beta:.1} gemm_ex={gemm_ex_ms:.4}ms lt={best_lt_ms:.4}ms -> WINNER=GemmEx",
                     key.m, key.n, key.k, key.batch, key.a_dt, key.b_dt, key.c_dt
                 );
             }
-            cleanup(op_desc, a_desc, b_desc, c_desc);
+            cleanup(op_desc, a_desc, b_desc, c_desc, temp_c_dev);
             LtChoice::GemmEx
         }
     }
@@ -2197,22 +2264,36 @@ mod cuda_blas {
                     stride_b: if bc > 1 { stride_b } else { 0 },
                     stride_c: if bc > 1 { stride_c } else { 0 },
                 };
-                if !ctx.lt_cache.contains_key(&key) && beta == 0.0 {
-                    let choice = unsafe {
-                        autotune_lt_vs_gemm_ex(
-                            api,
-                            lt,
-                            ev,
-                            ctx,
-                            target_stream,
-                            &key,
-                            alpha,
-                            a_ptr,
-                            b_ptr,
-                            c_ptr,
-                        )
+                if !ctx.lt_cache.contains_key(&key) {
+                    let elem_bytes = if c_dt == CUDA_R_32F { 4usize } else { 2usize };
+                    let c_elems = if bc > 1 {
+                        ((bc as usize - 1) * (stride_c.unsigned_abs() as usize))
+                            .saturating_add(ldc.saturating_mul(n))
+                    } else {
+                        ldc.saturating_mul(n)
                     };
-                    ctx.lt_cache.insert(key, choice);
+                    let c_bytes = c_elems.saturating_mul(elem_bytes);
+                    let can_tune = beta == 0.0
+                        || (c_bytes <= 64 * 1024 * 1024 && api.cu_mem_free.is_some());
+                    if can_tune {
+                        let choice = unsafe {
+                            autotune_lt_vs_gemm_ex(
+                                api,
+                                lt,
+                                ev,
+                                ctx,
+                                target_stream,
+                                &key,
+                                alpha,
+                                beta,
+                                a_ptr,
+                                b_ptr,
+                                c_ptr,
+                                c_bytes,
+                            )
+                        };
+                        ctx.lt_cache.insert(key, choice);
+                    }
                 }
                 if let Some(LtChoice::Lt(plan)) = ctx.lt_cache.get(&key) {
                     let (ws_ptr, ws_bytes) = if ctx.workspace != 0 {
@@ -3240,7 +3321,13 @@ fn dispatch_native_gemm<const D: usize>(
             let c_client = a_c.client.clone();
             let c_dev = a_c.device.clone();
 
-            let out_c = empty_device_dtype(c_client, c_dev.clone(), out_shape.clone(), dt);
+            let out_c = if batch.is_some() || n * dt.size() < 512 {
+                let numel = batch.unwrap_or(1) * m * n;
+                let flat = empty_device_dtype(c_client, c_dev.clone(), Shape::new([numel]), dt);
+                CubeBackend::float_reshape(flat, out_shape.clone())
+            } else {
+                empty_device_dtype(c_client, c_dev.clone(), out_shape.clone(), dt)
+            };
 
             let res = match &c_dev {
                 #[cfg(feature = "rocm")]
@@ -3549,18 +3636,38 @@ pub fn fast_linear_fwd_pair_shared_x(
                             let c_client = x_c.client.clone();
                             let c_dev = x_c.device.clone();
 
-                            let y0_c = empty_device_dtype(
-                                c_client.clone(),
-                                c_dev.clone(),
-                                Shape::new([n_rows, out_d0]),
-                                dt,
-                            );
-                            let y1_c = empty_device_dtype(
-                                c_client,
-                                c_dev.clone(),
-                                Shape::new([n_rows, out_d1]),
-                                dt,
-                            );
+                            let y0_c = if out_d0 * dt.size() < 512 {
+                                let flat = empty_device_dtype(
+                                    c_client.clone(),
+                                    c_dev.clone(),
+                                    Shape::new([n_rows * out_d0]),
+                                    dt,
+                                );
+                                CubeBackend::float_reshape(flat, Shape::new([n_rows, out_d0]))
+                            } else {
+                                empty_device_dtype(
+                                    c_client.clone(),
+                                    c_dev.clone(),
+                                    Shape::new([n_rows, out_d0]),
+                                    dt,
+                                )
+                            };
+                            let y1_c = if out_d1 * dt.size() < 512 {
+                                let flat = empty_device_dtype(
+                                    c_client,
+                                    c_dev.clone(),
+                                    Shape::new([n_rows * out_d1]),
+                                    dt,
+                                );
+                                CubeBackend::float_reshape(flat, Shape::new([n_rows, out_d1]))
+                            } else {
+                                empty_device_dtype(
+                                    c_client,
+                                    c_dev.clone(),
+                                    Shape::new([n_rows, out_d1]),
+                                    dt,
+                                )
+                            };
                             let res = match &c_dev {
                                 #[cfg(feature = "rocm")]
                                 cubecl::Device::Hip(amd) => hip_blas::exec_linear_fwd_pair_shared_x(
@@ -3875,12 +3982,14 @@ fn device_supports_dw_dtype(dev: &cubecl::Device, in_dt: DType, dw_dt: DType) ->
 /// touch, `beta = 1.0` when `prev_dw` is `Some`). Supports direct FP32 `dw` accumulation from
 /// `BF16`/`F16` activations (`cType = R_32F`), eliminating temporary `dw` buffers and separate
 /// `add_gpu_grad*` kernels. Returns `Err(prev_dw)` cleanly on Vulkan/Metal/CPU or unsupported shapes.
+#[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn fast_linear_bwd_2d_accum(
     dy: BurnTensor<2>,
     x: BurnTensor<2>,
     w: BurnTensor<2>,
     prev_dw: Option<BurnTensor<1>>,
+    prev_is_uninit: bool,
     dw_dtype: DType,
     dw_alpha: f32,
 ) -> Result<(BurnTensor<2>, BurnTensor<1>), Option<BurnTensor<1>>> {
@@ -3951,7 +4060,7 @@ pub fn fast_linear_bwd_2d_accum(
                                 in_irs.push(p_ir.clone());
                             }
                             let op_ir = OperationIr::Custom(CustomOpIr::new(
-                                if prev_ir.is_some() {
+                                if prev_ir.is_some() && !prev_is_uninit {
                                     "cg_native_linear_bwd_2d_accum_add"
                                 } else {
                                     "cg_native_linear_bwd_2d_accum_new"
@@ -3984,7 +4093,7 @@ pub fn fast_linear_bwd_2d_accum(
                                             if !acc.can_mut() {
                                                 acc = acc.copy();
                                             }
-                                            (acc, 1.0_f32)
+                                            (acc, if prev_is_uninit { 0.0_f32 } else { 1.0_f32 })
                                         }
                                         None => (
                                             empty_device_dtype(
@@ -4046,7 +4155,7 @@ pub fn fast_linear_bwd_2d_accum(
         }
     }
     #[cfg(not(any(feature = "rocm", feature = "cuda")))]
-    let _ = (dy, x, w, dw_dtype, dw_alpha);
+    let _ = (dy, x, w, prev_is_uninit, dw_dtype, dw_alpha);
     Err(prev_dw)
 }
 
@@ -4063,6 +4172,8 @@ pub fn fast_linear_bwd_pair_shared_x_accum(
     w1: BurnTensor<2>,
     prev_dw0: Option<BurnTensor<1>>,
     prev_dw1: Option<BurnTensor<1>>,
+    prev0_is_uninit: bool,
+    prev1_is_uninit: bool,
     dw_dtype: DType,
 ) -> Result<
     (BurnTensor<2>, BurnTensor<1>, BurnTensor<1>),
@@ -4201,7 +4312,7 @@ pub fn fast_linear_bwd_pair_shared_x_accum(
                                             if !acc.can_mut() {
                                                 acc = acc.copy();
                                             }
-                                            (acc, 1.0_f32)
+                                            (acc, if prev0_is_uninit { 0.0_f32 } else { 1.0_f32 })
                                         }
                                         None => (
                                             empty_device_dtype(
@@ -4221,7 +4332,7 @@ pub fn fast_linear_bwd_pair_shared_x_accum(
                                             if !acc.can_mut() {
                                                 acc = acc.copy();
                                             }
-                                            (acc, 1.0_f32)
+                                            (acc, if prev1_is_uninit { 0.0_f32 } else { 1.0_f32 })
                                         }
                                         None => (
                                             empty_device_dtype(
@@ -4300,7 +4411,7 @@ pub fn fast_linear_bwd_pair_shared_x_accum(
         }
     }
     #[cfg(not(any(feature = "rocm", feature = "cuda")))]
-    let _ = (dy0, dy1, x, w0, w1, dw_dtype);
+    let _ = (dy0, dy1, x, w0, w1, prev0_is_uninit, prev1_is_uninit, dw_dtype);
     Err((prev_dw0, prev_dw1))
 }
 

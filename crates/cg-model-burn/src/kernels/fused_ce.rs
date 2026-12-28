@@ -570,6 +570,7 @@ pub fn fused_chunk_ce_fwd_bwd_accum(
     compute_dtype: DType,
     kernel_scale: f32,
     prev_wte_grad: Option<BurnTensor<1>>,
+    prev_is_uninit: bool,
     dw_dtype: DType,
     dw_alpha: f32,
 ) -> (
@@ -599,6 +600,7 @@ pub fn fused_chunk_ce_fwd_bwd_accum(
         h_c.clone(),
         w_c.clone(),
         prev_wte_grad,
+        prev_is_uninit,
         dw_dtype,
         dw_alpha,
     ) {

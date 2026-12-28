@@ -135,63 +135,96 @@ impl DeltaNetMasks {
     }
 }
 
-pub fn upload_f32_1d(values: &[f32], device: &Device, dtype: DType) -> Tensor<1> {
+/// Converts one or more FP32 slices into a packed `TensorData` in `dtype` via Rayon with ZERO
+/// single-threaded zero-fill overhead (`MaybeUninit` write of every byte).
+pub fn pack_f32_slices_to_tensor_data(slices: &[&[f32]], dtype: DType) -> TensorData {
     const PAR_CHUNK: usize = 65_536;
+    let total_elems: usize = slices.iter().map(|s| s.len()).sum();
     match dtype {
         DType::F32 => {
-            Tensor::<1>::from_data(TensorData::new(values.to_vec(), [values.len()]), device)
-        }
-        DType::F16 => {
-            let mut bytes = vec![0u8; values.len() * 2];
-            if values.len() >= PAR_CHUNK * 2 {
-                bytes
-                    .par_chunks_mut(PAR_CHUNK * 2)
-                    .zip(values.par_chunks(PAR_CHUNK))
-                    .for_each(|(dst_c, src_c)| {
-                        for (dst, &v) in dst_c.chunks_exact_mut(2).zip(src_c.iter()) {
-                            dst.copy_from_slice(&f16::from_f32(v).to_le_bytes());
-                        }
-                    });
-            } else {
-                for (dst, &v) in bytes.chunks_exact_mut(2).zip(values.iter()) {
-                    dst.copy_from_slice(&f16::from_f32(v).to_le_bytes());
-                }
+            if slices.len() == 1 {
+                return TensorData::new(slices[0].to_vec(), [total_elems]);
             }
-            let t = Tensor::<1>::from_data(
-                TensorData::from_bytes_vec(bytes, [values.len()], DType::F16),
-                (device, DType::F16),
-            );
+            let mut buf: Vec<f32> = Vec::with_capacity(total_elems);
+            for &s in slices {
+                buf.extend_from_slice(s);
+            }
+            TensorData::new(buf, [total_elems])
+        }
+        DType::F16 | DType::BF16 => {
+            let n_bytes = total_elems * 2;
+            let mut bytes: Vec<u8> = Vec::with_capacity(n_bytes);
+            let is_bf16 = dtype == DType::BF16;
+            {
+                let spare = &mut bytes.spare_capacity_mut()[..n_bytes];
+                let mut rest = spare;
+                for &src in slices {
+                    let (dst, tail) = rest.split_at_mut(src.len() * 2);
+                    rest = tail;
+                    if src.len() >= PAR_CHUNK * 2 {
+                        dst.par_chunks_mut(PAR_CHUNK * 2)
+                            .zip(src.par_chunks(PAR_CHUNK))
+                            .for_each(|(dc, sc)| {
+                                for (d, &v) in dc.chunks_exact_mut(2).zip(sc.iter()) {
+                                    let b = if is_bf16 {
+                                        bf16::from_f32(v).to_le_bytes()
+                                    } else {
+                                        f16::from_f32(v).to_le_bytes()
+                                    };
+                                    d[0].write(b[0]);
+                                    d[1].write(b[1]);
+                                }
+                            });
+                    } else {
+                        for (d, &v) in dst.chunks_exact_mut(2).zip(src.iter()) {
+                            let b = if is_bf16 {
+                                bf16::from_f32(v).to_le_bytes()
+                            } else {
+                                f16::from_f32(v).to_le_bytes()
+                            };
+                            d[0].write(b[0]);
+                            d[1].write(b[1]);
+                        }
+                    }
+                }
+                debug_assert!(rest.is_empty());
+            }
+            // SAFETY: Every byte in `0..n_bytes` was initialized above.
+            unsafe {
+                bytes.set_len(n_bytes);
+            }
+            TensorData::from_bytes_vec(bytes, [total_elems], dtype)
+        }
+        _ => {
+            let mut buf: Vec<f32> = Vec::with_capacity(total_elems);
+            for &s in slices {
+                buf.extend_from_slice(s);
+            }
+            TensorData::new(buf, [total_elems])
+        }
+    }
+}
+
+pub fn upload_tensor_data_1d(td: TensorData, device: &Device, dtype: DType) -> Tensor<1> {
+    match dtype {
+        DType::F32 => Tensor::<1>::from_data(td, device),
+        DType::F16 => {
+            let t = Tensor::<1>::from_data(td, (device, DType::F16));
             debug_assert_eq!(t.dtype(), DType::F16);
             t
         }
         DType::BF16 => {
-            let mut bytes = vec![0u8; values.len() * 2];
-            if values.len() >= PAR_CHUNK * 2 {
-                bytes
-                    .par_chunks_mut(PAR_CHUNK * 2)
-                    .zip(values.par_chunks(PAR_CHUNK))
-                    .for_each(|(dst_c, src_c)| {
-                        for (dst, &v) in dst_c.chunks_exact_mut(2).zip(src_c.iter()) {
-                            dst.copy_from_slice(&bf16::from_f32(v).to_le_bytes());
-                        }
-                    });
-            } else {
-                for (dst, &v) in bytes.chunks_exact_mut(2).zip(values.iter()) {
-                    dst.copy_from_slice(&bf16::from_f32(v).to_le_bytes());
-                }
-            }
-            let t = Tensor::<1>::from_data(
-                TensorData::from_bytes_vec(bytes, [values.len()], DType::BF16),
-                (device, DType::BF16),
-            );
+            let t = Tensor::<1>::from_data(td, (device, DType::BF16));
             debug_assert_eq!(t.dtype(), DType::BF16);
             t
         }
-        other => {
-            let t = Tensor::<1>::from_data(TensorData::new(values.to_vec(), [values.len()]), device);
-            t.cast(other)
-        }
+        other => Tensor::<1>::from_data(td, device).cast(other),
     }
+}
+
+pub fn upload_f32_1d(values: &[f32], device: &Device, dtype: DType) -> Tensor<1> {
+    let td = pack_f32_slices_to_tensor_data(&[values], dtype);
+    upload_tensor_data_1d(td, device, dtype)
 }
 
 pub fn download_f32<const D: usize>(tensor: Tensor<D>) -> Vec<f32> {
