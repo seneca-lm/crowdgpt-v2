@@ -252,7 +252,8 @@ elif (( VRAM_MIB >= 11000 )); then
 else
   MAIN_B=1; MAIN_T=512; PEAK_B=2; PEAK_T=512
 fi
-STEPS=$( (( QUICK == 1 )) && echo 3 || echo 5 )
+STEPS=$( (( QUICK == 1 )) && echo 4 || echo 10 )
+WARMUP=$( (( QUICK == 1 )) && echo 2 || echo 3 )
 DUR=$( (( QUICK == 1 )) && echo 6 || echo 10 )
 
 PHASES=()
@@ -420,7 +421,7 @@ for idx in "${!PHASES[@]}"; do
       ;;
     cuda_auto)
       if [[ -n "$BENCH_CUDA" ]]; then
-        run_phase_cmd 1 env CROWDGPT_ATTN=auto "$BENCH_CUDA" bench --preset "$PRESET" --device cuda:0 --dtype auto --batch "$MAIN_B" --seq-len "$MAIN_T" --steps "$STEPS" --warmup 2
+        run_phase_cmd 1 env CROWDGPT_ATTN=auto "$BENCH_CUDA" bench --preset "$PRESET" --device cuda:0 --dtype auto --batch "$MAIN_B" --seq-len "$MAIN_T" --steps "$STEPS" --warmup "$WARMUP"
       else
         run_phase_cmd 1 env CROWDGPT_ATTN=auto "$CLIENT_CUDA" bench --preset "$PRESET" --device cuda --dtype auto --batch "$MAIN_B" --seq-len "$MAIN_T" --duration-secs "$DUR"
       fi
@@ -436,7 +437,7 @@ for idx in "${!PHASES[@]}"; do
       ;;
     cuda_cubecl)
       if [[ -n "$BENCH_CUDA" ]]; then
-        run_phase_cmd 1 env CROWDGPT_ATTN=cubecl "$BENCH_CUDA" bench --preset "$PRESET" --device cuda:0 --dtype auto --batch "$MAIN_B" --seq-len "$MAIN_T" --steps "$STEPS" --warmup 1
+        run_phase_cmd 1 env CROWDGPT_ATTN=cubecl "$BENCH_CUDA" bench --preset "$PRESET" --device cuda:0 --dtype auto --batch "$MAIN_B" --seq-len "$MAIN_T" --steps "$STEPS" --warmup "$WARMUP"
       else
         run_phase_cmd 1 env CROWDGPT_ATTN=cubecl "$CLIENT_CUDA" bench --preset "$PRESET" --device cuda --dtype auto --batch "$MAIN_B" --seq-len "$MAIN_T" --duration-secs "$DUR"
       fi
@@ -450,7 +451,7 @@ for idx in "${!PHASES[@]}"; do
       fi
       ;;
     cuda_peak)
-      run_phase_cmd 1 env CROWDGPT_ATTN=auto "$BENCH_CUDA" bench --preset "$PRESET" --device cuda:0 --dtype auto --batch "$PEAK_B" --seq-len "$PEAK_T" --steps 5 --warmup 2 --include-optim
+      run_phase_cmd 1 env CROWDGPT_ATTN=auto "$BENCH_CUDA" bench --preset "$PRESET" --device cuda:0 --dtype auto --batch "$PEAK_B" --seq-len "$PEAK_T" --steps "$STEPS" --warmup "$WARMUP" --include-optim
       if (( LAST_RC == 0 )); then
         tps="$(json_field "$LAST_OUT" "d.get('tok_s')" || true)"
         opt_ms="$(json_field "$LAST_OUT" "round(((d.get('warm_optimizer_step') or d.get('optimizer_step') or {}).get('host_optim_ms', 0) or 0) + ((d.get('warm_optimizer_step') or d.get('optimizer_step') or {}).get('weight_sync_ms', 0) or 0), 1)" || echo "0")"
@@ -463,7 +464,7 @@ for idx in "${!PHASES[@]}"; do
       fi
       ;;
     cuda_peak_4k)
-      run_phase_cmd 1 env CROWDGPT_ATTN=auto "$BENCH_CUDA" bench --preset "$PRESET" --device cuda:0 --dtype auto --batch 8 --seq-len 512 --steps 5 --warmup 2
+      run_phase_cmd 1 env CROWDGPT_ATTN=auto "$BENCH_CUDA" bench --preset "$PRESET" --device cuda:0 --dtype auto --batch 8 --seq-len 512 --steps "$STEPS" --warmup "$WARMUP"
       if (( LAST_RC == 0 )); then
         tps="$(json_field "$LAST_OUT" "d.get('tok_s')" || true)"
         SUM_CUDA_PEAK_4K="$tps"

@@ -278,7 +278,8 @@ if ($Preset -eq "tiny") {
 } else {
     $MainBatch = 1; $MainSeq = 512; $PeakBatch = 2; $PeakSeq = 512
 }
-$BenchSteps = if ($Quick) { 3 } else { 5 }
+$BenchSteps = if ($Quick) { 4 } else { 10 }
+$BenchWarmup = if ($Quick) { 2 } else { 3 }
 $BenchDur   = if ($Quick) { 6 } else { 10 }
 
 $Plan = New-Object System.Collections.Generic.List[hashtable]
@@ -501,7 +502,7 @@ foreach ($step in $Plan) {
         }
         "cuda_auto" {
             if ($null -ne $BenchCuda) {
-                $r = Invoke-TrackedProcess -ExePath $BenchCuda -Arguments @("bench", "--preset", $Preset, "--device", "cuda:0", "--dtype", "auto", "--batch", "$MainBatch", "--seq-len", "$MainSeq", "--steps", "$BenchSteps", "--warmup", "2") -ExtraEnv @{ "CROWDGPT_ATTN" = "auto" } -SampleNvidiaVram
+                $r = Invoke-TrackedProcess -ExePath $BenchCuda -Arguments @("bench", "--preset", $Preset, "--device", "cuda:0", "--dtype", "auto", "--batch", "$MainBatch", "--seq-len", "$MainSeq", "--steps", "$BenchSteps", "--warmup", "$BenchWarmup") -ExtraEnv @{ "CROWDGPT_ATTN" = "auto" } -SampleNvidiaVram
             } else {
                 $r = Invoke-TrackedProcess -ExePath $ClientCuda -Arguments @("bench", "--preset", $Preset, "--device", "cuda", "--dtype", "auto", "--batch", "$MainBatch", "--seq-len", "$MainSeq", "--duration-secs", "$BenchDur") -ExtraEnv @{ "CROWDGPT_ATTN" = "auto" } -SampleNvidiaVram
             }
@@ -528,7 +529,7 @@ foreach ($step in $Plan) {
         }
         "cuda_cubecl" {
             if ($null -ne $BenchCuda) {
-                $r = Invoke-TrackedProcess -ExePath $BenchCuda -Arguments @("bench", "--preset", $Preset, "--device", "cuda:0", "--dtype", "auto", "--batch", "$MainBatch", "--seq-len", "$MainSeq", "--steps", "$BenchSteps", "--warmup", "1") -ExtraEnv @{ "CROWDGPT_ATTN" = "cubecl" } -SampleNvidiaVram
+                $r = Invoke-TrackedProcess -ExePath $BenchCuda -Arguments @("bench", "--preset", $Preset, "--device", "cuda:0", "--dtype", "auto", "--batch", "$MainBatch", "--seq-len", "$MainSeq", "--steps", "$BenchSteps", "--warmup", "$BenchWarmup") -ExtraEnv @{ "CROWDGPT_ATTN" = "cubecl" } -SampleNvidiaVram
             } else {
                 $r = Invoke-TrackedProcess -ExePath $ClientCuda -Arguments @("bench", "--preset", $Preset, "--device", "cuda", "--dtype", "auto", "--batch", "$MainBatch", "--seq-len", "$MainSeq", "--duration-secs", "$BenchDur") -ExtraEnv @{ "CROWDGPT_ATTN" = "cubecl" } -SampleNvidiaVram
             }
@@ -557,7 +558,7 @@ foreach ($step in $Plan) {
             }
         }
         "cuda_peak" {
-            $r = Invoke-TrackedProcess -ExePath $BenchCuda -Arguments @("bench", "--preset", $Preset, "--device", "cuda:0", "--dtype", "auto", "--batch", "$PeakBatch", "--seq-len", "$PeakSeq", "--steps", "5", "--warmup", "2", "--include-optim") -ExtraEnv @{ "CROWDGPT_ATTN" = "auto" } -SampleNvidiaVram
+            $r = Invoke-TrackedProcess -ExePath $BenchCuda -Arguments @("bench", "--preset", $Preset, "--device", "cuda:0", "--dtype", "auto", "--batch", "$PeakBatch", "--seq-len", "$PeakSeq", "--steps", "$BenchSteps", "--warmup", "$BenchWarmup", "--include-optim") -ExtraEnv @{ "CROWDGPT_ATTN" = "auto" } -SampleNvidiaVram
             Add-Report $r.Stderr
             Add-Report $r.Stdout
             if ($r.ExitCode -eq 0) {
@@ -589,7 +590,7 @@ foreach ($step in $Plan) {
             }
         }
         "cuda_peak_4k" {
-            $r = Invoke-TrackedProcess -ExePath $BenchCuda -Arguments @("bench", "--preset", $Preset, "--device", "cuda:0", "--dtype", "auto", "--batch", "8", "--seq-len", "512", "--steps", "5", "--warmup", "2") -ExtraEnv @{ "CROWDGPT_ATTN" = "auto" } -SampleNvidiaVram
+            $r = Invoke-TrackedProcess -ExePath $BenchCuda -Arguments @("bench", "--preset", $Preset, "--device", "cuda:0", "--dtype", "auto", "--batch", "8", "--seq-len", "512", "--steps", "$BenchSteps", "--warmup", "$BenchWarmup") -ExtraEnv @{ "CROWDGPT_ATTN" = "auto" } -SampleNvidiaVram
             Add-Report $r.Stderr
             Add-Report $r.Stdout
             if ($r.ExitCode -eq 0) {
