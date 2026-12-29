@@ -103,6 +103,9 @@ enum Command {
         /// Print top-15 parameter gradient norms (and non-finite counts) before optimizer_step.
         #[arg(long)]
         grad_report: bool,
+        /// Optimizer family (`adamw`, `muon`, `normuon`).
+        #[arg(long, default_value = "adamw")]
+        optim: String,
     },
     /// Import a HuggingFace safetensors checkpoint or Crowd-v1.7 flat blobs, optionally run
     /// a forward+backward verification step on GPU, export standard HF safetensors, and verify reload.
@@ -694,6 +697,7 @@ fn main() -> Result<()> {
             disable_scaler,
             stream_flush_mb,
             grad_report,
+            optim,
         } => {
             let mut spec = preset_spec(&preset)?;
             if no_deltanet {
@@ -736,6 +740,15 @@ fn main() -> Result<()> {
             }
             if let Some(mb) = stream_flush_mb {
                 engine.set_stream_flush_threshold_bytes(mb * 1024 * 1024);
+            }
+            let opt_mode = match optim.to_ascii_lowercase().as_str() {
+                "adamw" => cg_engine::HostOptimMode::AdamW,
+                "muon" => cg_engine::HostOptimMode::Muon,
+                "normuon" => cg_engine::HostOptimMode::NorMuon,
+                other => bail!("unknown --optim '{other}'; expected adamw, muon, or normuon"),
+            };
+            if opt_mode != cg_engine::HostOptimMode::AdamW {
+                engine.set_optimizer_mode(opt_mode, None, None);
             }
             let log_vram = |phase: &str| {
                 if let Some(cur) = vram_sysfs.as_ref().and_then(read_u64_sysfs) {

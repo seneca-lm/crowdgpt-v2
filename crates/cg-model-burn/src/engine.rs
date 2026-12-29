@@ -687,7 +687,7 @@ impl BurnComputeEngine {
                     let param_t = upload_f32_1d(values, &device, DType::BF16);
                     let master_res = upload_bf16_residual_u32(values, &device);
                     gpu_params.insert(name.clone(), param_t);
-                    g_opt.register_bf16_residual(name.clone(), numel, master_res, &device);
+                    g_opt.register_bf16_residual_with_shape(name.clone(), numel, master_res, shape_2d, &device);
                 } else {
                     let master_f32 = upload_f32_1d(values, &device, DType::F32);
                     let param_t = if target_dtype == DType::F32 {
@@ -696,7 +696,7 @@ impl BurnComputeEngine {
                         cast_to(master_f32.clone(), target_dtype)
                     };
                     gpu_params.insert(name.clone(), param_t);
-                    g_opt.register(name.clone(), master_f32, &device);
+                    g_opt.register_with_shape(name.clone(), master_f32, shape_2d, &device);
                 }
                 if is_frozen {
                     g_opt.set_frozen(&name, true);
@@ -824,7 +824,7 @@ impl BurnComputeEngine {
 
     pub fn optimizer_mode_label(&self) -> &'static str {
         match &self.gpu_optim {
-            Some(g) => g.mode().label(),
+            Some(g) => g.label(),
             None => match self.host_optim.config.mode {
                 cg_engine::HostOptimMode::AdamW => "host-adamw-fp32",
                 cg_engine::HostOptimMode::Muon => "host-muon-fp32",
@@ -953,16 +953,21 @@ impl BurnComputeEngine {
     }
 
     /// Configures `AdamW`, `Muon`, or `NorMuon` optimizer mode on `BurnComputeEngine`.
-    /// When `Muon` / `NorMuon` is requested while GPU-resident AdamW is active, cleanly migrates
-    /// master weights (with exact 2D matrix shapes & freeze flags) to `HostAdamW` so exact
-    /// Newton-Schulz-5 + per-row NorMuon runs with zero approximation drift.
+    /// When `GpuAdamWMode::Fp32` is active, keeps Muon/NorMuon 100% GPU-resident in strictly FP32
+    /// (zero PCIe round trips, exact Astra #004 Sec 3 parity!). Only migrates to `HostAdamW` when
+    /// quantized 8-bit GPU moments are active. Resets optimizer moments cleanly on any family change.
     pub fn set_optimizer_mode(
         &mut self,
         mode: cg_engine::HostOptimMode,
         muon_lr: Option<f32>,
         muon_weight_decay: Option<f32>,
     ) {
-        if mode != cg_engine::HostOptimMode::AdamW && self.gpu_optim.is_some() {
+        let gpu_needs_host_fallback = mode != cg_engine::HostOptimMode::AdamW
+            && self
+                .gpu_optim
+                .as_ref()
+                .is_some_and(|g| g.mode() != GpuAdamWMode::Fp32);
+        if gpu_needs_host_fallback {
             if let Some(g_opt) = self.gpu_optim.take() {
                 let shape_map: BTreeMap<String, Option<(usize, usize)>> =
                     crate::weights::parameter_specs(&self.spec)
@@ -989,7 +994,6 @@ impl BurnComputeEngine {
         }
         let mode_changed = self.host_optim.config.mode != mode;
         if mode_changed {
-            // Explicit cold-start policy on family switch (never reinterpret AdamW `m`/`v` as Muon momentum!).
             self.host_optim.reset_all_states();
         }
         self.host_optim.config.mode = mode;
@@ -1000,7 +1004,16 @@ impl BurnComputeEngine {
             self.host_optim.config.muon_weight_decay = mwd;
         }
         if let Some(g_opt) = self.gpu_optim.as_mut() {
+            if g_opt.config.mode != mode {
+                g_opt.reset_all_states(&self.device);
+            }
             g_opt.config.mode = mode;
+            if let Some(mlr) = muon_lr.filter(|x| x.is_finite() && *x > 0.0) {
+                g_opt.config.muon_lr = mlr;
+            }
+            if let Some(mwd) = muon_weight_decay.filter(|x| x.is_finite() && *x >= 0.0) {
+                g_opt.config.muon_weight_decay = mwd;
+            }
         }
     }
 
@@ -1159,8 +1172,10 @@ impl BurnComputeEngine {
                 }
                 slot.m = m;
                 slot.v = v;
+                slot.row_v = None;
                 slot.mv_packed = mv_packed;
                 slot.mv_scales = mv_scales;
+                slot.step_count = 0;
             }
             g_opt.step_count = 0;
             Self::pack_block_projections(&self.spec, &mut self.gpu_params);
