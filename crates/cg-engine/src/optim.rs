@@ -1003,20 +1003,45 @@ mod tests {
                 max_diff < 1e-5,
                 "NS5 transpose equivariance failed for {rows}x{cols}: max_diff={max_diff:.3e}"
             );
-            // Check approximate semi-orthogonality: `||O O^T - I||` small along shorter dim!
+            // Check quintic NS5 approximate semi-orthogonality (singular values sit in Keller Jordan's [0.60, 1.20] band -> diagonal in [0.35, 1.45], off-diagonal small)!
             let m = rows.min(cols);
             let (mat, n) = if rows <= cols { (&o1, cols) } else { (&o2, rows) };
             for i in 0..m {
                 for j in 0..m {
                     let dot: f32 = (0..n).map(|k| mat[i * n + k] * mat[j * n + k]).sum();
-                    let target = if i == j { 1.0_f32 } else { 0.0_f32 };
-                    assert!(
-                        (dot - target).abs() < 0.35,
-                        "NS5 polar orth deviation ({rows}x{cols}) at ({i},{j}): got {dot:.4}"
-                    );
+                    if i == j {
+                        assert!(
+                            (0.35..=1.45).contains(&dot),
+                            "NS5 polar diag ({rows}x{cols}) at ({i},{i}) out of quintic band: got {dot:.4}"
+                        );
+                    } else {
+                        assert!(
+                            dot.abs() < 0.25,
+                            "NS5 polar off-diag ({rows}x{cols}) at ({i},{j}) too large: got {dot:.4}"
+                        );
+                    }
                 }
             }
         }
+
+        // 2b. Exact Python (`crowd_moe/muon.py::zeropower_via_newtonschulz5`) <-> Rust cross-language parity (< 1e-6)!
+        let g_py: Vec<f32> = (0..24).map(|i| (((i * 7 + 3) % 19) as f32) / 10.0 - 0.9).collect();
+        let expected_py: [f32; 24] = [
+            -0.3624697, 0.1564597, 0.6141452, -0.1293211, 0.0385775, -0.7121921,
+            -0.0717666, 0.1236714, -0.5026581, 0.1035111, 0.6360365, -0.3346831,
+            0.0953662, 0.5388156, 0.0641503, 0.2482647, -0.6551829, -0.1339818,
+            0.4075876, -0.366677, 0.0458925, 0.6711017, -0.194858, 0.0123161,
+        ];
+        let got_rs = zeropower_via_newtonschulz5_f32(&g_py, 4, 6, 5, 1e-7);
+        let max_py_diff = got_rs
+            .iter()
+            .zip(expected_py.iter())
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_py_diff < 1e-6,
+            "Python <-> Rust NS5 parity mismatch: max_diff={max_py_diff:.3e}"
+        );
 
         // 3. Rank-1 matrix `u outer v`: polar factor must stay finite & aligned with `u outer v / (||u|| ||v||)`!
         let u = [1.0_f32, -2.0, 0.5, 1.5];
