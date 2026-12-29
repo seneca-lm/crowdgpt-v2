@@ -2189,8 +2189,9 @@ impl V17CoordinatorClient {
                         engine.set_capture_preview(false);
                         preview_cards = engine.take_preview_cards();
                     }
-                    if rep.total_loss.is_finite() {
-                        micro_loss_sum += f64::from(rep.total_loss) * (cb as f64);
+                    let reported_loss = select_reported_step_loss(&rep);
+                    if reported_loss.is_finite() {
+                        micro_loss_sum += f64::from(reported_loss) * (cb as f64);
                     }
                     micro_chunks += cb;
                     micro_tokens += rep.tokens;
@@ -2667,6 +2668,18 @@ fn infer_initial_gpu_name(choice: BackendChoice) -> String {
         return name.to_owned();
     }
     format!("{choice:?}")
+}
+
+/// Selects the scalar step loss reported to the coordinator and dashboard.
+///
+/// Matches the PyTorch Crowd-v1.7 client (`loss_summary.NextTokenCE`), which reports pure
+/// unscaled next-token cross-entropy rather than the training objective (`CE + 0.2 * MTP + z_loss`).
+fn select_reported_step_loss(rep: &cg_engine::MicroStepReport) -> f32 {
+    if rep.next_token_ce.is_finite() && (rep.next_token_ce > 0.0 || rep.total_loss <= 0.0) {
+        rep.next_token_ce
+    } else {
+        rep.total_loss
+    }
 }
 
 fn should_use_spk3(
@@ -3902,5 +3915,32 @@ mod tests {
         assert!(m_cur.exists() && e_cur.exists(), "active keep_paths never deleted");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn reported_step_loss_prefers_pure_next_token_ce() {
+        let rep = cg_engine::MicroStepReport {
+            total_loss: 3.51,
+            next_token_ce: 2.72,
+            mtp_ce: 3.92,
+            aux_loss: 0.006,
+            tokens: 8192,
+            forward_ms: 10.0,
+            backward_ms: 20.0,
+            total_ms: 30.0,
+        };
+        assert!((select_reported_step_loss(&rep) - 2.72).abs() < 1e-6);
+
+        let fallback_nan = cg_engine::MicroStepReport {
+            next_token_ce: f32::NAN,
+            ..rep.clone()
+        };
+        assert!((select_reported_step_loss(&fallback_nan) - 3.51).abs() < 1e-6);
+
+        let fallback_unset = cg_engine::MicroStepReport {
+            next_token_ce: 0.0,
+            ..rep
+        };
+        assert!((select_reported_step_loss(&fallback_unset) - 3.51).abs() < 1e-6);
     }
 }
