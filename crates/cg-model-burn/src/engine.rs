@@ -412,15 +412,19 @@ impl BurnComputeEngine {
         caps: &EngineCapabilities,
         budget: &VramBudgetPlan,
         core_params: usize,
+        save_ffn_act: bool,
     ) -> (Option<GpuAdamWMode>, usize) {
         if caps.backend.contains("cpu") || budget.stream_grads_to_host {
             return (None, 0);
         }
         let eff_layers = spec.effective_layers();
+        // Weighted per-block cache footprint across DeltaNet (75%) + GQA (25%) stages:
+        // ~34 B/elem without `act_c` (`save_ffn_act=false`) and ~40 B/elem with `act_c`.
+        let per_block_factor: u64 = if save_ffn_act { 44 } else { 35 };
         let per_block_bytes = (budget.micro_batch as u64)
             .saturating_mul(budget.seq_len as u64)
             .saturating_mul(spec.hidden_size as u64)
-            .saturating_mul(46)
+            .saturating_mul(per_block_factor)
             .max(1);
         let fp32_optim_bytes = (core_params as u64).saturating_mul(12);
         // 8-bit blockwise GPU AdamW: 4B FP32 master + 2B packed (m_q8, v_q8) + 0.03125B scales
@@ -447,6 +451,8 @@ impl BurnComputeEngine {
         let min_q8_limit: u64 = 11 * 1024 * 1024 * 1024;
         let usable_bytes = if budget.vram_limit_bytes >= 22 * 1024 * 1024 * 1024 {
             (budget.vram_limit_bytes as f64 * 0.90) as u64
+        } else if budget.vram_limit_bytes >= 14 * 1024 * 1024 * 1024 {
+            (budget.vram_limit_bytes as f64 * 0.88) as u64
         } else {
             (budget.vram_limit_bytes as f64 * 0.85) as u64
         };
@@ -527,15 +533,16 @@ impl BurnComputeEngine {
         let mut gpu_params = BTreeMap::new();
         let mut host_optim = HostAdamW::new(HostAdamWConfig::default());
         let stream_grads_to_host = budget.stream_grads_to_host;
+        let tokens_per_step = budget.micro_batch.saturating_mul(budget.seq_len);
+        let save_ffn_act = (budget.vram_limit_bytes >= 22 * 1024 * 1024 * 1024)
+            || (budget.vram_limit_bytes >= 14 * 1024 * 1024 * 1024 && tokens_per_step <= 2048);
         let (gpu_optim_mode, max_cached_fused_blocks) = Self::plan_high_vram_policy(
             &spec,
             &caps,
             &budget,
             spec.core_param_count(),
+            save_ffn_act,
         );
-        let tokens_per_step = budget.micro_batch.saturating_mul(budget.seq_len);
-        let save_ffn_act = (budget.vram_limit_bytes >= 22 * 1024 * 1024 * 1024)
-            || (budget.vram_limit_bytes >= 14 * 1024 * 1024 * 1024 && tokens_per_step <= 2048);
         let mut gpu_optim = gpu_optim_mode
             .map(|mode| GpuAdamW::with_mode(HostAdamWConfig::default(), mode));
 
@@ -695,6 +702,18 @@ impl BurnComputeEngine {
         match &self.gpu_optim {
             Some(g) => g.mode().label(),
             None => "host-adamw-fp32",
+        }
+    }
+
+    pub fn max_cached_fused_blocks(&self) -> usize {
+        self.max_cached_fused_blocks
+    }
+
+    pub fn grad_dtype_label(&self) -> &'static str {
+        match self.grad_dtype {
+            DType::BF16 => "bf16",
+            DType::F16 => "f16",
+            _ => "fp32",
         }
     }
 
@@ -4592,5 +4611,58 @@ mod preview_tests {
             .forward_backward_microbatch(&tokens, batch, seq)
             .expect("fwd+bwd without preview");
         assert!(engine.take_preview_cards().is_empty());
+    }
+
+    #[test]
+    fn high_vram_policy_plans_rtx5080_and_32gb_cleanly() {
+        let spec = ModelSpec::crowd_v1_7();
+        let core_params = spec.core_param_count();
+        let make_caps = |backend: &str| EngineCapabilities {
+            backend: backend.to_string(),
+            device_name: "Test GPU".to_string(),
+            supports_bf16: true,
+            supports_f16: true,
+            active_precision: PrecisionMode::Bf16,
+            vram_budget_bytes: None,
+        };
+        let eval = |vram_gib: f64, backend: &str| {
+            let vlim = (vram_gib * (1024.0 * 1024.0 * 1024.0)) as u64;
+            let budget = VramBudgetPlanner::plan(&spec, vlim, PrecisionMode::Bf16, 2, 4096);
+            let tokens_per_step = budget.micro_batch.saturating_mul(budget.seq_len);
+            let save_ffn_act = (vlim >= 22 * 1024 * 1024 * 1024)
+                || (vlim >= 14 * 1024 * 1024 * 1024 && tokens_per_step <= 2048);
+            BurnComputeEngine::plan_high_vram_policy(
+                &spec,
+                &make_caps(backend),
+                &budget,
+                core_params,
+                save_ffn_act,
+            )
+        };
+
+        // 8 GB floor -> HostAdamW, 0 cached blocks
+        let (m8, c8) = eval(7.40, "burn-cuda:0");
+        assert_eq!(m8, None);
+        assert_eq!(c8, 0);
+
+        // 12 GB GPU -> 8-bit GPU AdamW + >=3 cached blocks
+        let (m12, c12) = eval(11.50, "burn-cuda:0");
+        assert_eq!(m12, Some(GpuAdamWMode::Blockwise8Bit));
+        assert!(c12 >= 3, "expected >=3 cached blocks on 12 GB, got {c12}");
+
+        // 16 GB RTX 5080 (15.39 GiB auto budget) -> 8-bit GPU AdamW + >=9 cached blocks (up from 5)
+        let (m16, c16) = eval(15.39, "burn-cuda:0");
+        assert_eq!(m16, Some(GpuAdamWMode::Blockwise8Bit));
+        assert!(c16 >= 9, "expected >=9 cached blocks on 16 GB RTX 5080, got {c16}");
+
+        // 24 GB GPU -> FP32 GPU AdamW + >=14 cached blocks
+        let (m24, c24) = eval(23.50, "burn-cuda:0");
+        assert_eq!(m24, Some(GpuAdamWMode::Fp32));
+        assert!(c24 >= 14, "expected >=14 cached blocks on 24 GB, got {c24}");
+
+        // 32 GB R9700 -> FP32 GPU AdamW + full 28/28 cached blocks
+        let (m32, c32) = eval(31.36, "burn-rocm:0");
+        assert_eq!(m32, Some(GpuAdamWMode::Fp32));
+        assert_eq!(c32, spec.effective_layers());
     }
 }

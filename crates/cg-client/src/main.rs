@@ -243,6 +243,7 @@ fn main() -> Result<()> {
 async fn async_main() -> Result<()> {
     let cli = Cli::parse();
     if cli.check {
+        let _ = cg_model_burn::init_persistent_kernel_cache(None);
         match BurnComputeEngine::new(
             ModelSpec::tiny_v1_7_oracle(),
             cli.device,
@@ -275,6 +276,7 @@ async fn async_main() -> Result<()> {
     };
     match cmd {
         Command::Check { device, dtype } => {
+            let _ = cg_model_burn::init_persistent_kernel_cache(None);
             let detected_vram_bytes = cg_model_burn::detect_device_vram_bytes(device);
             let (resolved_vram_bytes, vram_auto) =
                 cg_model_burn::resolve_vram_limit_bytes(device, None);
@@ -310,6 +312,7 @@ async fn async_main() -> Result<()> {
             seq_len,
             duration_secs,
         } => {
+            let _ = cg_model_burn::init_persistent_kernel_cache(None);
             let spec = preset_spec(&preset)?;
             let (vram_limit_bytes, _) =
                 cg_model_burn::resolve_vram_limit_bytes(device, vram_limit_gb);
@@ -500,6 +503,11 @@ async fn async_main() -> Result<()> {
             no_gaming_pause,
             pause_on_proc,
         } => {
+            let resolved_state_dir =
+                state_dir.unwrap_or_else(|| PathBuf::from("./crowdgpt-v17-state"));
+            let _ = cg_model_burn::init_persistent_kernel_cache(Some(
+                &resolved_state_dir.join("cubecl-cache"),
+            ));
             let (vram_limit_bytes, vram_auto) =
                 cg_model_burn::resolve_vram_limit_bytes(device, vram_gb);
             let resolved_vram_gb = (vram_limit_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
@@ -576,8 +584,6 @@ async fn async_main() -> Result<()> {
                     "VRAM budget: {resolved_vram_gb:.2} GiB ({})",
                     if vram_auto { "auto-detected" } else { "configured" }
                 );
-                let resolved_state_dir =
-                    state_dir.unwrap_or_else(|| PathBuf::from("./crowdgpt-v17-state"));
                 let token = if anon {
                     None
                 } else {

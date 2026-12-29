@@ -557,6 +557,52 @@ pub fn detect_device_vram_bytes(choice: BackendChoice) -> Option<u64> {
     }
 }
 
+/// Enables CubeCL's built-in persistent compiled-kernel cache (PTX / HSACO / SPIR-V / MSL)
+/// before any GPU device is opened so subsequent process launches reuse compiled kernels from
+/// disk instead of paying the 13–19 s cold NVRTC/HIPCC/WGSL compilation stall on step 1.
+///
+/// Set `CG_KERNEL_CACHE=0` to disable. Safe to call multiple times (first call wins).
+pub fn init_persistent_kernel_cache(cache_dir: Option<&std::path::Path>) -> bool {
+    if matches!(
+        std::env::var("CG_KERNEL_CACHE")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("0" | "false" | "off" | "no")
+    ) {
+        return false;
+    }
+    #[cfg(any(
+        feature = "cuda",
+        feature = "rocm",
+        feature = "vulkan",
+        feature = "metal"
+    ))]
+    {
+        use cubecl::config::{CubeClRuntimeConfig, RuntimeConfig, cache::CacheConfig};
+        let mut cfg = CubeClRuntimeConfig::from_current_dir().override_from_env();
+        cfg.compilation.cache = true;
+        cfg.environment.path = match cache_dir {
+            Some(dir) => {
+                let _ = std::fs::create_dir_all(dir);
+                CacheConfig::Directory(dir.to_path_buf())
+            }
+            None => CacheConfig::Global,
+        };
+        CubeClRuntimeConfig::try_set(cfg)
+    }
+    #[cfg(not(any(
+        feature = "cuda",
+        feature = "rocm",
+        feature = "vulkan",
+        feature = "metal"
+    )))]
+    {
+        let _ = cache_dir;
+        false
+    }
+}
+
 /// Computes the safe usable VRAM budget from an explicit `--vram-gb` override or auto-detected
 /// hardware VRAM (reserving 512 MiB for OS/display headroom; falls back to 8 GiB if undetectable).
 /// Returns `(vram_limit_bytes, was_auto_detected)`.

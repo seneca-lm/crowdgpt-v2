@@ -66,7 +66,7 @@ jobs:
             target_name: windows-x86_64-cuda
             features: cuda
             bin_ext: ".exe"
-          - os: macos-26
+          - os: macos-15
             target_name: macos-aarch64
             features: metal
             bin_ext: ""

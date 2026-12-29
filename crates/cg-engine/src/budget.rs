@@ -147,8 +147,14 @@ impl VramBudgetPlanner {
                 full_grad_bytes
             };
             // Runtime allocator, CubeCL PoolArena & cuDNN/hipBLAS workspace overhead:
+            // Keep conservative 900 MiB reserve on <=10 GiB (8 GB floor); >=11 GiB GPUs
+            // already reserve dedicated `usable_bytes` headroom in `plan_high_vram_policy`.
             let runtime_overhead = if core_params >= 100_000_000 && seq_len >= 2048 {
-                900 * 1024 * 1024
+                if vram_limit_bytes <= 10 * 1024 * 1024 * 1024 {
+                    900 * 1024 * 1024
+                } else {
+                    640 * 1024 * 1024
+                }
             } else {
                 450 * 1024 * 1024
             };

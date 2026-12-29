@@ -1298,7 +1298,7 @@ checksum = "18758054972164c3264f7c8386f5fc6da6114cb46b619fd365d4e3b2dc3ae487"
 
 [[package]]
 name = "cg-agg"
-version = "0.1.3"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "cg-client",
@@ -1319,7 +1319,7 @@ dependencies = [
 
 [[package]]
 name = "cg-bench"
-version = "0.1.3"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "cg-codec",
@@ -1335,7 +1335,7 @@ dependencies = [
 
 [[package]]
 name = "cg-client"
-version = "0.1.3"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "axum",
@@ -1362,7 +1362,7 @@ dependencies = [
 
 [[package]]
 name = "cg-codec"
-version = "0.1.3"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "cg-proto",
@@ -1375,7 +1375,7 @@ dependencies = [
 
 [[package]]
 name = "cg-coord"
-version = "0.1.3"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "axum",
@@ -1395,7 +1395,7 @@ dependencies = [
 
 [[package]]
 name = "cg-data"
-version = "0.1.3"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "hex",
@@ -1405,7 +1405,7 @@ dependencies = [
 
 [[package]]
 name = "cg-engine"
-version = "0.1.3"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "cg-proto",
@@ -1416,7 +1416,7 @@ dependencies = [
 
 [[package]]
 name = "cg-model-burn"
-version = "0.1.3"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "burn",
@@ -1436,7 +1436,7 @@ dependencies = [
 
 [[package]]
 name = "cg-proto"
-version = "0.1.3"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1450,7 +1450,7 @@ dependencies = [
 
 [[package]]
 name = "cg-sharder"
-version = "0.1.3"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "cg-data",
@@ -1461,7 +1461,7 @@ dependencies = [
 
 [[package]]
 name = "cg-storage"
-version = "0.1.3"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "cg-proto",
@@ -1474,7 +1474,7 @@ dependencies = [
 
 [[package]]
 name = "cg-stress"
-version = "0.1.3"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "cg-agg",
@@ -1495,7 +1495,7 @@ dependencies = [
 
 [[package]]
 name = "cg-verify"
-version = "0.1.3"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "cg-codec",

@@ -49,7 +49,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
@@ -720,10 +720,183 @@ pub struct V17RoundOutcome {
     pub accepted: bool,
 }
 
+#[derive(Debug)]
 enum HeartbeatVerdict {
     Continue,
     EndRound(String),
     Rejected(String),
+}
+
+/// Runs `/fl/heartbeat` and `/fl/round_status` concurrently so network round-trips overlap
+/// instead of serializing, prioritizing `Rejected` > `EndRound` > `Continue`.
+async fn probe_heartbeat_and_rollover(
+    http: &reqwest::Client,
+    base_url: &str,
+    headers: &HeaderMap,
+    expected_round: Option<u64>,
+    task_id: &str,
+) -> HeartbeatVerdict {
+    let hb_url = format!("{base_url}/fl/heartbeat?taskId={task_id}");
+    let rs_url = format!("{base_url}/fl/round_status");
+    let hb_fut = async {
+        let Ok(resp) = http
+            .get(&hb_url)
+            .headers(headers.clone())
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+        else {
+            return HeartbeatVerdict::Continue;
+        };
+        if resp.status().as_u16() == 200 {
+            if let Ok(val) = resp.json::<serde_json::Value>().await {
+                if val.get("status").and_then(|v| v.as_str()) == Some("blocked") {
+                    return HeartbeatVerdict::Rejected("client blocked by the coordinator".into());
+                }
+                if val.get("task").and_then(|v| v.as_str()) == Some("gone") {
+                    return HeartbeatVerdict::EndRound(format!(
+                        "The coordinator closed task {task_id}."
+                    ));
+                }
+            }
+        } else if resp.status().as_u16() == 403 {
+            let detail = resp.text().await.unwrap_or_default();
+            return HeartbeatVerdict::Rejected(format!("HTTP 403 — {detail}"));
+        }
+        HeartbeatVerdict::Continue
+    };
+
+    let rs_fut = async {
+        let Ok(resp) = http
+            .get(&rs_url)
+            .headers(headers.clone())
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+        else {
+            return HeartbeatVerdict::Continue;
+        };
+        if resp.status().as_u16() == 403 {
+            let detail = resp.text().await.unwrap_or_default();
+            return HeartbeatVerdict::Rejected(format!("HTTP 403 — {detail}"));
+        }
+        if resp.status().is_success() {
+            if let Ok(st) = resp.json::<V17RoundStatus>().await {
+                if let Some(exp) = expected_round {
+                    if st.current_round != exp {
+                        return HeartbeatVerdict::EndRound(format!(
+                            "Round {exp} ended before local training finished (coordinator moved on to round {}). Partial progress was not submitted.",
+                            st.current_round
+                        ));
+                    }
+                }
+                if st.at_upload_cutoff() {
+                    return HeartbeatVerdict::EndRound(format!(
+                        "Round {} reached the {:.0}-minute upload cutoff.",
+                        st.current_round, ROUND_UPLOAD_RESERVE_MIN
+                    ));
+                }
+            }
+        }
+        HeartbeatVerdict::Continue
+    };
+
+    let (hb, rs) = tokio::join!(hb_fut, rs_fut);
+    merge_heartbeat_verdicts(hb, rs)
+}
+
+fn merge_heartbeat_verdicts(a: HeartbeatVerdict, b: HeartbeatVerdict) -> HeartbeatVerdict {
+    match (a, b) {
+        (r @ HeartbeatVerdict::Rejected(_), _) | (_, r @ HeartbeatVerdict::Rejected(_)) => r,
+        (e @ HeartbeatVerdict::EndRound(_), _) | (_, e @ HeartbeatVerdict::EndRound(_)) => e,
+        _ => HeartbeatVerdict::Continue,
+    }
+}
+
+/// Non-blocking background heartbeat runner so GPU micro-steps never stall waiting for
+/// coordinator HTTP round-trips (eliminates periodic 0.8–1.6 s GPU dips every ~15–20 s).
+struct BackgroundHeartbeat {
+    stop: Arc<AtomicBool>,
+    triggered: Arc<AtomicBool>,
+    verdict: Arc<Mutex<Option<HeartbeatVerdict>>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl BackgroundHeartbeat {
+    fn start(
+        http: reqwest::Client,
+        base_url: String,
+        headers: HeaderMap,
+        interval: Duration,
+        expected_round: Option<u64>,
+        task_id: String,
+        client_stop: Option<Arc<AtomicBool>>,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let triggered = Arc::new(AtomicBool::new(false));
+        let verdict = Arc::new(Mutex::new(None));
+
+        let stop_bg = stop.clone();
+        let triggered_bg = triggered.clone();
+        let verdict_bg = verdict.clone();
+
+        let handle = tokio::spawn(async move {
+            let tick = Duration::from_millis(250);
+            let mut next_due = Instant::now() + interval;
+            loop {
+                if stop_bg.load(Ordering::Relaxed)
+                    || client_stop
+                        .as_ref()
+                        .is_some_and(|f| f.load(Ordering::Relaxed))
+                {
+                    break;
+                }
+                let now = Instant::now();
+                if now < next_due {
+                    tokio::time::sleep((next_due - now).min(tick)).await;
+                    continue;
+                }
+                let v = probe_heartbeat_and_rollover(
+                    &http,
+                    &base_url,
+                    &headers,
+                    expected_round,
+                    &task_id,
+                )
+                .await;
+                if !matches!(v, HeartbeatVerdict::Continue) {
+                    if let Ok(mut slot) = verdict_bg.lock() {
+                        *slot = Some(v);
+                    }
+                    triggered_bg.store(true, Ordering::Release);
+                    break;
+                }
+                next_due = Instant::now() + interval;
+            }
+        });
+
+        Self {
+            stop,
+            triggered,
+            verdict,
+            handle,
+        }
+    }
+
+    /// Lock-free check on the GPU hot path; only locks when a stop/reject verdict arrived.
+    fn take_verdict(&self) -> Option<HeartbeatVerdict> {
+        if !self.triggered.load(Ordering::Acquire) {
+            return None;
+        }
+        self.verdict.lock().ok().and_then(|mut slot| slot.take())
+    }
+}
+
+impl Drop for BackgroundHeartbeat {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.handle.abort();
+    }
 }
 
 // ============================================================================
@@ -1007,74 +1180,20 @@ impl V17CoordinatorClient {
     }
 
     /// Performs one upstream-compatible heartbeat + round-rollover check (`heartbeat.py`).
+    #[allow(dead_code)]
     async fn check_heartbeat_and_rollover(
         &self,
         expected_round: Option<u64>,
         task_id: &str,
     ) -> HeartbeatVerdict {
-        // 1. Optional `/fl/heartbeat?taskId=...` check
-        let hb_url = format!("{}/fl/heartbeat?taskId={task_id}", self.base_url());
-        if let Ok(resp) = self
-            .http
-            .get(&hb_url)
-            .headers(self.base_headers())
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await
-        {
-            if resp.status().as_u16() == 200 {
-                if let Ok(val) = resp.json::<serde_json::Value>().await {
-                    if val.get("status").and_then(|v| v.as_str()) == Some("blocked") {
-                        return HeartbeatVerdict::Rejected(
-                            "client blocked by the coordinator".into(),
-                        );
-                    }
-                    if val.get("task").and_then(|v| v.as_str()) == Some("gone") {
-                        return HeartbeatVerdict::EndRound(format!(
-                            "The coordinator closed task {task_id}."
-                        ));
-                    }
-                }
-            } else if resp.status().as_u16() == 403 {
-                let detail = resp.text().await.unwrap_or_default();
-                return HeartbeatVerdict::Rejected(format!("HTTP 403 — {detail}"));
-            }
-        }
-
-        // 2. `/fl/round_status` rollover + upload cutoff check
-        let rs_url = format!("{}/fl/round_status", self.base_url());
-        if let Ok(resp) = self
-            .http
-            .get(&rs_url)
-            .headers(self.base_headers())
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await
-        {
-            if resp.status().as_u16() == 403 {
-                let detail = resp.text().await.unwrap_or_default();
-                return HeartbeatVerdict::Rejected(format!("HTTP 403 — {detail}"));
-            }
-            if resp.status().is_success() {
-                if let Ok(st) = resp.json::<V17RoundStatus>().await {
-                    if let Some(exp) = expected_round {
-                        if st.current_round != exp {
-                            return HeartbeatVerdict::EndRound(format!(
-                                "Round {exp} ended before local training finished (coordinator moved on to round {}). Partial progress was not submitted.",
-                                st.current_round
-                            ));
-                        }
-                    }
-                    if st.at_upload_cutoff() {
-                        return HeartbeatVerdict::EndRound(format!(
-                            "Round {} reached the {:.0}-minute upload cutoff.",
-                            st.current_round, ROUND_UPLOAD_RESERVE_MIN
-                        ));
-                    }
-                }
-            }
-        }
-        HeartbeatVerdict::Continue
+        probe_heartbeat_and_rollover(
+            &self.http,
+            self.base_url(),
+            &self.base_headers(),
+            expected_round,
+            task_id,
+        )
+        .await
     }
 
     async fn fetch_task_metadata(&self) -> Result<Option<V17TaskMetadata>> {
@@ -2026,6 +2145,19 @@ impl V17CoordinatorClient {
                 seq_len,
             )?;
             eng.self_check()?;
+            let caps = eng.capabilities();
+            let bp = eng.budget_plan();
+            println!(
+                "Engine ready: {} ({}, {:?}, optim={}, cached_blocks={}/{}, grad={}, ce_chunk={})",
+                caps.device_name,
+                caps.backend,
+                caps.active_precision,
+                eng.optimizer_mode_label(),
+                eng.max_cached_fused_blocks(),
+                spec.effective_layers(),
+                eng.grad_dtype_label(),
+                bp.ce_chunk_tokens,
+            );
             self.engine = Some(eng);
         }
 
@@ -2105,7 +2237,19 @@ impl V17CoordinatorClient {
         }
 
         let t_train = Instant::now();
-        let mut last_hb_check = Instant::now();
+        let bg_heartbeat = if !self.cfg.heartbeat_interval.is_zero() {
+            Some(BackgroundHeartbeat::start(
+                self.http.clone(),
+                self.base_url().to_owned(),
+                self.base_headers(),
+                self.cfg.heartbeat_interval,
+                active_round_id,
+                md.task_id.clone(),
+                self.cfg.stop_flag.clone(),
+            ))
+        } else {
+            None
+        };
         let mut cohort_sampler = CohortWindowOrder::new(slot, n_windows);
         let non_cohort_seed_base: u32 = ((slot & 0xffff) as u32).wrapping_mul(997);
 
@@ -2123,14 +2267,9 @@ impl V17CoordinatorClient {
                 aborted_reason = Some("Training interrupted. Partial progress was not submitted.".into());
                 break;
             }
-            if !self.cfg.heartbeat_interval.is_zero()
-                && last_hb_check.elapsed() >= self.cfg.heartbeat_interval
-            {
-                last_hb_check = Instant::now();
-                match self
-                    .check_heartbeat_and_rollover(active_round_id, &md.task_id)
-                    .await
-                {
+            tokio::task::yield_now().await;
+            if let Some(verdict) = bg_heartbeat.as_ref().and_then(|hb| hb.take_verdict()) {
+                match verdict {
                     HeartbeatVerdict::Continue => {}
                     HeartbeatVerdict::EndRound(msg) => {
                         aborted_reason = Some(msg);
@@ -2153,6 +2292,18 @@ impl V17CoordinatorClient {
             for mi in 0..grad_accum {
                 if micro_step >= target_micro_steps || self.is_stopped() {
                     break;
+                }
+                if let Some(verdict) = bg_heartbeat.as_ref().and_then(|hb| hb.take_verdict()) {
+                    match verdict {
+                        HeartbeatVerdict::Continue => {}
+                        HeartbeatVerdict::EndRound(msg) => {
+                            aborted_reason = Some(msg);
+                            break;
+                        }
+                        HeartbeatVerdict::Rejected(detail) => {
+                            bail!("coordinator rejected this client during the round: {detail}");
+                        }
+                    }
                 }
                 let t_step = Instant::now();
                 // Draw exact `req_batch` windows for this micro-step
@@ -2236,8 +2387,12 @@ impl V17CoordinatorClient {
                 }
             }
 
-            if self.is_stopped() || accum_sub_steps == 0 || accum_samples == 0 {
-                if self.is_stopped() {
+            if aborted_reason.is_some()
+                || self.is_stopped()
+                || accum_sub_steps == 0
+                || accum_samples == 0
+            {
+                if aborted_reason.is_none() && self.is_stopped() {
                     aborted_reason =
                         Some("Training interrupted. Partial progress was not submitted.".into());
                 }
@@ -2275,6 +2430,7 @@ impl V17CoordinatorClient {
                 opt_applied += 1;
             }
         }
+        drop(bg_heartbeat);
 
         let train_secs = t_train.elapsed().as_secs_f64().max(1e-4);
         let observed_tok_s = (total_tokens as f64) / train_secs;
@@ -3942,5 +4098,73 @@ mod tests {
             ..rep
         };
         assert!((select_reported_step_loss(&fallback_unset) - 3.51).abs() < 1e-6);
+    }
+
+    #[test]
+    fn merge_heartbeat_verdicts_prioritizes_rejected_over_end_round() {
+        assert!(matches!(
+            merge_heartbeat_verdicts(
+                HeartbeatVerdict::EndRound("rollover".into()),
+                HeartbeatVerdict::Rejected("blocked".into()),
+            ),
+            HeartbeatVerdict::Rejected(_)
+        ));
+        assert!(matches!(
+            merge_heartbeat_verdicts(
+                HeartbeatVerdict::Continue,
+                HeartbeatVerdict::EndRound("cutoff".into()),
+            ),
+            HeartbeatVerdict::EndRound(_)
+        ));
+        assert!(matches!(
+            merge_heartbeat_verdicts(HeartbeatVerdict::Continue, HeartbeatVerdict::Continue),
+            HeartbeatVerdict::Continue
+        ));
+    }
+
+    #[tokio::test]
+    async fn background_heartbeat_delivers_end_round_asynchronously() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route(
+                "/fl/heartbeat",
+                get(|| async { Json(serde_json::json!({ "status": "ok", "task": "gone" })) }),
+            )
+            .route(
+                "/fl/round_status",
+                get(|| async { Json(serde_json::json!({ "current_round": 5, "status": "open" })) }),
+            );
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let hb = BackgroundHeartbeat::start(
+            reqwest::Client::new(),
+            format!("http://{addr}"),
+            HeaderMap::new(),
+            Duration::from_millis(5),
+            Some(5),
+            "task-async-hb".into(),
+            None,
+        );
+        // Immediate poll returns None without blocking.
+        assert!(hb.take_verdict().is_none());
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut got = None;
+        while Instant::now() < deadline {
+            if let Some(v) = hb.take_verdict() {
+                got = Some(v);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            matches!(got, Some(HeartbeatVerdict::EndRound(_))),
+            "expected async EndRound verdict, got {got:?}"
+        );
+        drop(hb);
+        srv.abort();
     }
 }

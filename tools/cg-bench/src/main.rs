@@ -237,6 +237,7 @@ fn main() -> Result<()> {
         }
     }
     let cli = Cli::parse();
+    let _ = cg_model_burn::init_persistent_kernel_cache(None);
     match cli.cmd {
         Command::Devices => {
             println!(
@@ -884,6 +885,8 @@ fn main() -> Result<()> {
                     "capabilities": engine.capabilities(),
                     "budget_plan": engine.budget_plan(),
                     "optim_mode": engine.optimizer_mode_label(),
+                    "max_cached_fused_blocks": engine.max_cached_fused_blocks(),
+                    "grad_dtype": engine.grad_dtype_label(),
                     "init_ms": (init_ms * 10.0).round() / 10.0,
                     "batch": eff_batch,
                     "seq_len": seq_len,
