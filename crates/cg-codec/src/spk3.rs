@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 
 pub const SPK3_MAGIC: &[u8; 4] = b"SPK3";
 pub const SPK2_MAGIC: &[u8; 4] = b"SPK2";
+pub const SPK1_MAGIC: &[u8; 4] = b"SPK1";
 
 pub const SPK3_MODEL_PARAMS: usize = 661_049_233;
 pub const SPK3_CONTROL_PARAMS: usize = 151_441;
@@ -584,6 +585,150 @@ pub fn decode_spk3(raw: &[u8]) -> Result<DecodedSpk3> {
     })
 }
 
+/// Decodes a wire `SPK3` container directly into strictly ascending full-model
+/// `(indices, values)` pairs matching `krum_stream.py::_parse_spk3` (with `scale` applied).
+pub fn decode_spk3_flat(raw: &[u8]) -> Result<(Vec<u32>, Vec<f32>)> {
+    let dec = decode_spk3(raw)?;
+    let total_entries = dec.controls.len() + dec.compact.indices.len();
+    let mut out_idx = Vec::with_capacity(total_entries);
+    let mut out_val = Vec::with_capacity(total_entries);
+
+    let c_idx = &dec.compact.indices;
+    let c_val = &dec.compact.values;
+    let mut pos: u32 = 0;
+    let mut removed: u32 = 0;
+    for &(start, size) in &dec.control_ranges {
+        if start > pos {
+            let seg_len = start - pos;
+            let src_lo = pos - removed;
+            let src_hi = src_lo + seg_len;
+            let lo = c_idx.partition_point(|&x| x < src_lo);
+            let hi = c_idx.partition_point(|&x| x < src_hi);
+            let shift = start - src_lo;
+            for k in lo..hi {
+                out_idx.push(c_idx[k] + shift);
+                out_val.push(c_val[k]);
+            }
+        }
+        let ctrl_lo = removed as usize;
+        let ctrl_hi = ctrl_lo + size as usize;
+        for (j, &v) in dec.controls[ctrl_lo..ctrl_hi].iter().enumerate() {
+            out_idx.push(start + j as u32);
+            out_val.push(v);
+        }
+        removed += size;
+        pos = start + size;
+    }
+    if (pos as usize) < SPK3_MODEL_PARAMS {
+        let src_lo = pos - removed;
+        let lo = c_idx.partition_point(|&x| x < src_lo);
+        let shift = pos - src_lo;
+        for k in lo..c_idx.len() {
+            out_idx.push(c_idx[k] + shift);
+            out_val.push(c_val[k]);
+        }
+    }
+    if out_idx.len() != total_entries {
+        bail!(
+            "SPK3 flat unpack length mismatch: {} != {total_entries}",
+            out_idx.len()
+        );
+    }
+    if (dec.scale - 1.0).abs() > f32::EPSILON {
+        for v in &mut out_val {
+            *v *= dec.scale;
+        }
+    }
+    if out_val.iter().any(|v| !v.is_finite()) {
+        bail!("non-finite value in decoded SPK3 delta");
+    }
+    Ok((out_idx, out_val))
+}
+
+/// Decodes a wire `SPK1` sparse delta container into ascending `(indices, values)`.
+pub fn decode_spk1(raw: &[u8], expected_model_size: usize) -> Result<(Vec<u32>, Vec<f32>)> {
+    if raw.len() < 12 || &raw[0..4] != SPK1_MAGIC {
+        bail!("invalid SPK1 magic or truncated header");
+    }
+    let count = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
+    let total = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
+    if total != expected_model_size {
+        bail!("SPK1 covers {total} params, expected {expected_model_size}");
+    }
+    let need = 12 + count * 6;
+    if raw.len() < need {
+        bail!("short SPK1 payload: {} < {need}", raw.len());
+    }
+    let idx_bytes = &raw[12..12 + count * 4];
+    let val_bytes = &raw[12 + count * 4..need];
+    let mut pairs: Vec<(u32, f32)> = Vec::with_capacity(count);
+    for i in 0..count {
+        let io = i * 4;
+        let idx = u32::from_le_bytes([
+            idx_bytes[io],
+            idx_bytes[io + 1],
+            idx_bytes[io + 2],
+            idx_bytes[io + 3],
+        ]);
+        if (idx as usize) >= total {
+            bail!("SPK1 index {idx} out of bounds for {total}");
+        }
+        let vo = i * 2;
+        let v = bf16::from_le_bytes([val_bytes[vo], val_bytes[vo + 1]]).to_f32();
+        if !v.is_finite() {
+            bail!("non-finite SPK1 value at entry {i}");
+        }
+        pairs.push((idx, v));
+    }
+    pairs.sort_unstable_by_key(|&(i, _)| i);
+    let mut indices = Vec::with_capacity(count);
+    let mut values = Vec::with_capacity(count);
+    for (i, v) in pairs {
+        indices.push(i);
+        values.push(v);
+    }
+    Ok((indices, values))
+}
+
+/// Decodes the coordinator's on-disk / BVD1 `bf16` engram tail:
+/// `<u32 n_rows> + <u32[n_rows] row_indices> + <bf16[n_rows, dim] row_values>`.
+pub fn decode_engram_bf16_tail(tail: &[u8], dim: usize) -> Result<(Vec<u32>, Vec<f32>)> {
+    if tail.len() < 4 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let n_rows = u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]) as usize;
+    if n_rows == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    if dim == 0 {
+        bail!("engram tail has {n_rows} rows but dim=0");
+    }
+    let idx_end = 4 + n_rows * 4;
+    let val_end = idx_end + n_rows * dim * 2;
+    if tail.len() < val_end {
+        bail!("truncated engram tail: {} < {val_end}", tail.len());
+    }
+    let mut rows = Vec::with_capacity(n_rows);
+    for i in 0..n_rows {
+        let o = 4 + i * 4;
+        rows.push(u32::from_le_bytes([
+            tail[o],
+            tail[o + 1],
+            tail[o + 2],
+            tail[o + 3],
+        ]));
+    }
+    let mut vals = Vec::with_capacity(n_rows * dim);
+    for chunk in tail[idx_end..val_end].chunks_exact(2) {
+        let v = bf16::from_le_bytes([chunk[0], chunk[1]]).to_f32();
+        if !v.is_finite() {
+            bail!("non-finite engram tail value");
+        }
+        vals.push(v);
+    }
+    Ok((rows, vals))
+}
+
 // ============================================================================
 // CrowdGPT v1.7 Engram Sparse Row Delta Codec (`bf16` and `q4` per-128-block)
 // Matches `crowdgpt/client/transfer/engram_delta.py` byte-for-byte!
@@ -851,5 +996,35 @@ mod tests {
         let nb: f64 = orig0.iter().map(|&b| f64::from(b).powi(2)).sum::<f64>().sqrt();
         let cos = dot / (na * nb).max(1e-12);
         assert!(cos > 0.99, "engram Q4 cosine too low: {cos}");
+    }
+
+    #[test]
+    fn spk1_and_engram_bf16_tail_decode_roundtrip() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(SPK1_MAGIC);
+        raw.extend_from_slice(&2u32.to_le_bytes());
+        raw.extend_from_slice(&16u32.to_le_bytes());
+        // Deliberately unsorted indices to test canonical sorting
+        raw.extend_from_slice(&10u32.to_le_bytes());
+        raw.extend_from_slice(&3u32.to_le_bytes());
+        raw.extend_from_slice(&bf16::from_f32(-0.25).to_le_bytes());
+        raw.extend_from_slice(&bf16::from_f32(0.5).to_le_bytes());
+        let (idx, vals) = decode_spk1(&raw, 16).unwrap();
+        assert_eq!(idx, vec![3, 10]);
+        assert!((vals[0] - 0.5).abs() < 1e-2);
+        assert!((vals[1] + 0.25).abs() < 1e-2);
+
+        let mut tail = Vec::new();
+        tail.extend_from_slice(&2u32.to_le_bytes());
+        tail.extend_from_slice(&1u32.to_le_bytes());
+        tail.extend_from_slice(&4u32.to_le_bytes());
+        for &v in &[0.125_f32, -0.5, 0.25, 0.75, -0.125, 0.5, -0.25, -0.75] {
+            tail.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+        }
+        let (rows, ev) = decode_engram_bf16_tail(&tail, 4).unwrap();
+        assert_eq!(rows, vec![1, 4]);
+        assert_eq!(ev.len(), 8);
+        assert!((ev[0] - 0.125).abs() < 1e-2);
+        assert!((ev[7] + 0.75).abs() < 1e-2);
     }
 }
