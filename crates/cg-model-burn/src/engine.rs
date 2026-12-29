@@ -481,14 +481,15 @@ impl BurnComputeEngine {
         let save_ffn_act_uncomp = (budget.vram_limit_bytes >= 36 * 1024 * 1024 * 1024)
             || (budget.vram_limit_bytes >= 14 * 1024 * 1024 * 1024 && tokens_per_step <= 2048);
 
-        // Exact measured weighted per-block cache footprint across DeltaNet (75%) + GQA (25%)
+        // Empirically calibrated weighted per-block cache footprint across DeltaNet (75%) + GQA (25%)
         // stages, INCLUDING DeltaNetSaved's 17 uncompressed WY tensors (26.13 B/elem alone!):
         // - DeltaNetBlockSaved: 56.8 B/elem raw (62.1 w/ ffn.act), 44.3 B/elem w/ INT8 compression.
         // - GqaBlockSaved:      28.0 B/elem raw (33.4 w/ ffn.act), 18.3 B/elem w/ INT8 compression.
-        // - Weighted average (75% DeltaNet + 25% GQA) + CubeCL PoolArena slab overhead:
-        //   * Uncompressed: 49.6 B/elem raw -> `54 B/elem` (54.9 -> `60 B/elem` w/ save_ffn_act).
-        //   * Compressed:   37.8 B/elem raw + dual-bucket PoolArena -> `43 B/elem`.
-        let uncomp_factor: u64 = if save_ffn_act_uncomp { 60 } else { 54 };
+        // - Validated against live RTX 5080 16 GB (Issue #574: 12 raw B=2 blocks = 15.28 GiB total)
+        //   and R9700 32 GB (28 raw B=2 blocks = 29.1 GiB total):
+        //   * Uncompressed: 49.6 B/elem raw + CubeCL PoolArena -> `52 B/elem` (`58 B/elem` w/ save_ffn_act).
+        //   * Opt-in INT8 compressed: 37.8 B/elem raw + dual-bucket PoolArena -> `43 B/elem`.
+        let uncomp_factor: u64 = if save_ffn_act_uncomp { 58 } else { 52 };
         let comp_factor: u64 = 43;
         let elem_base = (budget.micro_batch as u64)
             .saturating_mul(budget.seq_len as u64)
@@ -539,11 +540,14 @@ impl BurnComputeEngine {
         };
         let min_q8_limit: u64 = 11 * 1024 * 1024 * 1024;
         let min_bf16res_limit: u64 = (7.2 * 1024.0 * 1024.0 * 1024.0) as u64;
-        let usable_bytes = if budget.vram_limit_bytes >= 28 * 1024 * 1024 * 1024 {
-            // 32+ GB GPUs (R9700, RTX 5090, PRO 6000): ample fixed headroom -> 28/28 cached blocks
-            (budget.vram_limit_bytes as f64 * 0.92) as u64
+        let usable_bytes = if budget.vram_limit_bytes >= (30.8 * 1024.0 * 1024.0 * 1024.0) as u64 {
+            // 32+ GB Linux GPUs (R9700 31.4 GiB lim, PRO 6000): 26–28/28 uncompressed cached blocks (~29.1/31.9 GiB)
+            (budget.vram_limit_bytes as f64 * 0.94) as u64
+        } else if budget.vram_limit_bytes >= 28 * 1024 * 1024 * 1024 {
+            // 32 GB Windows GPUs (RTX 5090 30.4 GiB lim after 1.5 GiB WDDM reserve): ~22/28 raw blocks (+3 GiB margin)
+            (budget.vram_limit_bytes as f64 * 0.90) as u64
         } else if budget.vram_limit_bytes >= 20 * 1024 * 1024 * 1024 {
-            // 24 GB GPUs (RTX 3090/4090): FP32 GPU AdamW + ~12–14/28 cached blocks (~3 GiB safe margin)
+            // 24 GB GPUs (RTX 3090/4090): FP32 GPU AdamW + ~11–13/28 raw cached blocks (~3 GiB safe margin)
             (budget.vram_limit_bytes as f64 * 0.88) as u64
         } else if budget.vram_limit_bytes < (8.5 * 1024.0 * 1024.0 * 1024.0) as u64 {
             // 8 GB BF16 (`0` cached blocks): Linux (7.5 GiB lim -> 6.75 GiB usable) fits Bf16Residual8Bit
@@ -551,9 +555,9 @@ impl BurnComputeEngine {
             // stays safely on HostAdamW (~5.4/8.0 GiB) to prevent WDDM Shared GPU Memory spilling.
             (budget.vram_limit_bytes as f64 * 0.90) as u64
         } else {
-            // 10–16 GB GPUs (RTX 3080/4070/5070/4080/5080, RX 9070 XT): keep >=16% CubeCL PoolArena
-            // + transient headroom so Windows WDDM never spills to Shared GPU Memory (Issue #571).
-            (budget.vram_limit_bytes as f64 * 0.84) as u64
+            // 10–16 GB GPUs (RTX 3080/4070/5070/4080/5080, RX 9070 XT): keep >=14% CubeCL PoolArena
+            // + transient headroom so Windows WDDM never spills to Shared GPU Memory (Issues #571/#574).
+            (budget.vram_limit_bytes as f64 * 0.86) as u64
         };
 
         let gpu_optim_mode = if let Some(forced) = env_mode {
@@ -611,11 +615,10 @@ impl BurnComputeEngine {
         let uncomp_blocks = ((headroom / uncomp_per_block_bytes) as usize).min(eff_layers);
         let comp_blocks = ((headroom / comp_per_block_bytes) as usize).min(eff_layers);
 
-        // Only pay INT8 pack/unpack + dual-bucket PoolArena overhead when it unlocks >= 3 extra blocks.
-        let compress_saved_acts = match act_compress_env {
-            Some(v) => v,
-            None => uncomp_blocks < eff_layers && comp_blocks >= uncomp_blocks.saturating_add(3),
-        };
+        // Saved-activation INT8 compression is strictly opt-in (`CG_ACT_COMPRESS=1`) until
+        // pack/unpack kernels are rewritten with large vectorized CTAs and verified live
+        // (Issue #574: 128-elem CTAs added ~2.2 s/step overhead on RTX 5080).
+        let compress_saved_acts = act_compress_env.unwrap_or(false);
         let max_blocks = if let Some(forced) = forced_cache_blocks {
             forced.min(eff_layers)
         } else if compress_saved_acts {
@@ -4806,43 +4809,49 @@ mod preview_tests {
         assert_eq!(c8_lin, 0);
         assert!(!comp8_lin);
 
-        // 12 GB BF16 Windows (10.50 GiB) -> B=1 + Bf16Residual8Bit + safe uncompressed blocks (~6/28)
+        // 12 GB BF16 Windows (10.50 GiB) -> B=1 + Bf16Residual8Bit + safe uncompressed blocks (~7/28)
         let (m12_win, c12_win, comp12_win, _) = eval(10.50, "burn-cuda:0", PrecisionMode::Bf16);
         assert_eq!(m12_win, Some(GpuAdamWMode::Bf16Residual8Bit));
-        assert!(!comp12_win, "12 GB Windows should skip INT8 overhead when gain < 3 blocks");
-        assert!((5..=10).contains(&c12_win), "expected safe 5-10 cached blocks on 12 GB Win, got {c12_win}");
+        assert!(!comp12_win, "act_compress must be opt-in (off by default, Issue #574)");
+        assert!((6..=10).contains(&c12_win), "expected safe 6-10 raw cached blocks on 12 GB Win, got {c12_win}");
 
-        // 12 GB BF16 Linux (11.50 GiB) -> B=1 + Bf16Residual8Bit + INT8 compression (~12/28 blocks)
+        // 12 GB BF16 Linux (11.50 GiB) -> B=1 + Bf16Residual8Bit + uncompressed blocks (~10/28)
         let (m12_lin, c12_lin, comp12_lin, _) = eval(11.50, "burn-cuda:0", PrecisionMode::Bf16);
         assert_eq!(m12_lin, Some(GpuAdamWMode::Bf16Residual8Bit));
-        assert!(comp12_lin);
-        assert!((10..=16).contains(&c12_lin), "expected safe 10-16 cached blocks on 12 GB Linux, got {c12_lin}");
+        assert!(!comp12_lin, "act_compress must be opt-in (off by default, Issue #574)");
+        assert!((8..=13).contains(&c12_lin), "expected safe 8-13 raw cached blocks on 12 GB Linux, got {c12_lin}");
 
         // 16 GB RTX 5080 Windows (14.42 GiB after 1.5 GiB WDDM reserve) -> B=1 + FP32 grads + Bf16Residual8Bit
-        // + 16/28 compressed blocks (~13.3/15.6 GiB dedicated = +2.3 GiB WDDM safety margin, zero spill!)
+        // + ~15/28 UNCOMPRESSED blocks (~12.2/16.0 GiB total = +3.8 GiB WDDM margin, zero INT8 tax!)
         let (m16_win, c16_win, comp16_win, _) = eval(14.42, "burn-cuda:0", PrecisionMode::Bf16);
         assert_eq!(m16_win, Some(GpuAdamWMode::Bf16Residual8Bit));
-        assert!(comp16_win);
-        assert!((14..=18).contains(&c16_win), "expected WDDM-safe 14-18 cached blocks on 16 GB Win, got {c16_win}");
+        assert!(!comp16_win, "act_compress must be off by default on 16 GB (Issue #574)");
+        assert!((13..=17).contains(&c16_win), "expected WDDM-safe 13-17 raw cached blocks on 16 GB Win, got {c16_win}");
 
-        // 16 GB Linux (15.42 GiB) -> B=1 + FP32 grads + Bf16Residual8Bit + 20/28 compressed blocks
+        // 16 GB Linux (15.42 GiB) -> B=1 + FP32 grads + Bf16Residual8Bit + ~17/28 raw blocks
         let (m16_lin, c16_lin, comp16_lin, _) = eval(15.42, "burn-cuda:0", PrecisionMode::Bf16);
         assert_eq!(m16_lin, Some(GpuAdamWMode::Bf16Residual8Bit));
-        assert!(comp16_lin);
-        assert!((18..=22).contains(&c16_lin), "expected safe 18-22 cached blocks on 16 GB Linux, got {c16_lin}");
+        assert!(!comp16_lin);
+        assert!((15..=20).contains(&c16_lin), "expected safe 15-20 raw cached blocks on 16 GB Linux, got {c16_lin}");
 
-        // 24 GB GPU (RTX 3090/4090, 22.50 GiB Win / 23.50 GiB Lin) -> B=2 + FP32 GPU AdamW + 12–15/28 blocks (zero spill!)
+        // 24 GB GPU (RTX 3090/4090, 23.50 GiB Lin) -> B=2 + FP32 GPU AdamW + ~11/28 raw blocks (zero spill!)
         let (m24, c24, comp24, _) = eval(23.50, "burn-cuda:0", PrecisionMode::Bf16);
         assert_eq!(m24, Some(GpuAdamWMode::Fp32));
-        assert!(comp24);
-        assert!((12..=18).contains(&c24), "expected safe 12-18 cached blocks on 24 GB B=2, got {c24}");
+        assert!(!comp24);
+        assert!((10..=15).contains(&c24), "expected safe 10-15 raw cached blocks on 24 GB B=2, got {c24}");
 
-        // 32 GB R9700 / RTX 5090 -> B=2 + FP32 GPU AdamW + full 28/28 cached blocks with >=3 GiB safety margin
+        // 32 GB R9700 Linux (31.36 GiB) -> B=2 + FP32 GPU AdamW + 25–28/28 UNCOMPRESSED cached blocks
         let (m32, c32, comp32, save_act32) = eval(31.36, "burn-rocm:0", PrecisionMode::Bf16);
         assert_eq!(m32, Some(GpuAdamWMode::Fp32));
-        assert_eq!(c32, spec.effective_layers());
-        assert!(comp32);
+        assert!((25..=28).contains(&c32), "expected 25-28 raw blocks on 32 GB Linux R9700, got {c32}");
+        assert!(!comp32);
         assert!(!save_act32);
+
+        // 32 GB RTX 5090 Windows (30.40 GiB after 1.5 GiB WDDM reserve) -> 20–25/28 raw blocks (+3 GiB margin)
+        let (m32_win, c32_win, comp32_win, _) = eval(30.40, "burn-cuda:0", PrecisionMode::Bf16);
+        assert_eq!(m32_win, Some(GpuAdamWMode::Fp32));
+        assert!((20..=25).contains(&c32_win), "expected WDDM-safe 20-25 raw blocks on 32 GB Win, got {c32_win}");
+        assert!(!comp32_win);
 
         // 96 GB PRO 6000 -> B=2 + FP32 GPU AdamW + full 28/28 UNCOMPRESSED + save_ffn_act=true
         let (m96, c96, comp96, save_act96) = eval(95.50, "burn-cuda:0", PrecisionMode::Bf16);
