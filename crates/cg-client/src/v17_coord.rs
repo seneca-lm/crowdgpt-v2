@@ -561,6 +561,8 @@ pub struct V17BrokerEvalSpec {
     #[serde(default)]
     pub seed: u64,
     #[serde(default)]
+    pub slice_slot: Option<u64>,
+    #[serde(default)]
     pub window_count: usize,
     #[serde(default)]
     pub window_indices: Vec<usize>,
@@ -585,6 +587,8 @@ pub struct V17BrokerTrainEvalSpec {
     pub seq_len: Option<usize>,
     #[serde(default)]
     pub slot: u64,
+    #[serde(default)]
+    pub slice_slot: Option<u64>,
     #[serde(default)]
     pub cohort_mode: bool,
     #[serde(default)]
@@ -2959,10 +2963,11 @@ impl V17CoordinatorClient {
                 token_bytes: eval_spec.token_bytes,
                 ..Default::default()
             };
+            let eval_slot = eval_spec.slice_slot.unwrap_or(eval_spec.seed);
             let (eval_toks, _) = self
                 .fetch_token_slice(
                     &eval_ds,
-                    eval_spec.seed,
+                    eval_slot,
                     false,
                     eval_tps,
                     eval_spec.window_indices.len().max(1),
@@ -2997,10 +3002,11 @@ impl V17CoordinatorClient {
                         token_bytes: te.token_bytes,
                         ..Default::default()
                     };
+                    let train_slot = te.slice_slot.unwrap_or(te.slot);
                     let (t_toks, _) = self
                         .fetch_token_slice(
                             &t_ds,
-                            te.slot,
+                            train_slot,
                             te.cohort_mode,
                             t_tps,
                             te.steps.max(1),
@@ -3012,7 +3018,7 @@ impl V17CoordinatorClient {
                     if t_n_win == 0 {
                         None
                     } else {
-                        let mut order = CohortWindowOrder::new(te.slot, t_n_win);
+                        let mut order = CohortWindowOrder::new(train_slot, t_n_win);
                         let wins: Vec<Vec<i64>> = te
                             .window_indices
                             .iter()
@@ -3064,9 +3070,10 @@ impl V17CoordinatorClient {
             };
             let backend_label = self.backend_header_tag().to_owned();
             let cache_key = format!(
-                "{}|{}|{}|{:?}|{}|{}",
+                "{}|{}|{}|{}|{:?}|{}|{}",
                 rev,
                 eval_spec.chunk_idx,
+                eval_slot,
                 eval_spec.seed,
                 eval_spec.window_indices,
                 backend_label,
@@ -4996,15 +5003,31 @@ mod tests {
         }
         let poison_delta: Vec<f32> = honest_delta.iter().map(|&d| -4.0 * d).collect();
 
-        let make_bvd1 = |delta: &[f32]| -> (Vec<u8>, String) {
+        let eg_dim = spec.engram.as_ref().map(|e| e.dim).unwrap_or(0);
+        let eg_buckets = spec.engram.as_ref().map(|e| e.buckets).unwrap_or(0);
+        let make_bvd1 = |delta: &[f32], eg_sign: f32| -> (Vec<u8>, String) {
             let (spk2_bytes, _) = encode_spk2(delta, 0.25, None).unwrap();
+            let mut eg_tail = Vec::new();
+            if eg_dim > 0 && eg_buckets >= 2 {
+                let rows: [u32; 2] = [0, 1];
+                eg_tail.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+                for &r in &rows {
+                    eg_tail.extend_from_slice(&r.to_le_bytes());
+                }
+                for _ in 0..(rows.len() * eg_dim) {
+                    eg_tail.extend_from_slice(&bf16::from_f32(0.005 * eg_sign).to_le_bytes());
+                }
+            } else {
+                eg_tail.extend_from_slice(&0u32.to_le_bytes());
+            }
             let hdr = serde_json::json!({
                 "protocol": BROKER_VERIFY_PROTOCOL,
                 "modelSize": core_params,
                 "baseCodec": "sparse",
                 "baseBytes": spk2_bytes.len(),
-                "engramDim": 0,
-                "engramBuckets": 0,
+                "engramTailBytes": eg_tail.len(),
+                "engramDim": eg_dim,
+                "engramBuckets": eg_buckets,
             });
             let hb = serde_json::to_vec(&hdr).unwrap();
             let mut out = Vec::new();
@@ -5012,12 +5035,12 @@ mod tests {
             out.extend_from_slice(&(hb.len() as u32).to_le_bytes());
             out.extend_from_slice(&hb);
             out.extend_from_slice(&spk2_bytes);
-            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&eg_tail);
             let sha = hex::encode(Sha256::digest(&out));
             (out, sha)
         };
-        let (honest_bvd1, honest_sha) = make_bvd1(&honest_delta);
-        let (poison_bvd1, poison_sha) = make_bvd1(&poison_delta);
+        let (honest_bvd1, honest_sha) = make_bvd1(&honest_delta, 1.0);
+        let (poison_bvd1, poison_sha) = make_bvd1(&poison_delta, -1.0);
 
         // Save model_bf16 as safetensors via BurnComputeEngine helper? No — serve as raw flat blob
         // through /weights/model.bin? Even simpler: serve safetensors via save_hf_checkpoint!
@@ -5151,8 +5174,24 @@ mod tests {
                                 "tokenBytes": 2,
                                 "seqLen": seq_len,
                                 "seed": 0,
+                                "sliceSlot": 0,
                                 "windowCount": 4,
                                 "windowIndices": [0, 1, 2, 3]
+                            },
+                            "trainEval": {
+                                "chunkUrl": format!("{base_url}/chunks/chunk_0000.bin"),
+                                "chunkIdx": 0,
+                                "subChunkSize": 65536,
+                                "tokensPerSample": tps,
+                                "tokenBytes": 2,
+                                "seqLen": seq_len,
+                                "slot": 0,
+                                "sliceSlot": 0,
+                                "cohortMode": false,
+                                "steps": 6,
+                                "batchSize": 1,
+                                "windowCount": 2,
+                                "windowIndices": [0, 1]
                             }
                         }))
                     }
@@ -5268,6 +5307,26 @@ mod tests {
         assert!(
             d_poison > 0.2,
             "poisoned delta should spike loss, got d_poison={d_poison}"
+        );
+        // Verify trainEval probe losses were computed & submitted too
+        let mean_train_delta = |v: &serde_json::Value| -> f64 {
+            let b = v["trainBaseLosses"].as_array().unwrap();
+            let c = v["trainCandLosses"].as_array().unwrap();
+            assert_eq!(b.len(), 2);
+            assert_eq!(c.len(), 2);
+            b.iter()
+                .zip(c.iter())
+                .map(|(bv, cv)| cv.as_f64().unwrap() - bv.as_f64().unwrap())
+                .sum::<f64>()
+                / (b.len() as f64)
+        };
+        assert!(
+            mean_train_delta(&subs[0]) < -0.05,
+            "honest trainEval should drop loss"
+        );
+        assert!(
+            mean_train_delta(&subs[1]) > 0.2,
+            "poison trainEval should spike loss"
         );
 
         srv.abort();

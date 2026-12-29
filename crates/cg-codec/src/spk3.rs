@@ -585,10 +585,10 @@ pub fn decode_spk3(raw: &[u8]) -> Result<DecodedSpk3> {
     })
 }
 
-/// Decodes a wire `SPK3` container directly into strictly ascending full-model
-/// `(indices, values)` pairs matching `krum_stream.py::_parse_spk3` (with `scale` applied).
-pub fn decode_spk3_flat(raw: &[u8]) -> Result<(Vec<u32>, Vec<f32>)> {
-    let dec = decode_spk3(raw)?;
+/// Expands a parsed `DecodedSpk3` into strictly ascending full-model `(indices, values)`
+/// pairs (with `scale` applied). Factored out so unit tests can exercise arbitrary
+/// interleaved control layouts without allocating a 661M-parameter buffer.
+pub fn expand_spk3_flat(dec: &DecodedSpk3, expected_model_size: usize) -> Result<(Vec<u32>, Vec<f32>)> {
     let total_entries = dec.controls.len() + dec.compact.indices.len();
     let mut out_idx = Vec::with_capacity(total_entries);
     let mut out_val = Vec::with_capacity(total_entries);
@@ -604,7 +604,7 @@ pub fn decode_spk3_flat(raw: &[u8]) -> Result<(Vec<u32>, Vec<f32>)> {
             let src_hi = src_lo + seg_len;
             let lo = c_idx.partition_point(|&x| x < src_lo);
             let hi = c_idx.partition_point(|&x| x < src_hi);
-            let shift = start - src_lo;
+            let shift = pos - src_lo;
             for k in lo..hi {
                 out_idx.push(c_idx[k] + shift);
                 out_val.push(c_val[k]);
@@ -612,6 +612,12 @@ pub fn decode_spk3_flat(raw: &[u8]) -> Result<(Vec<u32>, Vec<f32>)> {
         }
         let ctrl_lo = removed as usize;
         let ctrl_hi = ctrl_lo + size as usize;
+        if ctrl_hi > dec.controls.len() {
+            bail!(
+                "SPK3 control span overflow: {ctrl_hi} > {}",
+                dec.controls.len()
+            );
+        }
         for (j, &v) in dec.controls[ctrl_lo..ctrl_hi].iter().enumerate() {
             out_idx.push(start + j as u32);
             out_val.push(v);
@@ -619,7 +625,7 @@ pub fn decode_spk3_flat(raw: &[u8]) -> Result<(Vec<u32>, Vec<f32>)> {
         removed += size;
         pos = start + size;
     }
-    if (pos as usize) < SPK3_MODEL_PARAMS {
+    if (pos as usize) < expected_model_size {
         let src_lo = pos - removed;
         let lo = c_idx.partition_point(|&x| x < src_lo);
         let shift = pos - src_lo;
@@ -643,6 +649,13 @@ pub fn decode_spk3_flat(raw: &[u8]) -> Result<(Vec<u32>, Vec<f32>)> {
         bail!("non-finite value in decoded SPK3 delta");
     }
     Ok((out_idx, out_val))
+}
+
+/// Decodes a wire `SPK3` container directly into strictly ascending full-model
+/// `(indices, values)` pairs matching `krum_stream.py::_parse_spk3` (with `scale` applied).
+pub fn decode_spk3_flat(raw: &[u8]) -> Result<(Vec<u32>, Vec<f32>)> {
+    let dec = decode_spk3(raw)?;
+    expand_spk3_flat(&dec, SPK3_MODEL_PARAMS)
 }
 
 /// Decodes a wire `SPK1` sparse delta container into ascending `(indices, values)`.
@@ -1026,5 +1039,55 @@ mod tests {
         assert_eq!(ev.len(), 8);
         assert!((ev[0] - 0.125).abs() < 1e-2);
         assert!((ev[7] + 0.75).abs() < 1e-2);
+    }
+
+    #[test]
+    fn spk3_flat_expansion_preserves_fp32_controls_order_and_scale() {
+        // Model layout: [0..8192) matrix A, [8192..8193) gate (-1.25e-8),
+        // [8193..8197) norm (0,1,2,3), [8197..16389) matrix B (all 2.0).
+        let compact_len = 16384usize;
+        let mut compact_delta = vec![1.0_f32; compact_len];
+        for v in &mut compact_delta[8192..] {
+            *v = 2.0;
+        }
+        let (spk2_raw, _) = encode_spk2(&compact_delta, 1.0 / 16.0, None).unwrap();
+        let compact = decode_spk2(&spk2_raw, compact_len).unwrap();
+        let dec = DecodedSpk3 {
+            scale: 0.5,
+            control_ranges: vec![(8192, 1), (8193, 4)],
+            controls: vec![-1.25e-8_f32, 0.0, 1.0, 2.0, 3.0],
+            compact,
+        };
+        let (idx, vals) = expand_spk3_flat(&dec, 16389).unwrap();
+
+        // Must be strictly ascending and within [0, 16389)
+        assert_eq!(idx.len(), dec.controls.len() + dec.compact.indices.len());
+        assert!(idx.windows(2).all(|w| w[0] < w[1]));
+        assert!(*idx.last().unwrap() < 16389);
+
+        // First gap [0..8192) must NOT be shifted past 8192!
+        let left_cnt = idx.iter().filter(|&&i| i < 8192).count();
+        assert_eq!(left_cnt, 512, "expected 512 compact entries in [0..8192), got {left_cnt}");
+        for (&i, &v) in idx.iter().zip(vals.iter()).filter(|&(&i, _)| i < 8192) {
+            assert!((v - 0.5).abs() < 1e-2, "left matrix coord {i} scaled wrong: {v}");
+        }
+
+        // Controls at 8192..8197 preserved losslessly in FP32 and scaled by 0.5
+        let gate_pos = idx.binary_search(&8192).expect("missing gate control 8192");
+        assert!((vals[gate_pos] - (-1.25e-8_f32 * 0.5)).abs() < 1e-13);
+        for k in 0..4u32 {
+            let p = idx.binary_search(&(8193 + k)).expect("missing norm control");
+            assert!((vals[p] - (k as f32) * 0.5).abs() < 1e-6);
+        }
+
+        // Trailing gap [8197..16389) shifted by +5 (removed controls) and scaled to 1.0
+        let right_cnt = idx.iter().filter(|&&i| i >= 8197).count();
+        assert_eq!(right_cnt, 512, "expected 512 compact entries in [8197..16389), got {right_cnt}");
+        for (&i, &v) in idx.iter().zip(vals.iter()).filter(|&(&i, _)| i >= 8197) {
+            assert!((v - 1.0).abs() < 1e-2, "right matrix coord {i} scaled wrong: {v}");
+        }
+
+        // Wire-level decode_spk3_flat rejects bad magic / truncated payloads cleanly
+        assert!(decode_spk3_flat(b"BAD!").is_err());
     }
 }
