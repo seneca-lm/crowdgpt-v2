@@ -35,7 +35,7 @@ use crate::ops::{apply_rope_cached, causal_attention_cached, proj_mixed, rms_nor
 use crate::safetensors_io::{
     SaveDType, load_hf_checkpoint, load_v17_flat_blobs, save_hf_checkpoint,
 };
-use crate::weights::{init_deterministic, parameter_layout};
+use crate::weights::init_deterministic;
 use anyhow::{Context, Result, bail};
 use burn::tensor::{
     DType, Device, Gradients, Tensor, TensorData, Transaction,
@@ -663,7 +663,6 @@ impl BurnComputeEngine {
             .map(|mode| GpuAdamW::with_mode(HostAdamWConfig::default(), mode));
 
         for pspec in param_specs {
-            let name = pspec.name;
             let numel = pspec.numel();
             let is_1d = pspec.is_1d_control;
             let shape_2d = if pspec.shape.len() == 2 {
@@ -671,6 +670,7 @@ impl BurnComputeEngine {
             } else {
                 None
             };
+            let name = pspec.name;
             let values = core_weights
                 .get(&name)
                 .with_context(|| format!("missing weight tensor '{name}'"))?;
