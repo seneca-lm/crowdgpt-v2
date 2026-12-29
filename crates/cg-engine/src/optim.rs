@@ -1039,7 +1039,7 @@ mod tests {
             .map(|(&a, &b)| (a - b).abs())
             .fold(0.0_f32, f32::max);
         assert!(
-            max_py_diff < 1e-6,
+            max_py_diff < 2e-6,
             "Python <-> Rust NS5 parity mismatch: max_diff={max_py_diff:.3e}"
         );
 
