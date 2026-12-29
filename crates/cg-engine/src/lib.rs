@@ -7,5 +7,7 @@ pub mod scaler;
 pub use budget::{VramBudgetPlan, VramBudgetPlanner};
 pub use device::{BackendChoice, EngineCapabilities, PrecisionMode};
 pub use engine_trait::{ComputeEngine, MicroStepReport, OptimizerStepReport, PreviewCard};
-pub use optim::{HostAdamW, HostAdamWConfig, PackedGradDType};
+pub use optim::{
+    HostAdamW, HostAdamWConfig, HostOptimMode, PackedGradDType, zeropower_via_newtonschulz5_f32,
+};
 pub use scaler::{GradScaler, GradScalerConfig};

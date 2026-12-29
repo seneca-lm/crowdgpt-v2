@@ -172,13 +172,20 @@ struct GoldenFixture {
 fn preset_spec(name: &str) -> Result<ModelSpec> {
     match name.to_ascii_lowercase().as_str() {
         "v17" | "crowd-v1.7" => Ok(ModelSpec::crowd_v1_7()),
+        "v18-gated" => {
+            let mut s = ModelSpec::crowd_v1_7();
+            s.gqa_output_gate = true;
+            Ok(s)
+        }
         "tiny" | "oracle" => Ok(ModelSpec::tiny_v1_7_oracle()),
         "tiny-moe-delta" => Ok(ModelSpec::tiny_v2_moe_oracle(MoeMode::FrozenAnchorDelta)),
+        "tiny-moe-option-a" => Ok(ModelSpec::tiny_v2_option_a_oracle()),
         "tiny-moe-sparse" => Ok(ModelSpec::tiny_v2_moe_oracle(MoeMode::TopKSparse)),
         "2b" | "dense2b" => Ok(ModelSpec::dense_2b_v2_candidate()),
         "moe4b" => Ok(ModelSpec::moe_4b_a1b_coarse()),
+        "moe4b-option-a" => Ok(ModelSpec::moe_4b_a1b_option_a()),
         other => bail!(
-            "unknown preset '{other}'; expected v17, tiny, tiny-moe-delta, tiny-moe-sparse, 2b, or moe4b"
+            "unknown preset '{other}'; expected v17, v18-gated, tiny, tiny-moe-delta, tiny-moe-option-a, tiny-moe-sparse, 2b, moe4b, or moe4b-option-a"
         ),
     }
 }

@@ -652,7 +652,7 @@ impl BurnComputeEngine {
             DType::F32
         };
 
-        let layout = parameter_layout(&spec);
+        let param_specs = crate::weights::parameter_specs(&spec);
         let mut is_1d_control = BTreeMap::new();
         let mut gpu_params = BTreeMap::new();
         let mut host_optim = HostAdamW::new(HostAdamWConfig::default());
@@ -662,7 +662,15 @@ impl BurnComputeEngine {
         let mut gpu_optim = gpu_optim_mode
             .map(|mode| GpuAdamW::with_mode(HostAdamWConfig::default(), mode));
 
-        for (name, numel, is_1d) in layout {
+        for pspec in param_specs {
+            let name = pspec.name;
+            let numel = pspec.numel();
+            let is_1d = pspec.is_1d_control;
+            let shape_2d = if pspec.shape.len() == 2 {
+                Some((pspec.shape[0], pspec.shape[1]))
+            } else {
+                None
+            };
             let values = core_weights
                 .get(&name)
                 .with_context(|| format!("missing weight tensor '{name}'"))?;
@@ -694,7 +702,7 @@ impl BurnComputeEngine {
                     g_opt.set_frozen(&name, true);
                 }
             } else {
-                host_optim.register(name.clone(), values.clone());
+                host_optim.register_with_shape(name.clone(), values.clone(), shape_2d);
                 if is_frozen {
                     host_optim.set_frozen(&name, true);
                 }
@@ -844,10 +852,23 @@ impl BurnComputeEngine {
             self.compress_saved_acts = false;
             self.grad_dtype = self.compute_dtype;
             if let Some(g_opt) = self.gpu_optim.take() {
+                let shape_map: BTreeMap<String, Option<(usize, usize)>> =
+                    crate::weights::parameter_specs(&self.spec)
+                        .into_iter()
+                        .map(|ps| {
+                            let s2 = if ps.shape.len() == 2 {
+                                Some((ps.shape[0], ps.shape[1]))
+                            } else {
+                                None
+                            };
+                            (ps.name, s2)
+                        })
+                        .collect();
                 let masters = g_opt.export_master_weights(&self.gpu_params);
                 for (name, vals) in masters {
                     let frozen = g_opt.slots.get(&name).is_some_and(|s| s.frozen);
-                    self.host_optim.register(name.clone(), vals);
+                    let shape_2d = shape_map.get(&name).copied().flatten();
+                    self.host_optim.register_with_shape(name.clone(), vals, shape_2d);
                     if frozen {
                         self.host_optim.set_frozen(&name, true);
                     }
@@ -920,6 +941,53 @@ impl BurnComputeEngine {
         apply(&mut self.host_optim.config);
         if let Some(g_opt) = self.gpu_optim.as_mut() {
             apply(&mut g_opt.config);
+        }
+    }
+
+    /// Configures `AdamW`, `Muon`, or `NorMuon` optimizer mode on `BurnComputeEngine`.
+    /// When `Muon` / `NorMuon` is requested while GPU-resident AdamW is active, cleanly migrates
+    /// master weights (with exact 2D matrix shapes & freeze flags) to `HostAdamW` so exact
+    /// Newton-Schulz-5 + per-row NorMuon runs with zero approximation drift.
+    pub fn set_optimizer_mode(
+        &mut self,
+        mode: cg_engine::HostOptimMode,
+        muon_lr: Option<f32>,
+        muon_weight_decay: Option<f32>,
+    ) {
+        if mode != cg_engine::HostOptimMode::AdamW && self.gpu_optim.is_some() {
+            if let Some(g_opt) = self.gpu_optim.take() {
+                let shape_map: BTreeMap<String, Option<(usize, usize)>> =
+                    crate::weights::parameter_specs(&self.spec)
+                        .into_iter()
+                        .map(|ps| {
+                            let s2 = if ps.shape.len() == 2 {
+                                Some((ps.shape[0], ps.shape[1]))
+                            } else {
+                                None
+                            };
+                            (ps.name, s2)
+                        })
+                        .collect();
+                let masters = g_opt.export_master_weights(&self.gpu_params);
+                for (name, vals) in masters {
+                    let frozen = g_opt.slots.get(&name).is_some_and(|s| s.frozen);
+                    let shape_2d = shape_map.get(&name).copied().flatten();
+                    self.host_optim.register_with_shape(name.clone(), vals, shape_2d);
+                    if frozen {
+                        self.host_optim.set_frozen(&name, true);
+                    }
+                }
+            }
+        }
+        self.host_optim.config.mode = mode;
+        if let Some(mlr) = muon_lr.filter(|x| x.is_finite() && *x > 0.0) {
+            self.host_optim.config.muon_lr = mlr;
+        }
+        if let Some(mwd) = muon_weight_decay.filter(|x| x.is_finite() && *x >= 0.0) {
+            self.host_optim.config.muon_weight_decay = mwd;
+        }
+        if let Some(g_opt) = self.gpu_optim.as_mut() {
+            g_opt.config.mode = mode;
         }
     }
 

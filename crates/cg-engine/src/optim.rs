@@ -11,6 +11,14 @@ pub enum PackedGradDType {
     Bf16,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum HostOptimMode {
+    #[default]
+    AdamW,
+    Muon,
+    NorMuon,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct HostAdamWConfig {
     pub lr: f32,
@@ -20,6 +28,37 @@ pub struct HostAdamWConfig {
     pub eps: f32,
     pub weight_decay: f32,
     pub grad_clip_norm: f32,
+    /// Optimizer family for eligible 2D projection matrices (`AdamW` default; `Muon` / `NorMuon`
+    /// applies Newton-Schulz-5 orthogonalization to 2D hidden matrices while keeping embeddings,
+    /// norms, routers, gates, alphas & Engram on AdamW — exact parity with `crowd_moe/muon.py`!).
+    #[serde(default)]
+    pub mode: HostOptimMode,
+    #[serde(default = "default_muon_lr")]
+    pub muon_lr: f32,
+    #[serde(default = "default_muon_momentum")]
+    pub muon_momentum: f32,
+    #[serde(default = "default_muon_ns_steps")]
+    pub muon_ns_steps: usize,
+    #[serde(default = "default_muon_norm_beta2")]
+    pub muon_norm_beta2: f32,
+    #[serde(default = "default_muon_weight_decay")]
+    pub muon_weight_decay: f32,
+}
+
+fn default_muon_lr() -> f32 {
+    3.0e-3
+}
+fn default_muon_momentum() -> f32 {
+    0.95
+}
+fn default_muon_ns_steps() -> usize {
+    5
+}
+fn default_muon_norm_beta2() -> f32 {
+    0.95
+}
+fn default_muon_weight_decay() -> f32 {
+    0.02
 }
 
 impl Default for HostAdamWConfig {
@@ -32,7 +71,119 @@ impl Default for HostAdamWConfig {
             eps: 1e-8,
             weight_decay: 0.1,
             grad_clip_norm: 1.0,
+            mode: HostOptimMode::AdamW,
+            muon_lr: default_muon_lr(),
+            muon_momentum: default_muon_momentum(),
+            muon_ns_steps: default_muon_ns_steps(),
+            muon_norm_beta2: default_muon_norm_beta2(),
+            muon_weight_decay: default_muon_weight_decay(),
         }
+    }
+}
+
+/// Computes approximate polar factor `U V^T` of a row-major `[rows, cols]` matrix `g` via quintic
+/// Newton-Schulz iterations (`a=3.4445, b=-4.7750, c=2.0315`), matching `crowd_moe/muon.py`!
+/// Always transposes internally when `rows > cols` so `NS5(G^T) == NS5(G)^T` (transpose equivariance)
+/// and handles zero/degenerate matrices safely.
+pub fn zeropower_via_newtonschulz5_f32(
+    g: &[f32],
+    rows: usize,
+    cols: usize,
+    steps: usize,
+    eps: f32,
+) -> Vec<f32> {
+    assert_eq!(g.len(), rows.saturating_mul(cols), "NS5 shape mismatch");
+    if rows == 0 || cols == 0 {
+        return Vec::new();
+    }
+    let norm_sq: f64 = g.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+    if !norm_sq.is_finite() || norm_sq <= 1e-30 {
+        return vec![0.0_f32; g.len()];
+    }
+    let inv_norm = (1.0 / (norm_sq.sqrt() + f64::from(eps))) as f32;
+
+    let transposed = rows > cols;
+    let (m, n) = if transposed { (cols, rows) } else { (rows, cols) };
+
+    // Copy & normalize into working row-major buffer `x [m, n]` (with `m <= n`).
+    let mut x = vec![0.0_f32; m * n];
+    if transposed {
+        for r in 0..rows {
+            for c in 0..cols {
+                x[c * n + r] = g[r * cols + c] * inv_norm;
+            }
+        }
+    } else {
+        for (dst, &src) in x.iter_mut().zip(g.iter()) {
+            *dst = src * inv_norm;
+        }
+    }
+
+    const A_COEF: f32 = 3.4445;
+    const B_COEF: f32 = -4.7750;
+    const C_COEF: f32 = 2.0315;
+
+    let mut a_mat = vec![0.0_f32; m * m];
+    let mut b_mat = vec![0.0_f32; m * m];
+    let mut x_next = vec![0.0_f32; m * n];
+
+    for _ in 0..steps {
+        // 1. Symmetric Gram matrix `A = X @ X^T` (`[m, m]`)
+        for i in 0..m {
+            let xi = &x[i * n..(i + 1) * n];
+            for j in i..m {
+                let xj = &x[j * n..(j + 1) * n];
+                let mut acc = 0.0_f32;
+                for k in 0..n {
+                    acc += xi[k] * xj[k];
+                }
+                a_mat[i * m + j] = acc;
+                a_mat[j * m + i] = acc;
+            }
+        }
+        // 2. Symmetric `B = b * A + c * (A @ A)` (`[m, m]`)
+        for i in 0..m {
+            let ai = &a_mat[i * m..(i + 1) * m];
+            for j in i..m {
+                let aj = &a_mat[j * m..(j + 1) * m];
+                let mut acc = 0.0_f32;
+                for k in 0..m {
+                    acc += ai[k] * aj[k];
+                }
+                let val = B_COEF * ai[j] + C_COEF * acc;
+                b_mat[i * m + j] = val;
+                b_mat[j * m + i] = val;
+            }
+        }
+        // 3. `X_next = a * X + B @ X` (`[m, n]`, inner contiguous `j` loop for SIMD auto-vec)
+        for i in 0..m {
+            let out_row = &mut x_next[i * n..(i + 1) * n];
+            let xi = &x[i * n..(i + 1) * n];
+            for j in 0..n {
+                out_row[j] = A_COEF * xi[j];
+            }
+            let bi = &b_mat[i * m..(i + 1) * m];
+            for k in 0..m {
+                let bik = bi[k];
+                let xk = &x[k * n..(k + 1) * n];
+                for j in 0..n {
+                    out_row[j] += bik * xk[j];
+                }
+            }
+        }
+        std::mem::swap(&mut x, &mut x_next);
+    }
+
+    if transposed {
+        let mut out = vec![0.0_f32; rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                out[r * cols + c] = x[c * n + r];
+            }
+        }
+        out
+    } else {
+        x
     }
 }
 
@@ -42,6 +193,10 @@ pub struct ParamSlot {
     pub m: Vec<f32>,
     pub v: Vec<f32>,
     pub grad: Vec<f32>,
+    /// Optional 2D `[out, in]` matrix dimensions (enables exact Muon / NorMuon orthogonalization!).
+    pub shape_2d: Option<(usize, usize)>,
+    /// Compact per-output-neuron variance tracker `[out]` allocated lazily only in `NorMuon` mode.
+    pub row_v: Vec<f32>,
     pub weight_decay: bool,
     pub is_engram: bool,
     pub frozen: bool,
@@ -54,6 +209,16 @@ pub struct ParamSlot {
 
 impl ParamSlot {
     pub fn new(name: String, initial: Vec<f32>, weight_decay: bool, is_engram: bool) -> Self {
+        Self::new_with_shape(name, initial, weight_decay, is_engram, None)
+    }
+
+    pub fn new_with_shape(
+        name: String,
+        initial: Vec<f32>,
+        weight_decay: bool,
+        is_engram: bool,
+        shape_2d: Option<(usize, usize)>,
+    ) -> Self {
         let len = initial.len();
         Self {
             name,
@@ -61,6 +226,8 @@ impl ParamSlot {
             m: vec![0.0; len],
             v: vec![0.0; len],
             grad: vec![0.0; len],
+            shape_2d,
+            row_v: Vec::new(),
             weight_decay,
             is_engram,
             frozen: false,
@@ -191,11 +358,29 @@ impl HostAdamW {
                 .any(|k| name.contains(k))
     }
 
+    /// Exact Muon/NorMuon 2D matrix eligibility manifest (matches `crowd_moe/muon.py` & Astra #003):
+    /// eligible iff `should_decay(name)` AND `shape_2d == Some((r, c))` with `r >= 2 && c >= 2`.
+    pub fn is_muon_eligible(name: &str, shape_2d: Option<(usize, usize)>) -> bool {
+        matches!(shape_2d, Some((r, c)) if r >= 2 && c >= 2) && Self::should_decay(name)
+    }
+
     pub fn register(&mut self, name: String, initial: Vec<f32>) {
+        self.register_with_shape(name, initial, None);
+    }
+
+    pub fn register_with_shape(
+        &mut self,
+        name: String,
+        initial: Vec<f32>,
+        shape_2d: Option<(usize, usize)>,
+    ) {
         let is_engram = name == "engram.table.weight";
         let wd = Self::should_decay(&name);
-        self.slots
-            .insert(name.clone(), ParamSlot::new(name, initial, wd, is_engram));
+        let valid_shape = shape_2d.filter(|&(r, c)| r.saturating_mul(c) == initial.len());
+        self.slots.insert(
+            name.clone(),
+            ParamSlot::new_with_shape(name, initial, wd, is_engram, valid_shape),
+        );
     }
 
     pub fn set_frozen(&mut self, name: &str, frozen: bool) {
@@ -393,6 +578,91 @@ impl HostAdamW {
             }
             slot.step_count += 1;
             slot.has_grad = false;
+
+            // Muon / NorMuon path for eligible 2D projection matrices (exact parity with `crowd_moe/muon.py`)!
+            if cfg.mode != HostOptimMode::AdamW && Self::is_muon_eligible(name, slot.shape_2d) {
+                let (rows, cols) = slot.shape_2d.unwrap();
+                let mom = cfg.muon_momentum;
+                let one_minus_m = 1.0 - mom;
+                let mut upd_in = vec![0.0_f32; slot.master.len()];
+                for ((m_ref, g_ref), u_out) in slot
+                    .m
+                    .iter_mut()
+                    .zip(slot.grad.iter_mut())
+                    .zip(upd_in.iter_mut())
+                {
+                    let g = *g_ref * eff_scale;
+                    *g_ref = 0.0;
+                    let buf = mom * *m_ref + one_minus_m * g;
+                    *m_ref = buf;
+                    // Nesterov momentum: `g.lerp(buf, mom)`
+                    *u_out = one_minus_m * g + mom * buf;
+                }
+
+                let mut orth = zeropower_via_newtonschulz5_f32(
+                    &upd_in,
+                    rows,
+                    cols,
+                    cfg.muon_ns_steps,
+                    1e-7,
+                );
+                // Moonlight / Kimi-K2 aspect-ratio RMS scaling: `0.2 * sqrt(max(rows, cols))`
+                let rms_scale = 0.2_f32 * (rows.max(cols) as f32).sqrt();
+                for x in &mut orth {
+                    *x *= rms_scale;
+                }
+
+                if cfg.mode == HostOptimMode::NorMuon {
+                    if slot.row_v.len() != rows {
+                        slot.row_v.resize(rows, 0.0);
+                    }
+                    let b2 = cfg.muon_norm_beta2;
+                    let one_minus_b2 = 1.0 - b2;
+                    let bc2_row = 1.0 - b2.powi(slot.step_count as i32);
+                    let inv_cols = 1.0 / (cols as f32);
+                    let mut pre_sq = 0.0_f64;
+                    for &x in &orth {
+                        pre_sq += f64::from(x) * f64::from(x);
+                    }
+                    let pre_norm = (pre_sq.sqrt() as f32).max(cfg.eps);
+
+                    let mut post_sq = 0.0_f64;
+                    for r in 0..rows {
+                        let row = &mut orth[r * cols..(r + 1) * cols];
+                        let mut rsq = 0.0_f32;
+                        for &x in row.iter() {
+                            rsq += x * x;
+                        }
+                        let rv = b2 * slot.row_v[r] + one_minus_b2 * (rsq * inv_cols);
+                        slot.row_v[r] = rv;
+                        let denom = (rv / bc2_row).sqrt() + cfg.eps;
+                        let inv_d = 1.0 / denom;
+                        for x in row.iter_mut() {
+                            *x *= inv_d;
+                            post_sq += f64::from(*x) * f64::from(*x);
+                        }
+                    }
+                    let post_norm = (post_sq.sqrt() as f32).max(cfg.eps);
+                    let renorm = pre_norm / post_norm;
+                    for x in &mut orth {
+                        *x *= renorm;
+                    }
+                }
+
+                let m_lr = cfg.muon_lr;
+                let decay_mul_m = 1.0 - m_lr * cfg.muon_weight_decay;
+                if cfg.muon_weight_decay > 0.0 {
+                    for (w, &u) in slot.master.iter_mut().zip(orth.iter()) {
+                        *w = *w * decay_mul_m - m_lr * u;
+                    }
+                } else {
+                    for (w, &u) in slot.master.iter_mut().zip(orth.iter()) {
+                        *w -= m_lr * u;
+                    }
+                }
+                return;
+            }
+
             let t = slot.step_count as i32;
             let bc1 = 1.0 - cfg.beta1.powi(t);
             let bc2 = 1.0 - cfg.beta2.powi(t);
@@ -693,5 +963,152 @@ mod tests {
         let (_nb, skipped_bad, _) = opt2.step_checked(1.0, Some((rows, cols, beta)), false);
         assert!(skipped_bad);
         assert_eq!(opt2.slots["embed_tokens.weight"].master, before);
+    }
+
+    #[test]
+    fn ns5_rectangular_nonsymmetric_square_rank1_zero_and_transpose_equivariance() {
+        let transpose = |a: &[f32], r: usize, c: usize| -> Vec<f32> {
+            let mut t = vec![0.0_f32; r * c];
+            for i in 0..r {
+                for j in 0..c {
+                    t[j * r + i] = a[i * c + j];
+                }
+            }
+            t
+        };
+
+        // 1. Zero matrix -> exact zero output (no NaN/Inf!)
+        let z = zeropower_via_newtonschulz5_f32(&vec![0.0_f32; 24], 4, 6, 5, 1e-7);
+        assert!(z.iter().all(|&x| x == 0.0));
+
+        // 2. Rectangular (4x10 & 10x4) + Nonsymmetric Square (8x8) transpose equivariance!
+        for (rows, cols, seed) in [(4usize, 10usize, 11u64), (10, 4, 22), (8, 8, 33)] {
+            let mut state = seed;
+            let g: Vec<f32> = (0..rows * cols)
+                .map(|i| {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407 + i as u64);
+                    (((state >> 40) as f32) / ((1u32 << 24) as f32)) * 2.0 - 1.0
+                })
+                .collect();
+            let o1 = zeropower_via_newtonschulz5_f32(&g, rows, cols, 5, 1e-7);
+            let gt = transpose(&g, rows, cols);
+            let o2 = zeropower_via_newtonschulz5_f32(&gt, cols, rows, 5, 1e-7);
+            let o2t = transpose(&o2, cols, rows);
+            let max_diff = o1
+                .iter()
+                .zip(o2t.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_diff < 1e-5,
+                "NS5 transpose equivariance failed for {rows}x{cols}: max_diff={max_diff:.3e}"
+            );
+            // Check approximate semi-orthogonality: `||O O^T - I||` small along shorter dim!
+            let m = rows.min(cols);
+            let (mat, n) = if rows <= cols { (&o1, cols) } else { (&o2, rows) };
+            for i in 0..m {
+                for j in 0..m {
+                    let dot: f32 = (0..n).map(|k| mat[i * n + k] * mat[j * n + k]).sum();
+                    let target = if i == j { 1.0_f32 } else { 0.0_f32 };
+                    assert!(
+                        (dot - target).abs() < 0.35,
+                        "NS5 polar orth deviation ({rows}x{cols}) at ({i},{j}): got {dot:.4}"
+                    );
+                }
+            }
+        }
+
+        // 3. Rank-1 matrix `u outer v`: polar factor must stay finite & aligned with `u outer v / (||u|| ||v||)`!
+        let u = [1.0_f32, -2.0, 0.5, 1.5];
+        let v = [0.3_f32, -0.7, 1.2, 0.4, -0.9, 0.8];
+        let mut r1 = vec![0.0_f32; 24];
+        for i in 0..4 {
+            for j in 0..6 {
+                r1[i * 6 + j] = u[i] * v[j];
+            }
+        }
+        let or1 = zeropower_via_newtonschulz5_f32(&r1, 4, 6, 5, 1e-7);
+        assert!(or1.iter().all(|x| x.is_finite()));
+        let dot: f32 = r1.iter().zip(or1.iter()).map(|(&a, &b)| a * b).sum();
+        let nr1: f32 = r1.iter().map(|&x| x * x).sum::<f32>().sqrt();
+        let nor1: f32 = or1.iter().map(|&x| x * x).sum::<f32>().sqrt();
+        assert!(dot / (nr1 * nor1) > 0.9999, "Rank-1 polar alignment broken!");
+    }
+
+    #[test]
+    fn host_muon_and_normuon_eligibility_inactive_expert_and_norm_preservation() {
+        // Eligibility manifest matches Astra #003 & crowd_moe/muon.py strictly:
+        assert!(HostAdamW::is_muon_eligible("core_blocks.0.moe.experts.0.gate_proj.weight", Some((8, 4))));
+        assert!(HostAdamW::is_muon_eligible("core_blocks.0.q_proj.weight", Some((8, 8))));
+        assert!(!HostAdamW::is_muon_eligible("embed_tokens.weight", Some((64, 8))));
+        assert!(!HostAdamW::is_muon_eligible("core_blocks.0.o_gate_proj.weight", Some((4, 8))));
+        assert!(!HostAdamW::is_muon_eligible("core_blocks.0.deltanet.alpha_proj.weight", Some((4, 8))));
+        assert!(!HostAdamW::is_muon_eligible("core_blocks.0.deltanet.beta_proj.weight", Some((4, 8))));
+        assert!(!HostAdamW::is_muon_eligible("core_blocks.0.moe.router.keys", Some((4, 8))));
+        assert!(!HostAdamW::is_muon_eligible("core_blocks.0.moe.router.load_bias", Some((4, 1))));
+        assert!(!HostAdamW::is_muon_eligible("core_blocks.0.moe.alpha", Some((2, 4))));
+
+        // Run NorMuon with 1 active expert matrix, 1 inactive expert matrix, and 1 control tensor!
+        let mut opt = HostAdamW::new(HostAdamWConfig {
+            mode: HostOptimMode::NorMuon,
+            lr: 1e-3,
+            muon_lr: 3e-3,
+            muon_weight_decay: 0.0,
+            grad_clip_norm: 0.0,
+            ..Default::default()
+        });
+        let init_e0: Vec<f32> = (0..32).map(|i| (i as f32) * 0.05 - 0.8).collect();
+        let init_e1: Vec<f32> = (0..32).map(|i| (i as f32) * -0.03 + 0.4).collect();
+        let init_ctrl = vec![0.25_f32; 16];
+        opt.register_with_shape("core_blocks.0.moe.experts.0.gate_proj.weight".into(), init_e0.clone(), Some((8, 4)));
+        opt.register_with_shape("core_blocks.0.moe.experts.1.gate_proj.weight".into(), init_e1.clone(), Some((8, 4)));
+        opt.register_with_shape("core_blocks.0.o_gate_proj.weight".into(), init_ctrl.clone(), Some((2, 8)));
+
+        let grad_e0: Vec<f32> = (0..32).map(|i| ((i * 7) % 13) as f32 * 0.1 - 0.6).collect();
+        let grad_ctrl = vec![0.1_f32; 16];
+        opt.accumulate("core_blocks.0.moe.experts.0.gate_proj.weight", &grad_e0);
+        opt.accumulate("core_blocks.0.o_gate_proj.weight", &grad_ctrl);
+        let (_, skipped, _) = opt.step_checked(1.0, None, false);
+        assert!(!skipped);
+
+        // Inactive expert 1 MUST stay bitwise identical with step_count == 0!
+        let s1 = &opt.slots["core_blocks.0.moe.experts.1.gate_proj.weight"];
+        assert_eq!(s1.master, init_e1);
+        assert_eq!(s1.step_count, 0);
+        assert!(s1.row_v.is_empty());
+
+        // Active expert 0 MUST have moved AND allocated row_v[8], AND step norm MUST match Muon pre-norm!
+        let s0 = &opt.slots["core_blocks.0.moe.experts.0.gate_proj.weight"];
+        assert_eq!(s0.step_count, 1);
+        assert_eq!(s0.row_v.len(), 8);
+        let delta_normuon: Vec<f32> = s0.master.iter().zip(init_e0.iter()).map(|(&a, &b)| a - b).collect();
+        let norm_nm: f32 = delta_normuon.iter().map(|&x| x * x).sum::<f32>().sqrt();
+        assert!(norm_nm > 1e-4);
+
+        // Compare Frobenius step norm against plain Muon (must match exact norm preservation!)
+        let mut opt_m = HostAdamW::new(HostAdamWConfig {
+            mode: HostOptimMode::Muon,
+            lr: 1e-3,
+            muon_lr: 3e-3,
+            muon_weight_decay: 0.0,
+            grad_clip_norm: 0.0,
+            ..Default::default()
+        });
+        opt_m.register_with_shape("core_blocks.0.moe.experts.0.gate_proj.weight".into(), init_e0.clone(), Some((8, 4)));
+        opt_m.accumulate("core_blocks.0.moe.experts.0.gate_proj.weight", &grad_e0);
+        let _ = opt_m.step_checked(1.0, None, false);
+        let norm_m: f32 = opt_m.slots["core_blocks.0.moe.experts.0.gate_proj.weight"]
+            .master
+            .iter()
+            .zip(init_e0.iter())
+            .map(|(&a, &b)| (a - b) * (a - b))
+            .sum::<f32>()
+            .sqrt();
+        assert!((norm_nm - norm_m).abs() < 1e-5, "NorMuon Frobenius norm drift: {norm_nm} vs {norm_m}");
+
+        // Control tensor `o_gate_proj.weight` MUST have used AdamW (not Muon, no row_v!)
+        let sc = &opt.slots["core_blocks.0.o_gate_proj.weight"];
+        assert!(sc.row_v.is_empty());
+        assert!((sc.master[0] - (0.25 - 1e-3)).abs() < 1e-5);
     }
 }
