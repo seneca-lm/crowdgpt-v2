@@ -68,6 +68,9 @@ const ASYNC_PEER_PROTOCOL: &str = "spk3-peer-v1";
 const CHECKPOINT_DIFF_CODEC: &str = "xor-zlib-v1";
 const CHECKPOINT_DIFF_BLOCK: usize = 256 * 1024;
 const CHECKPOINT_DIFF_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const DEFAULT_MAX_CACHED_REVISIONS: usize = 1;
+const DEFAULT_MAX_HF_CACHE_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+const STALE_TMP_AGE_SECS: u64 = 60 * 60;
 const DEFAULT_EMB_SHARED: f64 = 0.1;
 /// Exact UTC epoch ms for `2026-12-05T18:00:00Z` (matching `projection.py::_EMB_SHARED_AT`).
 const DEFAULT_EMB_SHARED_AT_MS: f64 = 1_796_493_600_000.0;
@@ -1220,7 +1223,10 @@ impl V17CoordinatorClient {
                                 )
                                 .await
                                 {
-                                    Ok((dst, patch_dl)) => return Ok((dst, base_dl + patch_dl)),
+                                    Ok((dst, patch_dl)) => {
+                                        record_role_anchor(&blobs_dir, role, &dst, &base_p);
+                                        return Ok((dst, base_dl + patch_dl));
+                                    }
                                     Err(err) if !diff.patch_only => {
                                         eprintln!(
                                             "[v17] checkpoint patch fallback to full download for {role}: {err}"
@@ -1282,9 +1288,17 @@ impl V17CoordinatorClient {
         println!("[progress] 100.0% ({mb:.1}/{tot_mb:.1} MB)");
 
         let dst = blobs_dir.join(format!("{role}__{actual_sha}__{}.safetensors", bytes.len()));
-        let tmp = blobs_dir.join(format!(".{role}__{actual_sha}.tmp"));
-        std::fs::write(&tmp, &bytes)?;
-        std::fs::rename(&tmp, &dst)?;
+        let tmp = blobs_dir.join(format!(
+            ".{role}__{actual_sha}.{}.tmp",
+            std::process::id()
+        ));
+        if let Err(err) = std::fs::write(&tmp, &bytes) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        atomic_install_blob(&tmp, &dst)?;
+        touch_mtime(&dst);
+        let _ = std::fs::remove_file(blobs_dir.join(format!("{role}.anchor")));
         Ok((dst, bytes.len()))
     }
 
@@ -1951,7 +1965,13 @@ impl V17CoordinatorClient {
             } else {
                 None
             };
-            load_v17_flat_blobs(&spec, &model_path, engram_path.as_deref())?
+            let loaded = load_v17_flat_blobs(&spec, &model_path, engram_path.as_deref())?;
+            let mut keep_paths: Vec<&Path> = vec![model_path.as_path()];
+            if let Some(ep) = engram_path.as_deref() {
+                keep_paths.push(ep);
+            }
+            prune_hf_weight_cache(&self.cfg.state_dir, &keep_paths);
+            loaded
         } else {
             let (c, e, dl) = self.fetch_inline_weights(&spec).await?;
             downloaded_bytes += dl;
@@ -2518,6 +2538,7 @@ impl V17CoordinatorClient {
     }
 
     pub async fn run_loop(&mut self) -> Result<()> {
+        prune_hf_weight_cache(&self.cfg.state_dir, &[]);
         let mut completed = 0usize;
         let mut consecutive_failures = 0usize;
         loop {
@@ -2786,6 +2807,7 @@ fn find_cached_blob(
                     continue;
                 }
             }
+            touch_mtime(&p);
             return Some(p);
         }
     }
@@ -2845,7 +2867,7 @@ fn reconstruct_checkpoint_diff(
         bail!("checkpoint diff size mismatch");
     }
     let mut base_file = std::fs::File::open(base_path)?;
-    let tmp_path = dest_path.with_extension("rebuild.tmp");
+    let tmp_path = dest_path.with_extension(format!("rebuild.{}.tmp", std::process::id()));
     let mut out_file = std::fs::File::create(&tmp_path)?;
 
     let mut old_hasher = Sha256::new();
@@ -2917,8 +2939,227 @@ fn reconstruct_checkpoint_diff(
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
-    std::fs::rename(&tmp_path, dest_path)?;
+    atomic_install_blob(&tmp_path, dest_path)?;
+    touch_mtime(dest_path);
     Ok(())
+}
+
+fn touch_mtime(path: &Path) {
+    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = f.set_modified(std::time::SystemTime::now());
+    }
+}
+
+fn atomic_install_blob(tmp_path: &Path, dest_path: &Path) -> Result<()> {
+    match std::fs::rename(tmp_path, dest_path) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            // Another concurrent GPU process may have finished installing the exact same
+            // content-addressed blob first (Windows rename fails with AlreadyExists).
+            if dest_path.is_file() {
+                let _ = std::fs::remove_file(tmp_path);
+                Ok(())
+            } else {
+                let _ = std::fs::remove_file(tmp_path);
+                Err(err.into())
+            }
+        }
+    }
+}
+
+/// Records the active checkpoint-diff anchor sidecar (`<role>.anchor`) in the exact two-line
+/// format used by upstream `crowdgpt/client/transfer/{weights,hf_cache}.py` so PyTorch and
+/// CrowdGPT v2 can share `checkpoints/hf_weights/blobs/` seamlessly.
+fn record_role_anchor(blobs_dir: &Path, role: &str, target_path: &Path, base_path: &Path) {
+    let (Some(target_name), Some(base_name)) = (
+        target_path.file_name().and_then(|s| s.to_str()),
+        base_path.file_name().and_then(|s| s.to_str()),
+    ) else {
+        return;
+    };
+    let anchor_path = blobs_dir.join(format!("{role}.anchor"));
+    let tmp = blobs_dir.join(format!(".{role}.anchor.{}.tmp", std::process::id()));
+    let body = format!("{target_name}\n{base_name}\n");
+    if std::fs::write(&tmp, body.as_bytes()).is_ok() {
+        let _ = std::fs::rename(&tmp, &anchor_path).or_else(|_| {
+            // On Windows, rename fails if destination already exists.
+            let _ = std::fs::remove_file(&anchor_path);
+            std::fs::rename(&tmp, &anchor_path)
+        });
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn read_role_anchor(blobs_dir: &Path, role: &str) -> Option<(String, String)> {
+    let raw = std::fs::read_to_string(blobs_dir.join(format!("{role}.anchor"))).ok()?;
+    let mut lines = raw.lines().map(str::trim).filter(|l| !l.is_empty());
+    let target = lines.next()?.to_owned();
+    let anchor = lines.next()?.to_owned();
+    Some((target, anchor))
+}
+
+/// Prunes old content-addressed Hugging Face weight blobs under `<state_dir>/hf_weights/blobs/`
+/// matching upstream `crowdgpt/client/transfer/hf_cache.py`:
+/// - removes legacy per-revision folders under `hf_weights/`
+/// - keeps the newest `CROWDGPT_HF_CACHE_KEEP` (default 1) blob(s) per role plus any active
+///   `keep_paths` and any active `<role>.anchor` base whose target is current
+/// - enforces the global size cap `CROWDGPT_HF_CACHE_MAX_GB` (default 6.0 GiB) by evicting
+///   oldest non-active blobs first
+/// - removes orphaned `*.tmp` / `*.part` files older than 1 hour (multi-GPU safe)
+fn prune_hf_weight_cache(state_dir: &Path, keep_paths: &[&Path]) {
+    let max_keep = std::env::var("CROWDGPT_HF_CACHE_KEEP")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(DEFAULT_MAX_CACHED_REVISIONS);
+    let max_bytes = std::env::var("CROWDGPT_HF_CACHE_MAX_GB")
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.5)
+        .map(|gb| (gb * (1024.0 * 1024.0 * 1024.0)) as u64)
+        .unwrap_or(DEFAULT_MAX_HF_CACHE_BYTES);
+    let _ = prune_hf_weight_cache_with_limits(
+        state_dir,
+        keep_paths,
+        max_keep,
+        max_bytes,
+        Duration::from_secs(STALE_TMP_AGE_SECS),
+    );
+}
+
+fn prune_hf_weight_cache_with_limits(
+    state_dir: &Path,
+    keep_paths: &[&Path],
+    max_keep_per_role: usize,
+    max_total_bytes: u64,
+    stale_tmp_age: Duration,
+) -> (usize, u64) {
+    let hf_root = state_dir.join("hf_weights");
+    if !hf_root.is_dir() {
+        return (0, 0);
+    }
+
+    let mut removed_files = 0usize;
+    let mut freed_bytes = 0u64;
+
+    // 1. Remove legacy per-revision folders (anything other than `blobs`)
+    if let Ok(entries) = std::fs::read_dir(&hf_root) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.is_dir() && ent.file_name().to_str() != Some("blobs") {
+                if std::fs::remove_dir_all(&p).is_ok() {
+                    println!(
+                        "[cache] removed legacy revision folder {}",
+                        ent.file_name().to_string_lossy()
+                    );
+                }
+            }
+        }
+    }
+
+    let blobs_dir = hf_root.join("blobs");
+    if !blobs_dir.is_dir() {
+        return (removed_files, freed_bytes);
+    }
+
+    let keep_names: std::collections::HashSet<String> = keep_paths
+        .iter()
+        .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(str::to_owned))
+        .collect();
+    let max_keep = max_keep_per_role.max(1);
+    let now = std::time::SystemTime::now();
+
+    // 2. Group *.safetensors blobs by role and collect stale *.tmp / *.part files
+    let mut groups: BTreeMap<String, Vec<(std::time::SystemTime, u64, String, PathBuf)>> =
+        BTreeMap::new();
+    if let Ok(entries) = std::fs::read_dir(&blobs_dir) {
+        for ent in entries.flatten() {
+            let name_os = ent.file_name();
+            let Some(name) = name_os.to_str() else {
+                continue;
+            };
+            let path = ent.path();
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            let sz = meta.len();
+
+            if name.ends_with(".safetensors") {
+                let role = name.split("__").next().unwrap_or("blob").to_owned();
+                groups
+                    .entry(role)
+                    .or_default()
+                    .push((mtime, sz, name.to_owned(), path));
+            } else if name.ends_with(".tmp") || name.ends_with(".part") {
+                if now.duration_since(mtime).unwrap_or_default() >= stale_tmp_age
+                    && std::fs::remove_file(&path).is_ok()
+                {
+                    removed_files += 1;
+                    freed_bytes += sz;
+                    println!("[cache] removed stale {name}");
+                }
+            }
+        }
+    }
+
+    // 3. Per-role pruning: keep newest `max_keep`, active `keep_names`, and active `<role>.anchor`
+    let mut survivors: Vec<(std::time::SystemTime, u64, String, PathBuf)> = Vec::new();
+    for (role, mut files) in groups {
+        files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.2.cmp(&a.2)));
+        let anchor_pair = read_role_anchor(&blobs_dir, &role);
+        let newest_name = files.first().map(|x| x.2.clone());
+
+        for (idx, item) in files.into_iter().enumerate() {
+            let keep_by_rank = idx < max_keep;
+            let keep_by_active = keep_names.contains(&item.2);
+            let keep_by_anchor = anchor_pair.as_ref().is_some_and(|(target, anchor)| {
+                newest_name.as_deref() == Some(target.as_str()) && item.2 == *anchor
+            });
+            if keep_by_rank || keep_by_active || keep_by_anchor {
+                survivors.push(item);
+            } else if std::fs::remove_file(&item.3).is_ok() {
+                removed_files += 1;
+                freed_bytes += item.1;
+                println!(
+                    "[cache] pruned old {role} weights ({:.0} MB)",
+                    (item.1 as f64) / (1024.0 * 1024.0)
+                );
+            } else {
+                // Keep in survivor list if still present (e.g. locked on Windows by another GPU)
+                if item.3.exists() {
+                    survivors.push(item);
+                }
+            }
+        }
+    }
+
+    // 4. Global size cap across all roles (oldest first, never deleting active `keep_names`)
+    survivors.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+    let mut total_bytes: u64 = survivors.iter().map(|x| x.1).sum();
+    for item in survivors {
+        if total_bytes <= max_total_bytes {
+            break;
+        }
+        if keep_names.contains(&item.2) {
+            continue;
+        }
+        if std::fs::remove_file(&item.3).is_ok() {
+            total_bytes = total_bytes.saturating_sub(item.1);
+            removed_files += 1;
+            freed_bytes += item.1;
+            println!(
+                "[cache] pruned {} for size cap ({:.0} MB)",
+                item.2,
+                (item.1 as f64) / (1024.0 * 1024.0)
+            );
+        }
+    }
+
+    (removed_files, freed_bytes)
 }
 
 /// Loads or creates the persistent machine ID in `<state_dir>/device_id.json`
@@ -3583,5 +3824,83 @@ mod tests {
         );
         assert_eq!(dc.chunk_idx, Some(1234));
         assert_eq!(dc.epoch, Some(3));
+    }
+
+    #[test]
+    fn prune_hf_weight_cache_bounds_blobs_respects_anchor_and_cleans_stale_tmp() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cg_hf_prune_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let blobs = tmp.join("hf_weights").join("blobs");
+        std::fs::create_dir_all(&blobs).unwrap();
+        let legacy_dir = tmp.join("hf_weights").join("old_rev_dir");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        std::fs::write(legacy_dir.join("stale.bin"), vec![1u8; 64]).unwrap();
+
+        let write_with_age = |name: &str, size: usize, age_secs: u64| -> PathBuf {
+            let p = blobs.join(name);
+            std::fs::write(&p, vec![0xABu8; size]).unwrap();
+            let t = std::time::SystemTime::now() - Duration::from_secs(age_secs);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+            p
+        };
+
+        // 4 model blobs (oldest -> newest) + 3 engram blobs
+        let m_old1 = write_with_age("model__1111__1024.safetensors", 1024, 400);
+        let m_anchor = write_with_age("model__2222__1024.safetensors", 1024, 300);
+        let m_old2 = write_with_age("model__3333__1024.safetensors", 1024, 200);
+        let m_cur = write_with_age("model__4444__1024.safetensors", 1024, 10);
+
+        let e_old = write_with_age("engram__aaaa__512.safetensors", 512, 300);
+        let e_cur = write_with_age("engram__bbbb__512.safetensors", 512, 10);
+
+        let stale_tmp = write_with_age(".model__9999.123.tmp", 256, 7200);
+        let fresh_tmp = write_with_age(".model__8888.456.tmp", 256, 5);
+
+        // Record active anchor pointing m_cur -> m_anchor
+        record_role_anchor(&blobs, "model", &m_cur, &m_anchor);
+
+        let (removed, freed) = prune_hf_weight_cache_with_limits(
+            &tmp,
+            &[m_cur.as_path(), e_cur.as_path()],
+            1,
+            10_000,
+            Duration::from_secs(3600),
+        );
+
+        assert!(!legacy_dir.exists(), "legacy revision dir should be removed");
+        assert!(!m_old1.exists() && !m_old2.exists(), "old model blobs pruned");
+        assert!(m_cur.exists(), "current model blob kept");
+        assert!(m_anchor.exists(), "active anchor base kept while target is current");
+        assert!(!e_old.exists() && e_cur.exists(), "only newest engram blob kept");
+        assert!(!stale_tmp.exists(), "stale >1h tmp file removed");
+        assert!(fresh_tmp.exists(), "fresh active tmp file preserved");
+        assert_eq!(removed, 4);
+        assert_eq!(freed, 1024 + 1024 + 512 + 256);
+
+        // Tight size cap evicts anchor first while NEVER deleting actively kept m_cur / e_cur
+        let (cap_removed, _) = prune_hf_weight_cache_with_limits(
+            &tmp,
+            &[m_cur.as_path(), e_cur.as_path()],
+            1,
+            1600,
+            Duration::from_secs(3600),
+        );
+        assert_eq!(cap_removed, 1);
+        assert!(!m_anchor.exists(), "anchor evicted under tight size cap");
+        assert!(m_cur.exists() && e_cur.exists(), "active keep_paths never deleted");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
