@@ -842,7 +842,7 @@ fn test_two_stage_dense_to_moe_and_python_specialist_transpose_parity() {
     let opt_a_spec = ModelSpec::tiny_v2_option_a_oracle();
     assert!(load_dense_v17_into_moe_spec(&dense_spec, &opt_a_spec, &model_blob, None, 11).is_err());
 
-    let (mut moe_core, loaded_eg) =
+    let (moe_core, loaded_eg) =
         load_dense_v17_into_moe_spec(&dense_spec, &opt_a_spec, &model_blob, Some(&engram_blob), 11).unwrap();
     assert_eq!(loaded_eg.unwrap(), engram_vec);
     assert_eq!(moe_core["embed_tokens.weight"], dense_core["embed_tokens.weight"]);
