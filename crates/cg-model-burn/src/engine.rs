@@ -3657,7 +3657,6 @@ impl BurnComputeEngine {
         }
         out
     }
-}
 
     /// Test/tuning helper controlling how many prefix blocks cache intermediates vs recompute.
     pub fn set_max_cached_fused_blocks(&mut self, n: usize) {

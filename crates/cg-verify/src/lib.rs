@@ -312,35 +312,34 @@ impl OuterNesterovState {
                 };
                 let n = cur_w.len();
                 let mut g_bar = vec![0.0_f32; n];
-                let mut any_nonzero_g = false;
+                let mut any_active_contrib = false;
 
                 for (idx, (delta_map, _base_step, w)) in accepted.iter().enumerate() {
-                    let alpha = (*w / denom) as f32;
                     let delta = &delta_map[k];
+                    // Gate activity PER CONTRIBUTION BEFORE delay compensation (Astra `idea_002` P0 fix!):
+                    // A stale worker with a wholly zero raw slice NEVER trained this expert and MUST
+                    // contribute neither raw delta nor `lambda * (base - cur)` compensation!
+                    if !delta.iter().any(|&x| x != 0.0) {
+                        continue;
+                    }
+                    any_active_contrib = true;
+                    let alpha = (*w / denom) as f32;
                     if let Some(base_map) = base_snaps[idx] {
                         let base_w = &base_map[k];
                         for j in 0..n {
                             let dc_term = dc_lambda * (base_w[j] - cur_w[j]);
-                            let term = alpha * (delta[j] + dc_term);
-                            if term != 0.0 {
-                                any_nonzero_g = true;
-                            }
-                            g_bar[j] += term;
+                            g_bar[j] += alpha * (delta[j] + dc_term);
                         }
                     } else {
                         for j in 0..n {
-                            let term = alpha * delta[j];
-                            if term != 0.0 {
-                                any_nonzero_g = true;
-                            }
-                            g_bar[j] += term;
+                            g_bar[j] += alpha * delta[j];
                         }
                     }
                 }
 
-                // Inactive expert fast-path: if incoming delta is exact 0 (e.g. expert not in subset),
-                // do NOT let old server velocity resurrect or drift the inactive expert, AND reuse Arc!
-                if !any_nonzero_g {
+                // Strict no-drift invariant: skip if no worker trained this tensor OR if active
+                // packets cancelled out identically (zero velocity resurrection, Arc reused!).
+                if !any_active_contrib || !g_bar.iter().any(|&x| x.abs() > 1e-12) {
                     return None;
                 }
 
@@ -463,17 +462,17 @@ pub fn layer1_cpu_filter(
             if d.len() != w.len() {
                 return Err((true, format!("tensor '{k}' len {} != {}", d.len(), w.len())));
             }
-            let is_frozen = state.frozen_keys.contains(k);
+            let must_be_zero = state.frozen_keys.contains(k) || k.ends_with(".moe.router.load_bias");
             let mut d_sq = 0.0_f64;
             let mut w_sq = 0.0_f64;
             for (&dv, &wv) in d.iter().zip(w.iter()) {
                 if !dv.is_finite() {
                     return Err((true, format!("non-finite (NaN/Inf) value in delta '{k}'")));
                 }
-                if is_frozen && dv != 0.0 {
+                if must_be_zero && dv != 0.0 {
                     return Err((
                         true,
-                        format!("frozen anchor tensor '{k}' modified in delta (val={dv:.3e})"),
+                        format!("immutable/selection-only tensor '{k}' modified in delta (val={dv:.3e})"),
                     ));
                 }
                 d_sq += f64::from(dv) * f64::from(dv);
@@ -611,13 +610,13 @@ pub fn layer2_canary_loss_gate(
     }
     let loss_before = sum_before / (canary_batches.len() as f64);
 
-    // 2. Build temporary probe weights `theta' = theta - eta_probe * delta` (zero-copy Arc for frozen keys!)
+    // 2. Build temporary probe weights `theta' = theta - eta_probe * delta` (zero-copy Arc for frozen/selection keys!)
     let probe_lr = cfg.canary_probe_lr;
     let probe_weights: BTreeMap<String, Arc<Vec<f32>>> = state
         .master
         .par_iter()
         .map(|(k, w)| {
-            if state.frozen_keys.contains(k) {
+            if state.frozen_keys.contains(k) || k.ends_with(".moe.router.load_bias") {
                 return (k.clone(), Arc::clone(w));
             }
             let d = &delta[k];
@@ -905,5 +904,69 @@ mod tests {
         assert_ne!(*state.master["core_blocks.0.moe.experts.0.down_proj.weight"], init["core_blocks.0.moe.experts.0.down_proj.weight"]);
         // Unique snapshot RAM growth MUST be strictly bounded to ONLY the 6 versions of expert 0 (6 * 256 * 4 = 6144 B)!
         assert_eq!(state.unique_snapshot_bytes() - bytes_step0, 6 * 256 * 4);
+    }
+
+    #[test]
+    fn stale_zero_expert_packet_never_wakes_velocity_via_delay_comp_and_cancellation_stays_exact() {
+        // Astra `idea_002` exact P0 falsifier:
+        // 1. Step 0->1: Worker A submits E=+0.01 (base_step=0) -> v1=0.01, w1=-0.0133.
+        // 2. Step 1->2: Stale Worker B (base_step=0, lag=1!) submits E=0.0, F=+0.01.
+        //    Expert E MUST NOT move via `lambda * (base_w - cur_w)` AND keeps exact weights,
+        //    velocity, and Arc pointer!
+        // 3. Step 2->3: Two active workers submit exact opposing +d and -d on E -> exact zero drift!
+        // 4. Step 3->4: Worker reactivates E (even with missing old base snapshot) -> updates cleanly!
+        let spec = ModelSpec::tiny_v2_option_a_oracle();
+        let mut init = BTreeMap::new();
+        let k_e = "core_blocks.0.moe.experts.0.down_proj.weight".to_owned();
+        let k_f = "core_blocks.0.moe.experts.1.down_proj.weight".to_owned();
+        init.insert(k_e.clone(), vec![0.0_f32; 64]);
+        init.insert(k_f.clone(), vec![0.0_f32; 64]);
+        init.insert("core_blocks.0.moe.router.load_bias".into(), vec![0.1_f32; 4]);
+
+        let mut state = OuterNesterovState::new_with_spec(0, &spec, init.clone(), 3);
+        let cfg = VerifyConfig::default(); // eta=0.7, beta=0.9, lambda=0.05
+
+        // Step 0 -> 1: Worker A updates E=+0.01
+        let mut d1 = BTreeMap::new();
+        d1.insert(k_e.clone(), vec![0.01_f32; 64]);
+        d1.insert(k_f.clone(), vec![0.0_f32; 64]);
+        d1.insert("core_blocks.0.moe.router.load_bias".into(), vec![0.0_f32; 4]);
+        state.apply_outer_nesterov(&[(&d1, 0, 1.0)], &cfg).unwrap();
+        let w_e1 = (*state.master[&k_e]).clone();
+        let v_e1 = state.velocity[&k_e].clone();
+        let ptr_e1 = Arc::as_ptr(&state.master[&k_e]);
+        assert!((w_e1[0] - (-0.0133)).abs() < 1e-6);
+
+        // Step 1 -> 2: Stale Worker B (base_step=0, lag=1!) submits E=0.0, F=+0.01!
+        let mut d2 = BTreeMap::new();
+        d2.insert(k_e.clone(), vec![0.0_f32; 64]);
+        d2.insert(k_f.clone(), vec![0.01_f32; 64]);
+        d2.insert("core_blocks.0.moe.router.load_bias".into(), vec![0.0_f32; 4]);
+        state.apply_outer_nesterov(&[(&d2, 0, 1.0)], &cfg).unwrap();
+        assert_eq!(*state.master[&k_e], w_e1, "Stale zero packet moved inactive expert E via DC!");
+        assert_eq!(state.velocity[&k_e], v_e1, "Stale zero packet mutated inactive expert E velocity!");
+        assert_eq!(Arc::as_ptr(&state.master[&k_e]), ptr_e1, "Stale zero packet broke Arc sharing!");
+        assert!((state.master[&k_f][0] - (-0.0133)).abs() < 1e-6);
+
+        // Step 2 -> 3: Exact opposing cancellation +d and -d on E (fresh base_step=2) -> zero drift!
+        let mut d3a = d2.clone();
+        d3a.insert(k_e.clone(), vec![0.02_f32; 64]);
+        d3a.insert(k_f.clone(), vec![0.0_f32; 64]);
+        let mut d3b = d2.clone();
+        d3b.insert(k_e.clone(), vec![-0.02_f32; 64]);
+        d3b.insert(k_f.clone(), vec![0.01_f32; 64]);
+        state
+            .apply_outer_nesterov(&[(&d3a, 2, 1.0), (&d3b, 2, 1.0)], &cfg)
+            .unwrap();
+        assert_eq!(*state.master[&k_e], w_e1, "Exact opposing cancellation moved E!");
+        assert_eq!(state.velocity[&k_e], v_e1, "Exact opposing cancellation mutated E velocity!");
+        assert_eq!(Arc::as_ptr(&state.master[&k_e]), ptr_e1);
+
+        // Step 3 -> 4: Reactivation on E with evicted/missing base_step=0 -> updates cleanly!
+        assert!(state.snapshot_for_step(0).is_none());
+        let mut d4 = d1.clone();
+        d4.insert(k_e.clone(), vec![0.005_f32; 64]);
+        state.apply_outer_nesterov(&[(&d4, 0, 1.0)], &cfg).unwrap();
+        assert_ne!(*state.master[&k_e], w_e1, "Reactivated expert E failed to update!");
     }
 }
