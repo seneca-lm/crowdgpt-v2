@@ -6,8 +6,13 @@
 //! `freeze_anchor` immutability, and HuggingFace `safetensors` checkpoint roundtrip equivalence.
 
 use cg_engine::{BackendChoice, ComputeEngine, GradScaler, GradScalerConfig, PrecisionMode, VramBudgetPlanner};
-use cg_model_burn::{BurnComputeEngine, SaveDType, open_device, weights::init_deterministic};
-use cg_proto::{ModelSpec, MoeMode};
+use cg_model_burn::{
+    BurnComputeEngine, SaveDType, import_python_specialist_package, load_dense_v17_into_moe_spec,
+    open_device,
+    safetensors_io::save_safetensors,
+    weights::{init_deterministic, parameter_specs},
+};
+use cg_proto::{AnchorFreezePolicy, ModelSpec, MoeInitMode, MoeMode};
 use std::collections::BTreeMap;
 
 fn make_tokens(vocab: usize, batch: usize, seq_len: usize) -> Vec<i64> {
@@ -540,4 +545,355 @@ fn test_host_grad_streaming_matches_gpu_grad_accum_across_microbatches() {
             .fold(0.0_f32, f32::max);
         assert!(max_d < 1e-6, "streamed master weight mismatch on '{k}': {max_d}");
     }
+}
+
+#[test]
+fn test_option_a_cosine_sigmoid_per_loop_alpha_max_gate_sum_and_domain_bce_gradcheck() {
+    // FP64 finite-difference gradcheck covering CosineSigmoid keys/bias, per_loop_alpha,
+    // active max_gate_sum cap (>1.0 sum across Top-2 sigmoids!), mean aux-loss & Domain BCE!
+    let mut spec = ModelSpec::tiny_v2_option_a_oracle();
+    spec.moe.as_mut().unwrap().anchor_freeze_policy = Some(AnchorFreezePolicy::None);
+    spec.moe.as_mut().unwrap().freeze_anchor = false;
+    spec.moe.as_mut().unwrap().init_mode = MoeInitMode::Random; // nonzero down_proj for task grad
+    spec.moe.as_mut().unwrap().max_gate_sum = Some(1.0); // triggers active cap when 2 sigmoids sum > 1!
+
+    let (batch, seq_len) = (1, 16);
+    let tokens = make_tokens(spec.vocab_size, batch, seq_len);
+    let dom_targets: Vec<f32> = (0..batch * seq_len).map(|i| if i % 2 == 0 { 1.0 } else { 0.0 }).collect();
+    let router_bce_w = 0.35_f32;
+    let (mut core, engram) = init_deterministic(&spec, 808);
+    activate_control_gates(&mut core);
+    // Give keys distinct norms & positive biases so Top-2 sigmoids sum > 1.0 (triggers max_gate_sum cap!)
+    for (k, v) in core.iter_mut() {
+        if k.ends_with(".moe.router.keys") {
+            for (i, x) in v.iter_mut().enumerate() {
+                *x = 0.45 * (((i as f32) * 0.73 + 0.21).sin());
+            }
+        } else if k.ends_with(".moe.router.bias") {
+            for (i, x) in v.iter_mut().enumerate() {
+                *x = 0.85 + 0.25 * (i as f32);
+            }
+        } else if k.ends_with(".moe.alpha") {
+            for (i, x) in v.iter_mut().enumerate() {
+                *x = 0.6 + 0.2 * (i as f32);
+            }
+        }
+    }
+
+    let mut eng = build_cpu_engine(&spec, core.clone(), engram.clone(), batch, seq_len);
+    let rep = eng
+        .forward_backward_microbatch_with_domain_targets(&tokens, batch, seq_len, Some(&dom_targets), router_bce_w)
+        .unwrap();
+    assert!(rep.total_loss.is_finite());
+    let g_map = eng.download_gpu_grads_f32();
+
+    // Verify ZERO .moe. tensors on entry_blocks (CoreAndExit placement!)
+    assert!(!core.keys().any(|k| k.starts_with("entry_blocks.") && k.contains(".moe.")));
+
+    let argmax_abs = |v: &[f32]| -> usize {
+        v.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    };
+    let active_e = (0..4usize)
+        .find(|e| {
+            g_map
+                .get(&format!("core_blocks.0.moe.experts.{e}.down_proj.weight"))
+                .is_some_and(|v| v.iter().any(|x| x.abs() > 1e-4))
+        })
+        .expect("at least one active expert on core_blocks.0");
+    let ex_down = format!("core_blocks.0.moe.experts.{active_e}.down_proj.weight");
+    let ex_gate = format!("core_blocks.0.moe.experts.{active_e}.gate_proj.weight");
+
+    let probes: Vec<(&str, usize)> = vec![
+        ("core_blocks.0.moe.router.keys", argmax_abs(&g_map["core_blocks.0.moe.router.keys"])),
+        ("core_blocks.0.moe.router.bias", argmax_abs(&g_map["core_blocks.0.moe.router.bias"])),
+        ("core_blocks.0.moe.alpha", argmax_abs(&g_map["core_blocks.0.moe.alpha"])),
+        (ex_down.as_str(), argmax_abs(&g_map[&ex_down])),
+        (ex_gate.as_str(), argmax_abs(&g_map[&ex_gate])),
+        ("exit_blocks.0.moe.router.keys", argmax_abs(&g_map["exit_blocks.0.moe.router.keys"])),
+        ("exit_blocks.0.moe.alpha", argmax_abs(&g_map["exit_blocks.0.moe.alpha"])),
+    ];
+
+    let eps = 2e-3_f32;
+    let mut core_mut = core.clone();
+    for &(name, idx) in &probes {
+        let ana = f64::from(g_map[name][idx]);
+        let orig = core_mut[name][idx];
+        core_mut.get_mut(name).unwrap()[idx] = orig + eps;
+        let mut ep = build_cpu_engine(&spec, core_mut.clone(), engram.clone(), batch, seq_len);
+        let lp = f64::from(
+            ep.forward_backward_microbatch_with_domain_targets(&tokens, batch, seq_len, Some(&dom_targets), router_bce_w)
+                .unwrap()
+                .total_loss,
+        );
+        core_mut.get_mut(name).unwrap()[idx] = orig - eps;
+        let mut em = build_cpu_engine(&spec, core_mut.clone(), engram.clone(), batch, seq_len);
+        let lm = f64::from(
+            em.forward_backward_microbatch_with_domain_targets(&tokens, batch, seq_len, Some(&dom_targets), router_bce_w)
+                .unwrap()
+                .total_loss,
+        );
+        core_mut.get_mut(name).unwrap()[idx] = orig;
+
+        let fd = (lp - lm) / (2.0 * f64::from(eps));
+        let err = (ana - fd).abs();
+        let bound = 1.5e-3 + 2.5e-2 * ana.abs().max(fd.abs());
+        assert!(
+            err <= bound,
+            "Option-A gradcheck failed on {name}[{idx}]: ana={ana:.6e} fd={fd:.6e} err={err:.3e} > bound={bound:.3e}"
+        );
+    }
+}
+
+#[test]
+fn test_option_a_full_anchor_bitwise_freeze_including_engram_and_zero_down_step0() {
+    // 1. Step-0 ZeroDown exact identity to pure dense anchor
+    let dense_spec = ModelSpec::tiny_v1_7_oracle();
+    let opt_a_spec = ModelSpec::tiny_v2_option_a_oracle();
+    let (batch, seq_len) = (1, 16);
+    let tokens = make_tokens(dense_spec.vocab_size, batch, seq_len);
+
+    let (dense_core, dense_engram) = init_deterministic(&dense_spec, 901);
+    let (mut opt_a_core, _) = init_deterministic(&opt_a_spec, 902);
+    for (k, v) in &dense_core {
+        opt_a_core.insert(k.clone(), v.clone());
+    }
+
+    let mut dense_eng = build_cpu_engine(&dense_spec, dense_core, dense_engram.clone(), batch, seq_len);
+    let mut opt_a_eng = build_cpu_engine(&opt_a_spec, opt_a_core, dense_engram, batch, seq_len);
+
+    let loss_dense = dense_eng.eval_loss_only(&tokens, batch, seq_len).unwrap();
+    let loss_opt_a = opt_a_eng.eval_loss_only(&tokens, batch, seq_len).unwrap();
+    assert!(
+        (loss_dense - loss_opt_a).abs() < 1e-6,
+        "ZeroDown Step-0 identity broken: dense={loss_dense} vs option_a={loss_opt_a}"
+    );
+
+    // 2. FullAnchor freeze across 2 optimizer steps (with Domain BCE driving router even at zero_down!)
+    let before = opt_a_eng.export_master_weights();
+    let dom_targets: Vec<f32> = (0..batch * seq_len).map(|i| if i % 2 == 0 { 1.0 } else { 0.0 }).collect();
+    for _ in 0..2 {
+        opt_a_eng.zero_grads();
+        opt_a_eng
+            .forward_backward_microbatch_with_domain_targets(&tokens, batch, seq_len, Some(&dom_targets), 0.35)
+            .unwrap();
+        let st = opt_a_eng.optimizer_step(1.0).unwrap();
+        assert!(!st.skipped_overflow);
+    }
+    let after = opt_a_eng.export_master_weights();
+
+    // EVERY non-MoE tensor (embeddings, attn, DeltaNet, dense FFN, norms, loop_cond, MTP, AND Host Engram!)
+    // MUST remain BITWISE IDENTICAL!
+    let mut frozen_count = 0usize;
+    for (k, wb) in &before {
+        if !k.contains(".moe.") || k.ends_with(".moe.router.load_bias") {
+            assert_eq!(wb, &after[k], "FullAnchor frozen/load_bias tensor '{k}' mutated!");
+            frozen_count += 1;
+        }
+    }
+    assert!(frozen_count > 30);
+    assert_eq!(before["engram.table.weight"], after["engram.table.weight"], "Host Engram drifted under FullAnchor!");
+    // Router keys & down_proj MUST have updated!
+    assert_ne!(before["core_blocks.0.moe.router.keys"], after["core_blocks.0.moe.router.keys"]);
+    assert_ne!(before["core_blocks.0.moe.router.bias"], after["core_blocks.0.moe.router.bias"]);
+}
+
+#[test]
+fn test_null_gate_exec_mode_cached_vs_recompute_vs_eval() {
+    // Astra Preflight A exact contract test:
+    // Single expert with nonzero down_proj and score ~0.4 (< null_threshold 0.5):
+    //   - TrainCached == TrainRecompute (exact same loss & nonzero router gradient!)
+    //   - Eval suppresses expert to 0.0 == exact dense anchor loss!
+    let dense_spec = ModelSpec::tiny_v1_7_oracle();
+    let mut spec = ModelSpec::tiny_v2_option_a_oracle();
+    {
+        let m = spec.moe.as_mut().unwrap();
+        m.num_experts = 1;
+        m.top_k = 1;
+        m.init_mode = MoeInitMode::Random;
+        m.null_threshold = 0.5;
+        m.use_load_bias = false;
+    }
+
+    let (batch, seq_len) = (1, 16);
+    let tokens = make_tokens(spec.vocab_size, batch, seq_len);
+    let (dense_core, dense_engram) = init_deterministic(&dense_spec, 955);
+    let (mut core, _) = init_deterministic(&spec, 956);
+    for (k, v) in &dense_core {
+        core.insert(k.clone(), v.clone());
+    }
+    // Set router keys tiny & bias = -0.4055 -> sigmoid(-0.4055) ~= 0.40 < 0.50!
+    for (k, v) in core.iter_mut() {
+        if k.ends_with(".moe.router.keys") {
+            for (i, x) in v.iter_mut().enumerate() {
+                *x = if i == 0 { 1.0 } else { 0.0 };
+            }
+        } else if k.ends_with(".moe.router.bias") {
+            v.fill(-0.4055_f32);
+        } else if k.ends_with(".moe.experts.0.down_proj.weight") {
+            for (i, x) in v.iter_mut().enumerate() {
+                *x = 0.15 * (((i as f32) * 0.37).sin());
+            }
+        }
+    }
+    // Use tiny router temperature so cosine variation keeps all scores strictly in (0.35, 0.45) < 0.5!
+    spec.moe.as_mut().unwrap().router_temperature = 0.05;
+
+    let mut eng_dense = build_cpu_engine(&dense_spec, dense_core, dense_engram.clone(), batch, seq_len);
+    let mut eng_cached = build_cpu_engine(&spec, core.clone(), dense_engram.clone(), batch, seq_len);
+    let mut eng_recomp = build_cpu_engine(&spec, core, dense_engram, batch, seq_len);
+    eng_cached.set_max_cached_fused_blocks(64);
+    eng_recomp.set_max_cached_fused_blocks(0);
+
+    // 1. Eval MUST suppress expert below threshold -> exact anchor loss!
+    let eval_dense = eng_dense.eval_loss_only(&tokens, batch, seq_len).unwrap();
+    let eval_moe = eng_cached.eval_loss_only(&tokens, batch, seq_len).unwrap();
+    assert!(
+        (eval_dense - eval_moe).abs() < 1e-6,
+        "Eval null-gate failed to suppress score~0.4 < 0.5: dense={eval_dense} vs moe={eval_moe}"
+    );
+
+    // 2. TrainCached & TrainRecompute MUST agree identically AND have nonzero router gradient!
+    let r_c = eng_cached.forward_backward_microbatch(&tokens, batch, seq_len).unwrap();
+    let r_r = eng_recomp.forward_backward_microbatch(&tokens, batch, seq_len).unwrap();
+    assert!((r_c.total_loss - r_r.total_loss).abs() < 1e-6, "Cached vs Recompute loss diverged!");
+    assert!((r_c.next_token_ce - eval_dense).abs() > 1e-4, "Training should retain smooth sigmoid below threshold!");
+
+    let gc = eng_cached.download_gpu_grads_f32();
+    let gr = eng_recomp.download_gpu_grads_f32();
+    let g_bias_c = &gc["core_blocks.0.moe.router.bias"];
+    let g_bias_r = &gr["core_blocks.0.moe.router.bias"];
+    assert!(g_bias_c[0].abs() > 1e-5, "Expected nonzero router bias grad in train: {:?}", g_bias_c);
+    assert!((g_bias_c[0] - g_bias_r[0]).abs() < 1e-6, "Cached vs Recompute router grad mismatch!");
+}
+
+#[test]
+fn test_v18_gqa_output_gate_step0_identity_and_fp64_gradcheck() {
+    let base_spec = ModelSpec::tiny_v1_7_oracle();
+    let mut gate_spec = ModelSpec::tiny_v1_7_oracle();
+    gate_spec.gqa_output_gate = true;
+
+    let (batch, seq_len) = (1, 16);
+    let tokens = make_tokens(base_spec.vocab_size, batch, seq_len);
+    let (base_core, base_engram) = init_deterministic(&base_spec, 960);
+    let (mut gate_core, _) = init_deterministic(&gate_spec, 961);
+    for (k, v) in &base_core {
+        gate_core.insert(k.clone(), v.clone());
+    }
+    // 1. Step-0 exact identity (`Wg == 0 -> 2*sigmoid(0) == 1.0`)
+    let mut eng_b = build_cpu_engine(&base_spec, base_core, base_engram.clone(), batch, seq_len);
+    let mut eng_g0 = build_cpu_engine(&gate_spec, gate_core.clone(), base_engram.clone(), batch, seq_len);
+    let lb = eng_b.eval_loss_only(&tokens, batch, seq_len).unwrap();
+    let lg0 = eng_g0.eval_loss_only(&tokens, batch, seq_len).unwrap();
+    assert!((lb - lg0).abs() < 1e-6, "v1.8 GQA output gate Step-0 identity failed: {lb} vs {lg0}");
+
+    // 2. Activate o_gate_proj slightly and run full FP64 FD gradcheck!
+    activate_control_gates(&mut gate_core);
+    for (k, v) in gate_core.iter_mut() {
+        if k.ends_with(".o_gate_proj.weight") {
+            for (i, x) in v.iter_mut().enumerate() {
+                *x = 0.08 * (((i as f32) * 0.43 + 0.1).sin());
+            }
+        }
+    }
+    let mut eng_g = build_cpu_engine(&gate_spec, gate_core.clone(), base_engram.clone(), batch, seq_len);
+    eng_g.forward_backward_microbatch(&tokens, batch, seq_len).unwrap();
+    let g_map = eng_g.download_gpu_grads_f32();
+    let argmax_abs = |v: &[f32]| -> usize {
+        v.iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).map(|(i, _)| i).unwrap_or(0)
+    };
+    let probes: Vec<(&str, usize)> = vec![
+        ("entry_blocks.0.o_gate_proj.weight", argmax_abs(&g_map["entry_blocks.0.o_gate_proj.weight"])),
+        ("entry_blocks.0.o_proj.weight", argmax_abs(&g_map["entry_blocks.0.o_proj.weight"])),
+        ("core_blocks.3.o_gate_proj.weight", argmax_abs(&g_map["core_blocks.3.o_gate_proj.weight"])),
+        ("exit_blocks.0.o_gate_proj.weight", argmax_abs(&g_map["exit_blocks.0.o_gate_proj.weight"])),
+    ];
+    assert_fd_gradcheck(&gate_spec, gate_core, base_engram, &tokens, batch, seq_len, &probes, 2e-3, 1.5e-3, 2.5e-2);
+}
+
+#[test]
+fn test_two_stage_dense_to_moe_and_python_specialist_transpose_parity() {
+    // Astra Preflight B exact test:
+    // 1. Two-stage legacy flat dense load -> MoE overlay (requiring Engram table!)
+    // 2. Python [E, in, out] -> Rust [out, in] transpose check on BOTH nonsymmetric square (64x64)
+    //    AND rectangular (64x48) experts, verifying exact forward math (no silent transpose)!
+    let tmp = std::env::temp_dir().join(format!("cg_opt_a_import_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let dense_spec = ModelSpec::tiny_v1_7_oracle();
+    let (dense_core, dense_engram) = init_deterministic(&dense_spec, 970);
+    let engram_vec = dense_engram.clone().unwrap();
+    let mut flat = Vec::new();
+    for p in parameter_specs(&dense_spec) {
+        flat.extend_from_slice(&dense_core[&p.name]);
+    }
+    let model_blob = tmp.join("model_v17.safetensors");
+    let engram_blob = tmp.join("engram_v17.safetensors");
+    let flat_shape = [flat.len()];
+    let eg_shape = [engram_vec.len()];
+    save_safetensors(&model_blob, &[("weights", &flat_shape, flat.as_slice(), SaveDType::F32)], None).unwrap();
+    save_safetensors(&engram_blob, &[("engram.table.weight", &eg_shape, engram_vec.as_slice(), SaveDType::F32)], None).unwrap();
+
+    // Missing Engram blob MUST error when Engram is enabled!
+    let opt_a_spec = ModelSpec::tiny_v2_option_a_oracle();
+    assert!(load_dense_v17_into_moe_spec(&dense_spec, &opt_a_spec, &model_blob, None, 11).is_err());
+
+    let (mut moe_core, loaded_eg) =
+        load_dense_v17_into_moe_spec(&dense_spec, &opt_a_spec, &model_blob, Some(&engram_blob), 11).unwrap();
+    assert_eq!(loaded_eg.unwrap(), engram_vec);
+    assert_eq!(moe_core["embed_tokens.weight"], dense_core["embed_tokens.weight"]);
+    assert!(moe_core["core_blocks.0.moe.experts.0.down_proj.weight"].iter().all(|&x| x == 0.0));
+
+    // Test Python specialist package import for BOTH nonsymmetric square (d_e = D = 64) and rectangular (d_e = 48)!
+    for de in [64usize, 48usize] {
+        let mut s = ModelSpec::tiny_v2_option_a_oracle();
+        s.moe.as_mut().unwrap().expert_intermediate_size = de;
+        let d = s.hidden_size; // 64
+        let (mut rs_core, _) = init_deterministic(&s, 971 + de as u64);
+
+        // Build synthetic Python package [E_pkg=1, in, out] with strictly nonsymmetric entries!
+        let mut py_owned: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+        for (py_key, slots) in [
+            ("core_0", 3usize), ("core_1", 3), ("core_2", 3), ("core_3", 3),
+            ("exit_0", 1), ("exit_1", 1),
+        ] {
+            let g_py: Vec<f32> = (0..d * de).map(|i| { let r = i / de; let c = i % de; (r as f32) * 0.013 - (c as f32) * 0.029 }).collect();
+            let u_py: Vec<f32> = (0..d * de).map(|i| { let r = i / de; let c = i % de; (r as f32) * 0.007 + (c as f32) * 0.019 }).collect();
+            let d_py: Vec<f32> = (0..de * d).map(|i| { let r = i / d; let c = i % d; (r as f32) * 0.023 - (c as f32) * 0.011 }).collect();
+            let k_py: Vec<f32> = (0..d).map(|c| (c as f32) * 0.03 + 0.1).collect();
+            let b_py = vec![0.42_f32];
+            let a_py: Vec<f32> = (0..slots).map(|lp| 0.5 + 0.3 * (lp as f32)).collect();
+            py_owned.push((format!("{py_key}.gate_proj"), vec![1, d, de], g_py));
+            py_owned.push((format!("{py_key}.up_proj"), vec![1, d, de], u_py));
+            py_owned.push((format!("{py_key}.down_proj"), vec![1, de, d], d_py));
+            py_owned.push((format!("{py_key}.router.keys"), vec![1, d], k_py));
+            py_owned.push((format!("{py_key}.router.bias"), vec![1], b_py));
+            py_owned.push((format!("{py_key}.alpha"), vec![slots, 1], a_py));
+        }
+        let pkg_path = tmp.join(format!("py_pkg_de{de}.safetensors"));
+        let refs: Vec<(&str, &[usize], &[f32], SaveDType)> = py_owned
+            .iter()
+            .map(|(n, sh, v)| (n.as_str(), sh.as_slice(), v.as_slice(), SaveDType::F32))
+            .collect();
+        save_safetensors(&pkg_path, &refs, None).unwrap();
+
+        import_python_specialist_package(&pkg_path, &s, &[2], &mut rs_core).unwrap();
+
+        // Independently verify Python x @ W_py == Rust x @ W_rs^T on a non-uniform vector x!
+        let x: Vec<f32> = (0..d).map(|i| ((i as f32) * 0.17).sin() + 0.2).collect();
+        let g_py = &py_owned[0].2; // [d, de]
+        let g_rs = &rs_core["core_blocks.0.moe.experts.2.gate_proj.weight"]; // [de, d]
+        for c in 0..de {
+            let py_y: f32 = (0..d).map(|r| x[r] * g_py[r * de + c]).sum();
+            let rs_y: f32 = (0..d).map(|r| x[r] * g_rs[c * d + r]).sum();
+            assert!((py_y - rs_y).abs() < 1e-5, "Transpose mismatch de={de} col={c}: py={py_y} vs rs={rs_y}");
+        }
+        // Verify alpha slot 2 copied into expert slot 2!
+        assert!((rs_core["core_blocks.0.moe.alpha"][2 * 4 + 2] - 1.1).abs() < 1e-6);
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
 }

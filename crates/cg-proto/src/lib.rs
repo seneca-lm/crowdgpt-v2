@@ -4,7 +4,10 @@ pub mod scheduler;
 pub mod ticket;
 
 pub use api::*;
-pub use model_spec::{BlockSection, EngramSpec, MoeMode, MoeSpec, ModelSpec};
+pub use model_spec::{
+    AnchorFreezePolicy, BlockSection, EngramSpec, ModelSpec, MoeInitMode, MoeMode, MoeRouterMode,
+    MoeSpec, MoeTargetSections,
+};
 pub use scheduler::{
     WallClockSchedulerConfig, compute_calibrated_local_steps, compute_staleness_weight,
     spot_audit_probability, update_trust_score,

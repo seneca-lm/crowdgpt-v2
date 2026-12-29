@@ -8,12 +8,13 @@
 //!   `engram__*.safetensors`) for seamless warm-start & production checkpoint verification.
 //! - Parallel `rayon` encoding/decoding across all CPU cores.
 
-use crate::weights::parameter_specs;
+use crate::weights::{init_deterministic, parameter_specs};
 use anyhow::{Context, Result, bail};
-use cg_proto::ModelSpec;
+use cg_proto::{ModelSpec, MoeRouterMode};
 use half::{bf16, f16};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
@@ -293,10 +294,10 @@ pub fn save_hf_checkpoint(
 }
 
 /// Encodes a full HuggingFace `model.safetensors` payload directly into an in-memory `Vec<u8>`
-/// (for zero-temp-file presigned HTTP/S3/R2 uploads in `cg-agg`).
-pub fn encode_hf_safetensors_bytes(
+/// (for zero-temp-file presigned HTTP/S3/R2 uploads in `cg-agg`). Accepts `Vec<f32>` or `Arc<Vec<f32>>`.
+pub fn encode_hf_safetensors_bytes<V: Borrow<Vec<f32>>>(
     spec: &ModelSpec,
-    weights: &BTreeMap<String, Vec<f32>>,
+    weights: &BTreeMap<String, V>,
     dtype: SaveDType,
     keep_controls_f32: bool,
 ) -> Result<Vec<u8>> {
@@ -314,9 +315,10 @@ pub fn encode_hf_safetensors_bytes(
     let mut ordered: Vec<(&[f32], SaveDType)> = Vec::with_capacity(specs.len() + 1);
     let mut offset = 0usize;
     for p in &specs {
-        let data = weights
+        let data: &[f32] = weights
             .get(&p.name)
-            .with_context(|| format!("missing weight '{}' during HF byte export", p.name))?;
+            .with_context(|| format!("missing weight '{}' during HF byte export", p.name))?
+            .borrow();
         let save_dt = if keep_controls_f32 && p.is_1d_control {
             SaveDType::F32
         } else {
@@ -329,10 +331,11 @@ pub fn encode_hf_safetensors_bytes(
             data_offsets: [offset, offset + nbytes],
         };
         header_map.insert(p.name.clone(), serde_json::to_value(entry)?);
-        ordered.push((data.as_slice(), save_dt));
+        ordered.push((data, save_dt));
         offset += nbytes;
     }
-    if let (Some(eg), Some(tbl)) = (&spec.engram, weights.get("engram.table.weight")) {
+    if let (Some(eg), Some(tbl_v)) = (&spec.engram, weights.get("engram.table.weight")) {
+        let tbl: &[f32] = tbl_v.borrow();
         let nbytes = tbl.len() * dtype.byte_width();
         let entry = TensorHeaderEntry {
             dtype: dtype.tag().into(),
@@ -340,7 +343,7 @@ pub fn encode_hf_safetensors_bytes(
             data_offsets: [offset, offset + nbytes],
         };
         header_map.insert("engram.table.weight".into(), serde_json::to_value(entry)?);
-        ordered.push((tbl.as_slice(), dtype));
+        ordered.push((tbl, dtype));
         offset += nbytes;
     }
 
@@ -386,7 +389,7 @@ pub fn decode_hf_safetensors_bytes(
         entries.push((clean, entry));
     }
 
-    let decoded: Vec<Result<(String, Vec<f32>)>> = entries
+    let decoded: Vec<Result<(String, Vec<usize>, Vec<f32>)>> = entries
         .into_par_iter()
         .map(|(name, entry)| {
             let [s, e] = entry.data_offsets;
@@ -398,29 +401,46 @@ pub fn decode_hf_safetensors_bytes(
             if vals.len() != expected {
                 bail!("tensor '{name}' decoded {} floats, expected {expected}", vals.len());
             }
-            Ok((name, vals))
+            Ok((name, entry.shape, vals))
         })
         .collect();
 
+    let mut shapes: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut map = BTreeMap::new();
     for r in decoded {
-        let (k, v) = r?;
+        let (k, sh, v) = r?;
+        shapes.insert(k.clone(), sh);
         map.insert(k, v);
     }
 
-    // Validate all required spec tensors exist with exact numel
+    // Validate all required spec tensors exist with EXACT true shape (catches silent transpose bugs!)
     for p in parameter_specs(spec) {
         let got = map
             .get(&p.name)
             .with_context(|| format!("missing tensor '{}' in safetensors buffer", p.name))?;
-        if got.len() != p.numel() {
-            bail!("tensor '{}' len {} != expected {}", p.name, got.len(), p.numel());
+        let got_shape = &shapes[&p.name];
+        if got.len() != p.numel() || got_shape != &p.shape {
+            bail!(
+                "tensor '{}' shape {:?} (len {}) != expected {:?} (len {})",
+                p.name,
+                got_shape,
+                got.len(),
+                p.shape,
+                p.numel()
+            );
         }
     }
     if let Some(eg) = &spec.engram {
         if let Some(tbl) = map.get("engram.table.weight") {
-            if tbl.len() != eg.buckets * eg.dim {
-                bail!("engram.table.weight len {} != {}", tbl.len(), eg.buckets * eg.dim);
+            let got_shape = &shapes["engram.table.weight"];
+            if tbl.len() != eg.buckets * eg.dim || got_shape != &vec![eg.buckets, eg.dim] {
+                bail!(
+                    "engram.table.weight shape {:?} (len {}) != expected [{}, {}]",
+                    got_shape,
+                    tbl.len(),
+                    eg.buckets,
+                    eg.dim
+                );
             }
         }
     }
@@ -479,14 +499,14 @@ pub fn load_hf_checkpoint(
             .remove(&p.name)
             .with_context(|| format!("missing tensor '{}' in checkpoint '{}'", p.name, path.display()))?;
         let expected = p.numel();
-        if vals.len() != expected {
+        if vals.len() != expected || shape != p.shape {
             bail!(
-                "tensor '{}' has {} elements (shape {:?}), expected {} (shape {:?})",
+                "tensor '{}' has shape {:?} ({} elems), expected shape {:?} ({} elems)",
                 p.name,
-                vals.len(),
                 shape,
-                expected,
-                p.shape
+                vals.len(),
+                p.shape,
+                expected
             );
         }
         core.insert(p.name, vals);
@@ -560,10 +580,214 @@ pub fn load_v17_flat_blobs(
             }
             Some(vals)
         }
-        _ => None,
+        (Some(_), None) => {
+            bail!(
+                "spec '{}' enables Engram but no engram_blob path was provided to load_v17_flat_blobs",
+                spec.name
+            );
+        }
+        (None, _) => None,
     };
 
     Ok((core, engram))
+}
+
+/// Two-stage legacy dense-to-MoE converter (Astra Preflight B):
+///   Stage 1: Strictly loads legacy flat dense v1.7 blobs against `dense_spec` (requiring Engram when enabled).
+///   Stage 2: Deterministically initializes `moe_spec` (e.g. `ZeroDown` + `init_alpha`) and overlays
+///            every dense anchor tensor by exact canonical name & shape, leaving ONLY new MoE tensors initialized!
+pub fn load_dense_v17_into_moe_spec(
+    dense_spec: &ModelSpec,
+    moe_spec: &ModelSpec,
+    model_blob: &Path,
+    engram_blob: Option<&Path>,
+    moe_init_seed: u64,
+) -> Result<(BTreeMap<String, Vec<f32>>, Option<Vec<f32>>)> {
+    let (dense_core, dense_engram) = load_v17_flat_blobs(dense_spec, model_blob, engram_blob)?;
+    let (mut moe_core, _moe_engram) = init_deterministic(moe_spec, moe_init_seed);
+
+    for (k, v) in dense_core {
+        let dst = moe_core
+            .get_mut(&k)
+            .with_context(|| format!("dense anchor key '{k}' not present in target MoE spec '{}'", moe_spec.name))?;
+        if dst.len() != v.len() {
+            bail!(
+                "dense->MoE shape mismatch on '{k}': dense={} vs moe={}",
+                v.len(),
+                dst.len()
+            );
+        }
+        *dst = v;
+    }
+    Ok((moe_core, dense_engram))
+}
+
+/// Transposes a row-major `[rows, cols]` matrix into `[cols, rows]`.
+pub fn transpose_2d(src: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    assert_eq!(src.len(), rows * cols);
+    let mut dst = vec![0.0_f32; rows * cols];
+    for r in 0..rows {
+        let row_base = r * cols;
+        for c in 0..cols {
+            dst[c * rows + r] = src[row_base + c];
+        }
+    }
+    dst
+}
+
+/// Imports a Python `crowd-moe-lab` specialist package (`crowd_moe/merge.py` safetensors format)
+/// into an already-initialized Rust `core` weight map!
+///
+/// Handles the exact Python->Rust layout conversion (Astra Preflight B):
+/// - Python stores batched `[E_pkg, in, out]` (`gate_proj`/`up_proj`: `[E_pkg, D, d_e]`, `down_proj`: `[E_pkg, d_e, D]`)
+/// - Rust stores per-expert `[out, in]` (`gate_proj`/`up_proj`: `[d_e, D]`, `down_proj`: `[D, d_e]`)
+/// - Strictly validates exact 3D/2D tensor shapes (never just element counts!), splits by expert slot,
+///   transposes ALL THREE projections, and copies `router.keys`, `router.bias`, and `alpha` faithfully!
+pub fn import_python_specialist_package(
+    pkg_path: &Path,
+    moe_spec: &ModelSpec,
+    target_expert_slots: &[usize],
+    core_weights: &mut BTreeMap<String, Vec<f32>>,
+) -> Result<()> {
+    let moe = moe_spec
+        .moe
+        .as_ref()
+        .context("import_python_specialist_package requires a MoE-enabled ModelSpec")?;
+    let d = moe_spec.hidden_size;
+    let de = moe.expert_intermediate_size;
+    let e_pkg = target_expert_slots.len();
+    if e_pkg == 0 {
+        bail!("target_expert_slots must be non-empty");
+    }
+    for &slot in target_expert_slots {
+        if slot >= moe.num_experts {
+            bail!("target expert slot {slot} >= num_experts {}", moe.num_experts);
+        }
+    }
+
+    let raw = load_safetensors_file(pkg_path)?;
+
+    let mut bank_pairs: Vec<(String, String, usize)> = Vec::new();
+    for i in 0..moe_spec.num_entry_layers {
+        if moe.applies_to_section(cg_proto::BlockSection::Entry) {
+            bank_pairs.push((format!("entry_{i}"), format!("entry_blocks.{i}"), 1));
+        }
+    }
+    for i in 0..moe_spec.num_core_layers {
+        if moe.applies_to_section(cg_proto::BlockSection::Core) {
+            bank_pairs.push((format!("core_{i}"), format!("core_blocks.{i}"), moe_spec.max_loops));
+        }
+    }
+    for i in 0..moe_spec.num_exit_layers {
+        if moe.applies_to_section(cg_proto::BlockSection::Exit) {
+            bank_pairs.push((format!("exit_{i}"), format!("exit_blocks.{i}"), 1));
+        }
+    }
+
+    for (py_key, rs_prefix, alpha_slots) in bank_pairs {
+        // 1. gate_proj & up_proj: Python [E_pkg, D, d_e] -> Rust [d_e, D] per expert
+        for proj in ["gate_proj", "up_proj"] {
+            let py_name = format!("{py_key}.{proj}");
+            let (sh, vals) = raw
+                .get(&py_name)
+                .with_context(|| format!("missing '{py_name}' in Python package '{}'", pkg_path.display()))?;
+            if sh != &vec![e_pkg, d, de] {
+                bail!(
+                    "Python '{py_name}' shape {:?} != expected [{e_pkg}, {d}, {de}]",
+                    sh
+                );
+            }
+            let slice_len = d * de;
+            for (pkg_e, &rust_slot) in target_expert_slots.iter().enumerate() {
+                let slice = &vals[pkg_e * slice_len..(pkg_e + 1) * slice_len];
+                let transposed = transpose_2d(slice, d, de); // [D, d_e] -> [d_e, D]
+                let rs_name = format!("{rs_prefix}.moe.experts.{rust_slot}.{proj}.weight");
+                let dst = core_weights
+                    .get_mut(&rs_name)
+                    .with_context(|| format!("missing Rust target '{rs_name}'"))?;
+                *dst = transposed;
+            }
+        }
+
+        // 2. down_proj: Python [E_pkg, d_e, D] -> Rust [D, d_e] per expert
+        {
+            let py_name = format!("{py_key}.down_proj");
+            let (sh, vals) = raw
+                .get(&py_name)
+                .with_context(|| format!("missing '{py_name}' in Python package '{}'", pkg_path.display()))?;
+            if sh != &vec![e_pkg, de, d] {
+                bail!(
+                    "Python '{py_name}' shape {:?} != expected [{e_pkg}, {de}, {d}]",
+                    sh
+                );
+            }
+            let slice_len = de * d;
+            for (pkg_e, &rust_slot) in target_expert_slots.iter().enumerate() {
+                let slice = &vals[pkg_e * slice_len..(pkg_e + 1) * slice_len];
+                let transposed = transpose_2d(slice, de, d); // [d_e, D] -> [D, d_e]
+                let rs_name = format!("{rs_prefix}.moe.experts.{rust_slot}.down_proj.weight");
+                let dst = core_weights
+                    .get_mut(&rs_name)
+                    .with_context(|| format!("missing Rust target '{rs_name}'"))?;
+                *dst = transposed;
+            }
+        }
+
+        // 3. Router keys [E_pkg, D] & bias [E_pkg]
+        if moe.router_mode == MoeRouterMode::CosineSigmoid {
+            let k_name = format!("{py_key}.router.keys");
+            let (k_sh, k_vals) = raw
+                .get(&k_name)
+                .with_context(|| format!("missing '{k_name}' in Python package"))?;
+            if k_sh != &vec![e_pkg, d] {
+                bail!("Python '{k_name}' shape {:?} != expected [{e_pkg}, {d}]", k_sh);
+            }
+            let rs_keys = core_weights
+                .get_mut(&format!("{rs_prefix}.moe.router.keys"))
+                .context("missing Rust router.keys")?;
+            for (pkg_e, &rust_slot) in target_expert_slots.iter().enumerate() {
+                rs_keys[rust_slot * d..(rust_slot + 1) * d]
+                    .copy_from_slice(&k_vals[pkg_e * d..(pkg_e + 1) * d]);
+            }
+
+            let b_name = format!("{py_key}.router.bias");
+            let (b_sh, b_vals) = raw
+                .get(&b_name)
+                .with_context(|| format!("missing '{b_name}' in Python package"))?;
+            if b_sh != &vec![e_pkg] {
+                bail!("Python '{b_name}' shape {:?} != expected [{e_pkg}]", b_sh);
+            }
+            let rs_bias = core_weights
+                .get_mut(&format!("{rs_prefix}.moe.router.bias"))
+                .context("missing Rust router.bias")?;
+            for (pkg_e, &rust_slot) in target_expert_slots.iter().enumerate() {
+                rs_bias[rust_slot] = b_vals[pkg_e];
+            }
+        }
+
+        // 4. Per-loop alpha [slots, E_pkg] -> Rust [slots, E_total]
+        if moe.per_loop_alpha {
+            let a_name = format!("{py_key}.alpha");
+            let (a_sh, a_vals) = raw
+                .get(&a_name)
+                .with_context(|| format!("missing '{a_name}' in Python package"))?;
+            if a_sh != &vec![alpha_slots, e_pkg] {
+                bail!(
+                    "Python '{a_name}' shape {:?} != expected [{alpha_slots}, {e_pkg}]",
+                    a_sh
+                );
+            }
+            let rs_alpha = core_weights
+                .get_mut(&format!("{rs_prefix}.moe.alpha"))
+                .context("missing Rust moe.alpha")?;
+            for lp in 0..alpha_slots {
+                for (pkg_e, &rust_slot) in target_expert_slots.iter().enumerate() {
+                    rs_alpha[lp * moe.num_experts + rust_slot] = a_vals[lp * e_pkg + pkg_e];
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

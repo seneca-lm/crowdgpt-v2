@@ -1,4 +1,4 @@
-use cg_proto::{BlockSection, ModelSpec, MoeMode};
+use cg_proto::{BlockSection, ModelSpec, MoeInitMode, MoeMode, MoeRouterMode};
 use std::collections::BTreeMap;
 
 /// Canonical parameter descriptor with exact HuggingFace multi-dimensional tensor shape.
@@ -102,6 +102,9 @@ pub fn parameter_specs(spec: &ModelSpec) -> Vec<ParamSpec> {
                 push(format!("{prefix}.q_norm.weight"), vec![hd], true);
                 push(format!("{prefix}.k_norm.weight"), vec![hd], true);
             }
+            if spec.gqa_output_gate {
+                push(format!("{prefix}.o_gate_proj.weight"), vec![nh, d], true);
+            }
         }
         if has_dense_anchor {
             push(format!("{prefix}.gate_proj.weight"), vec![ff, d], false);
@@ -109,10 +112,25 @@ pub fn parameter_specs(spec: &ModelSpec) -> Vec<ParamSpec> {
             push(format!("{prefix}.down_proj.weight"), vec![d, ff], false);
         }
         if let Some(moe) = &spec.moe {
-            if moe.mode != MoeMode::Dense {
+            if moe.applies_to_section(section) {
                 let eff = moe.expert_intermediate_size;
-                // Keep router weights in FP32 for stable softmax routing
-                push(format!("{prefix}.moe.router.weight"), vec![moe.num_experts, d], true);
+                // Keep all router & alpha control tensors in FP32 (`is_1d_control = true`)
+                match moe.router_mode {
+                    MoeRouterMode::Softmax => {
+                        push(format!("{prefix}.moe.router.weight"), vec![moe.num_experts, d], true);
+                    }
+                    MoeRouterMode::CosineSigmoid => {
+                        push(format!("{prefix}.moe.router.keys"), vec![moe.num_experts, d], true);
+                        push(format!("{prefix}.moe.router.bias"), vec![moe.num_experts], true);
+                        if moe.use_load_bias {
+                            push(format!("{prefix}.moe.router.load_bias"), vec![moe.num_experts], true);
+                        }
+                    }
+                }
+                if moe.per_loop_alpha {
+                    let slots = if section == BlockSection::Core { spec.max_loops } else { 1 };
+                    push(format!("{prefix}.moe.alpha"), vec![slots, moe.num_experts], true);
+                }
                 for e in 0..moe.num_experts {
                     push(
                         format!("{prefix}.moe.experts.{e}.gate_proj.weight"),
@@ -187,6 +205,12 @@ pub fn parameter_layout(spec: &ModelSpec) -> Vec<(String, usize, bool)> {
 pub fn init_deterministic(spec: &ModelSpec, seed: u64) -> (BTreeMap<String, Vec<f32>>, Option<Vec<f32>>) {
     use rayon::prelude::*;
     let layout = parameter_layout(spec);
+    let moe_zero_down = spec
+        .moe
+        .as_ref()
+        .is_some_and(|m| m.init_mode == MoeInitMode::ZeroDown);
+    let moe_init_alpha = spec.moe.as_ref().map_or(1.0_f32, |m| m.init_alpha);
+    let kaiming_std = 1.0_f32 / (spec.hidden_size.max(1) as f32).sqrt();
     let pairs: Vec<(String, Vec<f32>)> = layout
         .into_par_iter()
         .enumerate()
@@ -208,15 +232,30 @@ pub fn init_deterministic(spec: &ModelSpec, seed: u64) -> (BTreeMap<String, Vec<
                 || name == "loop_cond.loop_emb"
                 || name == "engram.gate"
                 || name.ends_with("v_res_alpha")
+                || name.ends_with(".o_gate_proj.weight")
+                || name.ends_with(".moe.router.load_bias")
             {
                 vec![0.0_f32; numel]
+            } else if name.ends_with(".moe.router.bias") {
+                // Match Python CosineSigmoidRouter default init_bias = -1.0 (starts conservative/null on OOD)
+                vec![-1.0_f32; numel]
+            } else if name.ends_with(".moe.alpha") {
+                vec![moe_init_alpha; numel]
+            } else if moe_zero_down && name.contains(".moe.experts.") && name.ends_with(".down_proj.weight") {
+                // Bit-exact Step-0 identity to the frozen anchor!
+                vec![0.0_f32; numel]
+            } else if moe_zero_down && name.contains(".moe.experts.") && (name.ends_with(".gate_proj.weight") || name.ends_with(".up_proj.weight")) {
+                (0..numel).map(|_| rng.normal(kaiming_std)).collect()
             } else if name == "loop_cond.loop_alpha" {
                 vec![0.8_f32; numel]
             } else if name.ends_with("alpha_proj.bias") {
                 vec![2.8_f32; numel]
             } else if name.ends_with("beta_proj.bias") {
                 vec![-1.6_f32; numel]
-            } else if name == "engram.proj.weight" || name.ends_with(".moe.router.weight") {
+            } else if name == "engram.proj.weight"
+                || name.ends_with(".moe.router.weight")
+                || name.ends_with(".moe.router.keys")
+            {
                 (0..numel).map(|_| rng.normal(0.01)).collect()
             } else {
                 (0..numel).map(|_| rng.normal(0.02)).collect()

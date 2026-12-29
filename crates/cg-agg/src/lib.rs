@@ -96,9 +96,9 @@ impl AggRunner {
             init_weights.insert("engram.table.weight".into(), eg);
         }
         let max_snaps = (verify_cfg.scheduler.max_lag as usize) + 4;
-        let outer = OuterNesterovState::new(
+        let outer = OuterNesterovState::new_with_spec(
             initial_step,
-            spec.spec_sha256(),
+            &spec,
             init_weights,
             max_snaps,
         );

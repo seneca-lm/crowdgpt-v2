@@ -18,13 +18,15 @@ use cg_data::TokenShard;
 use cg_engine::ComputeEngine;
 use cg_model_burn::BurnComputeEngine;
 use cg_proto::{
-    DeltaVerdict, JobTicket, SignedTicket, TicketVerifier, VerificationLayer,
+    DeltaVerdict, JobTicket, ModelSpec, SignedTicket, TicketVerifier, VerificationLayer,
     WallClockSchedulerConfig, compute_staleness_weight, spot_audit_probability,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, VecDeque};
+use std::borrow::Borrow;
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifyConfig {
@@ -74,27 +76,37 @@ impl Default for VerifyConfig {
 }
 
 /// Computes global L2 norm across all tensors in parallel.
-pub fn global_l2_norm(tensors: &BTreeMap<String, Vec<f32>>) -> f64 {
+pub fn global_l2_norm<V: Borrow<Vec<f32>> + Sync>(tensors: &BTreeMap<String, V>) -> f64 {
     let sq: f64 = tensors
         .par_iter()
-        .map(|(_, v)| v.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>())
+        .map(|(_, v)| {
+            let s: &[f32] = v.borrow();
+            s.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>()
+        })
         .sum();
     sq.sqrt()
 }
 
-/// Computes global cosine similarity between two identically keyed tensor maps in parallel.
-pub fn global_cosine(
-    a: &BTreeMap<String, Vec<f32>>,
-    b: &BTreeMap<String, Vec<f32>>,
-) -> Result<f64> {
-    let keys: Vec<&String> = a.keys().collect();
+/// Computes global cosine similarity between two tensor maps across all keys of `b` (or both).
+pub fn global_cosine<V1, V2>(
+    a: &BTreeMap<String, V1>,
+    b: &BTreeMap<String, V2>,
+) -> Result<f64>
+where
+    V1: Borrow<Vec<f32>> + Sync,
+    V2: Borrow<Vec<f32>> + Sync,
+{
+    let keys: Vec<&String> = b.keys().collect();
     let (dot, na, nb) = keys
         .par_iter()
         .try_fold(
             || (0.0_f64, 0.0_f64, 0.0_f64),
             |(mut d, mut sa, mut sb), &k| -> Result<(f64, f64, f64)> {
-                let va = &a[k];
-                let vb = b.get(k).with_context(|| format!("missing tensor '{k}' in cosine"))?;
+                let va: &[f32] = a
+                    .get(k)
+                    .with_context(|| format!("missing tensor '{k}' in cosine LHS"))?
+                    .borrow();
+                let vb: &[f32] = b[k].borrow();
                 if va.len() != vb.len() {
                     bail!("cosine len mismatch on '{k}': {} vs {}", va.len(), vb.len());
                 }
@@ -137,13 +149,20 @@ pub fn should_spot_audit(
 }
 
 /// Stateful Semi-Async DiLoCo v2 FP32 Master + Delay-Compensated Outer-Nesterov Aggregator.
+///
+/// Uses **copy-on-write `Arc<Vec<f32>>` per tensor** across `master` and all `snapshots` so frozen
+/// anchor weights and inactive expert slices share a SINGLE host-RAM allocation across the entire
+/// snapshot retention window (solving the 178 GiB full-clone server RAM blocker on 4B-A1B MoE!).
 pub struct OuterNesterovState {
     pub global_step: u64,
     pub model_spec_sha256: String,
-    pub master: BTreeMap<String, Vec<f32>>,
+    pub master: BTreeMap<String, Arc<Vec<f32>>>,
+    /// Outer velocity allocated ONLY for active trainable keys (frozen anchor & `load_bias` omitted!).
     pub velocity: BTreeMap<String, Vec<f32>>,
+    /// Frozen anchor tensor keys validated as exact-zero in Layer 1 and skipped during outer merges.
+    pub frozen_keys: BTreeSet<String>,
     /// Recent master weight snapshots keyed by step for Delay Compensation, Spot-Audits & Diffs.
-    snapshots: VecDeque<(u64, BTreeMap<String, Vec<f32>>)>,
+    snapshots: VecDeque<(u64, BTreeMap<String, Arc<Vec<f32>>>)>,
     max_snapshots: usize,
 }
 
@@ -154,23 +173,66 @@ impl OuterNesterovState {
         initial_master: BTreeMap<String, Vec<f32>>,
         max_snapshots: usize,
     ) -> Self {
-        let velocity: BTreeMap<String, Vec<f32>> = initial_master
+        Self::new_with_frozen(
+            initial_step,
+            model_spec_sha256,
+            initial_master,
+            BTreeSet::new(),
+            max_snapshots,
+        )
+    }
+
+    /// Spec-aware constructor enforcing `ModelSpec::is_param_frozen` (incl. `FullAnchor` + Host Engram!).
+    pub fn new_with_spec(
+        initial_step: u64,
+        spec: &ModelSpec,
+        initial_master: BTreeMap<String, Vec<f32>>,
+        max_snapshots: usize,
+    ) -> Self {
+        let frozen_keys: BTreeSet<String> = initial_master
+            .keys()
+            .filter(|k| spec.is_param_frozen(k))
+            .cloned()
+            .collect();
+        Self::new_with_frozen(
+            initial_step,
+            spec.spec_sha256(),
+            initial_master,
+            frozen_keys,
+            max_snapshots,
+        )
+    }
+
+    pub fn new_with_frozen(
+        initial_step: u64,
+        model_spec_sha256: String,
+        initial_master: BTreeMap<String, Vec<f32>>,
+        frozen_keys: BTreeSet<String>,
+        max_snapshots: usize,
+    ) -> Self {
+        let master: BTreeMap<String, Arc<Vec<f32>>> = initial_master
+            .into_iter()
+            .map(|(k, v)| (k, Arc::new(v)))
+            .collect();
+        let velocity: BTreeMap<String, Vec<f32>> = master
             .iter()
+            .filter(|(k, _)| !frozen_keys.contains(*k) && !k.ends_with(".moe.router.load_bias"))
             .map(|(k, v)| (k.clone(), vec![0.0_f32; v.len()]))
             .collect();
         let mut snapshots = VecDeque::new();
-        snapshots.push_back((initial_step, initial_master.clone()));
+        snapshots.push_back((initial_step, master.clone()));
         Self {
             global_step: initial_step,
             model_spec_sha256,
-            master: initial_master,
+            master,
             velocity,
+            frozen_keys,
             snapshots,
             max_snapshots: max_snapshots.max(2),
         }
     }
 
-    pub fn snapshot_for_step(&self, step: u64) -> Option<&BTreeMap<String, Vec<f32>>> {
+    pub fn snapshot_for_step(&self, step: u64) -> Option<&BTreeMap<String, Arc<Vec<f32>>>> {
         self.snapshots
             .iter()
             .rev()
@@ -178,13 +240,35 @@ impl OuterNesterovState {
             .map(|(_, w)| w)
     }
 
+    /// Counts distinct backing `Vec<f32>` allocations in bytes across `master` + all retained `snapshots`
+    /// (verifies bounded copy-on-write host RAM across retention windows!).
+    pub fn unique_snapshot_bytes(&self) -> usize {
+        let mut seen: HashSet<*const Vec<f32>> = HashSet::new();
+        let mut bytes = 0usize;
+        let mut visit = |m: &BTreeMap<String, Arc<Vec<f32>>>| {
+            for v in m.values() {
+                if seen.insert(Arc::as_ptr(v)) {
+                    bytes += v.len() * std::mem::size_of::<f32>();
+                }
+            }
+        };
+        visit(&self.master);
+        for (_, snap) in &self.snapshots {
+            visit(snap);
+        }
+        bytes
+    }
+
     /// Applies one Delay-Compensated Outer-Nesterov step from accepted `(delta, base_step, weight)`
     /// tuples. Returns `(old_master_snapshot, new_global_step)`.
+    ///
+    /// Preserves bitwise immutability of all `frozen_keys` and selection-only `.moe.router.load_bias`
+    /// tensors, and shares `Arc<Vec<f32>>` pointers for frozen/inactive tensors (zero RAM copy!).
     pub fn apply_outer_nesterov(
         &mut self,
         accepted: &[(&BTreeMap<String, Vec<f32>>, u64, f64)],
         cfg: &VerifyConfig,
-    ) -> Result<(BTreeMap<String, Vec<f32>>, u64)> {
+    ) -> Result<(BTreeMap<String, Arc<Vec<f32>>>, u64)> {
         if accepted.is_empty() {
             bail!("apply_outer_nesterov called with zero accepted deltas");
         }
@@ -194,6 +278,7 @@ impl OuterNesterovState {
         }
         // Normalize contributions while preventing tiny single low-trust deltas from scaling up
         let denom = weight_sum.max(1.0);
+        // O(num_tensors) pointer clone — ZERO float buffers copied!
         let old_master = self.master.clone();
 
         let keys: Vec<String> = self.master.keys().cloned().collect();
@@ -202,7 +287,7 @@ impl OuterNesterovState {
         let dc_lambda = cfg.delay_comp_lambda;
 
         // Collect per-contribution optional base snapshots outside parallel loop
-        let base_snaps: Vec<Option<&BTreeMap<String, Vec<f32>>>> = accepted
+        let base_snaps: Vec<Option<&BTreeMap<String, Arc<Vec<f32>>>>> = accepted
             .iter()
             .map(|(_, base_step, _)| {
                 if *base_step < self.global_step {
@@ -213,13 +298,21 @@ impl OuterNesterovState {
             })
             .collect();
 
-        let updated: Vec<(String, Vec<f32>, Vec<f32>)> = keys
+        let updated: Vec<Option<(String, Arc<Vec<f32>>, Vec<f32>)>> = keys
             .par_iter()
             .map(|k| {
+                // Strictly skip frozen anchor tensors & selection-only load_bias (zero drift, zero copy!)
+                if self.frozen_keys.contains(k) || k.ends_with(".moe.router.load_bias") {
+                    return None;
+                }
                 let cur_w = &self.master[k];
-                let cur_v = &self.velocity[k];
+                let cur_v = match self.velocity.get(k) {
+                    Some(v) => v,
+                    None => return None,
+                };
                 let n = cur_w.len();
                 let mut g_bar = vec![0.0_f32; n];
+                let mut any_nonzero_g = false;
 
                 for (idx, (delta_map, _base_step, w)) in accepted.iter().enumerate() {
                     let alpha = (*w / denom) as f32;
@@ -228,13 +321,27 @@ impl OuterNesterovState {
                         let base_w = &base_map[k];
                         for j in 0..n {
                             let dc_term = dc_lambda * (base_w[j] - cur_w[j]);
-                            g_bar[j] += alpha * (delta[j] + dc_term);
+                            let term = alpha * (delta[j] + dc_term);
+                            if term != 0.0 {
+                                any_nonzero_g = true;
+                            }
+                            g_bar[j] += term;
                         }
                     } else {
                         for j in 0..n {
-                            g_bar[j] += alpha * delta[j];
+                            let term = alpha * delta[j];
+                            if term != 0.0 {
+                                any_nonzero_g = true;
+                            }
+                            g_bar[j] += term;
                         }
                     }
+                }
+
+                // Inactive expert fast-path: if incoming delta is exact 0 (e.g. expert not in subset),
+                // do NOT let old server velocity resurrect or drift the inactive expert, AND reuse Arc!
+                if !any_nonzero_g {
+                    return None;
                 }
 
                 let mut next_v = vec![0.0_f32; n];
@@ -245,16 +352,18 @@ impl OuterNesterovState {
                     next_v[j] = v_new;
                     next_w[j] = cur_w[j] - lr * nesterov;
                 }
-                (k.clone(), next_w, next_v)
+                Some((k.clone(), Arc::new(next_w), next_v))
             })
             .collect();
 
-        for (k, next_w, next_v) in updated {
+        for item in updated.into_iter().flatten() {
+            let (k, next_w, next_v) = item;
             self.master.insert(k.clone(), next_w);
             self.velocity.insert(k, next_v);
         }
 
         self.global_step += 1;
+        // O(num_tensors) Arc::clone — unchanged/frozen tensors take ZERO extra RAM!
         self.snapshots
             .push_back((self.global_step, self.master.clone()));
         while self.snapshots.len() > self.max_snapshots {
@@ -354,11 +463,18 @@ pub fn layer1_cpu_filter(
             if d.len() != w.len() {
                 return Err((true, format!("tensor '{k}' len {} != {}", d.len(), w.len())));
             }
+            let is_frozen = state.frozen_keys.contains(k);
             let mut d_sq = 0.0_f64;
             let mut w_sq = 0.0_f64;
             for (&dv, &wv) in d.iter().zip(w.iter()) {
                 if !dv.is_finite() {
                     return Err((true, format!("non-finite (NaN/Inf) value in delta '{k}'")));
+                }
+                if is_frozen && dv != 0.0 {
+                    return Err((
+                        true,
+                        format!("frozen anchor tensor '{k}' modified in delta (val={dv:.3e})"),
+                    ));
                 }
                 d_sq += f64::from(dv) * f64::from(dv);
                 w_sq += f64::from(wv) * f64::from(wv);
@@ -495,15 +611,18 @@ pub fn layer2_canary_loss_gate(
     }
     let loss_before = sum_before / (canary_batches.len() as f64);
 
-    // 2. Build temporary probe weights `theta' = theta - eta_probe * delta`
+    // 2. Build temporary probe weights `theta' = theta - eta_probe * delta` (zero-copy Arc for frozen keys!)
     let probe_lr = cfg.canary_probe_lr;
-    let probe_weights: BTreeMap<String, Vec<f32>> = state
+    let probe_weights: BTreeMap<String, Arc<Vec<f32>>> = state
         .master
         .par_iter()
         .map(|(k, w)| {
+            if state.frozen_keys.contains(k) {
+                return (k.clone(), Arc::clone(w));
+            }
             let d = &delta[k];
             let p: Vec<f32> = w.iter().zip(d.iter()).map(|(&wv, &dv)| wv - probe_lr * dv).collect();
-            (k.clone(), p)
+            (k.clone(), Arc::new(p))
         })
         .collect();
 
@@ -544,12 +663,12 @@ pub fn layer2_canary_loss_gate(
 /// Replays the volunteer's exact `(base_weights, shard, offset, local_steps, micro_batch, seq_len)`
 /// and checks hardware-tolerant cosine similarity `>= cfg.spot_audit_min_cosine`.
 #[allow(clippy::too_many_arguments)]
-pub fn layer3_spot_audit(
+pub fn layer3_spot_audit<V: Borrow<Vec<f32>> + Sync>(
     engine: &mut BurnComputeEngine,
     submission_id: &str,
     ticket: &JobTicket,
     delta: &BTreeMap<String, Vec<f32>>,
-    base_weights: &BTreeMap<String, Vec<f32>>,
+    base_weights: &BTreeMap<String, V>,
     shard: &TokenShard,
     delta_l2_norm: f64,
     cos_mom: Option<f64>,
@@ -717,5 +836,74 @@ pub fn verify_submission_3layer(
         canary_loss_before: Some(canary_before),
         canary_loss_after: Some(canary_after),
         spot_audit_cosine: spot_cos,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outer_nesterov_full_anchor_freeze_survives_two_merges_and_shares_arc_snapshots() {
+        // Astra Preflight D & E:
+        // 1. Frozen anchor tensors (incl. engram.table.weight) stay bitwise untouched across 2 merges
+        //    even if an inactive expert had non-zero velocity or zero delta!
+        // 2. Snapshot retention window shares Arc<Vec<f32>> for frozen & inactive tensors -> bounded RAM!
+        let spec = ModelSpec::tiny_v2_option_a_oracle();
+        let mut init = BTreeMap::new();
+        init.insert("embed_tokens.weight".into(), vec![0.123_f32; 4096]);
+        init.insert("entry_blocks.0.q_proj.weight".into(), vec![-0.456_f32; 4096]);
+        init.insert("engram.table.weight".into(), vec![0.0789_f32; 4096]);
+        init.insert("core_blocks.0.moe.experts.0.down_proj.weight".into(), vec![0.0_f32; 256]);
+        init.insert("core_blocks.0.moe.experts.1.down_proj.weight".into(), vec![0.5_f32; 256]);
+        init.insert("core_blocks.0.moe.router.load_bias".into(), vec![0.25_f32; 4]);
+
+        let mut state = OuterNesterovState::new_with_spec(0, &spec, init.clone(), 8);
+        assert!(state.frozen_keys.contains("embed_tokens.weight"));
+        assert!(state.frozen_keys.contains("entry_blocks.0.q_proj.weight"));
+        assert!(state.frozen_keys.contains("engram.table.weight"));
+        assert!(!state.frozen_keys.contains("core_blocks.0.moe.experts.0.down_proj.weight"));
+        assert!(!state.velocity.contains_key("embed_tokens.weight"));
+        assert!(!state.velocity.contains_key("engram.table.weight"));
+        assert!(!state.velocity.contains_key("core_blocks.0.moe.router.load_bias"));
+
+        // Inject nonzero velocity on expert 1 to prove zero-delta does NOT resurrect/drift it!
+        state
+            .velocity
+            .get_mut("core_blocks.0.moe.experts.1.down_proj.weight")
+            .unwrap()
+            .fill(0.9_f32);
+
+        let anchor_ptr_before = Arc::as_ptr(&state.master["embed_tokens.weight"]);
+        let engram_ptr_before = Arc::as_ptr(&state.master["engram.table.weight"]);
+        let e1_before = (*state.master["core_blocks.0.moe.experts.1.down_proj.weight"]).clone();
+        let bytes_step0 = state.unique_snapshot_bytes();
+
+        let cfg = VerifyConfig::default();
+        // Run 6 merges touching ONLY expert 0 (crossing retention updates!)
+        for step in 0..6u64 {
+            let mut d = BTreeMap::new();
+            for (k, v) in &init {
+                d.insert(k.clone(), vec![0.0_f32; v.len()]);
+            }
+            d.get_mut("core_blocks.0.moe.experts.0.down_proj.weight")
+                .unwrap()
+                .fill(0.01_f32 * ((step + 1) as f32));
+            let (_old, new_step) = state.apply_outer_nesterov(&[(&d, step, 1.0)], &cfg).unwrap();
+            assert_eq!(new_step, step + 1);
+        }
+
+        // Frozen anchor & Engram MUST share exact same Arc pointer (ZERO RAM duplicated across 7 snapshots!)
+        assert_eq!(Arc::as_ptr(&state.master["embed_tokens.weight"]), anchor_ptr_before);
+        assert_eq!(Arc::as_ptr(&state.master["engram.table.weight"]), engram_ptr_before);
+        assert_eq!(*state.master["engram.table.weight"], init["engram.table.weight"]);
+        // Inactive expert 1 MUST stay bitwise identical despite nonzero velocity!
+        assert_eq!(*state.master["core_blocks.0.moe.experts.1.down_proj.weight"], e1_before);
+        // Selection-only load_bias MUST stay bitwise identical!
+        assert_eq!(*state.master["core_blocks.0.moe.router.load_bias"], init["core_blocks.0.moe.router.load_bias"]);
+        // Active expert 0 MUST have moved!
+        assert_ne!(*state.master["core_blocks.0.moe.experts.0.down_proj.weight"], init["core_blocks.0.moe.experts.0.down_proj.weight"]);
+        // Unique snapshot RAM growth MUST be strictly bounded to ONLY the 6 versions of expert 0 (6 * 256 * 4 = 6144 B)!
+        assert_eq!(state.unique_snapshot_bytes() - bytes_step0, 6 * 256 * 4);
     }
 }

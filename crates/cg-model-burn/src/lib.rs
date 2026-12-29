@@ -15,7 +15,9 @@ pub use backend::{
 };
 pub use burn;
 pub use engine::BurnComputeEngine;
+pub use moe::ExecMode;
 pub use safetensors_io::{
-    SaveDType, decode_hf_safetensors_bytes, encode_hf_safetensors_bytes, load_hf_checkpoint,
+    SaveDType, decode_hf_safetensors_bytes, encode_hf_safetensors_bytes,
+    import_python_specialist_package, load_dense_v17_into_moe_spec, load_hf_checkpoint,
     load_v17_flat_blobs, save_hf_checkpoint,
 };

@@ -3274,6 +3274,21 @@ pub fn linear_2d_bwd(
     (dx_c, dw_2d.reshape([out_d * in_d]))
 }
 
+/// Pure 2D Tensor-Core Linear Input-Gradient ONLY (`dx = dy @ W`, skipping `dw = dy^T @ x` completely!).
+/// Used on frozen anchor projections (`AnchorFreezePolicy::FfnOnly | FullAnchor`) to save ~50% backward GEMM FLOPs.
+#[inline]
+pub fn linear_2d_bwd_dx_only(
+    dy_c: BurnTensor<2>,
+    w_flat: BurnTensor<1>,
+    in_d: usize,
+    compute_dtype: DType,
+) -> BurnTensor<2> {
+    let out_d = w_flat.dims()[0] / in_d;
+    let dy_t = cast_to(dy_c, compute_dtype);
+    let w_2d = cast_to(w_flat, compute_dtype).reshape([out_d, in_d]);
+    dy_t.matmul(w_2d)
+}
+
 /// Paired 2D Tensor-Core Linear Forward sharing `x_c`: computes `(x @ w0^T, x @ w1^T)`
 /// in ONE `CustomOpIr` + ONE BLAS lock while preserving both weights' Tensor-Core alignment.
 #[inline]

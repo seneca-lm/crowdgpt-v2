@@ -45,6 +45,11 @@ pub struct ParamSlot {
     pub weight_decay: bool,
     pub is_engram: bool,
     pub frozen: bool,
+    /// Tracks whether any gradient was accumulated on this slot since the last step/zero_grad
+    /// (unifies inactive-expert no-drift semantics with `GpuAdamW`!).
+    pub has_grad: bool,
+    /// Per-slot active optimizer step count so inactive experts don't get biased `bc1/bc2` on reactivation.
+    pub step_count: u64,
 }
 
 impl ParamSlot {
@@ -59,11 +64,14 @@ impl ParamSlot {
             weight_decay,
             is_engram,
             frozen: false,
+            has_grad: false,
+            step_count: 0,
         }
     }
 
     pub fn zero_grad(&mut self) {
         self.grad.fill(0.0);
+        self.has_grad = false;
     }
 
     pub fn accumulate_grad(&mut self, incoming: &[f32]) {
@@ -71,11 +79,13 @@ impl ParamSlot {
         for (dst, &src) in self.grad.iter_mut().zip(incoming.iter()) {
             *dst += src;
         }
+        self.has_grad = true;
     }
 
     /// Parallel zero-allocation decode + accumulate from raw little-endian GPU tensor bytes
     /// (`F32`, `F16`, or `BF16`) directly into this slot's FP32 gradient buffer.
     pub fn accumulate_grad_bytes(&mut self, raw: &[u8], dtype: PackedGradDType) {
+        self.has_grad = true;
         const PAR_CHUNK: usize = 65_536;
         match dtype {
             PackedGradDType::F32 => {
@@ -171,6 +181,11 @@ impl HostAdamW {
             && name != "wte.weight"
             && name != "lm_head.weight"
             && name != "engram.table.weight"
+            && !name.ends_with(".moe.router.weight")
+            && !name.ends_with(".moe.router.keys")
+            && !name.ends_with(".moe.router.load_bias")
+            && !name.ends_with(".moe.alpha")
+            && !name.ends_with(".o_gate_proj.weight")
             && !["norm", "loop_film", "loop_emb", "alpha_proj", "beta_proj"]
                 .iter()
                 .any(|k| name.contains(k))
@@ -300,7 +315,6 @@ impl HostAdamW {
         }
 
         self.step_count += 1;
-        let t = self.step_count as i32;
         let grad_norm = norm_sq.sqrt();
         let clip_coef = if self.config.grad_clip_norm > 0.0
             && grad_norm > f64::from(self.config.grad_clip_norm)
@@ -312,8 +326,6 @@ impl HostAdamW {
         let eff_scale = grad_scale * clip_coef;
 
         let cfg = self.config;
-        let bc1 = 1.0 - cfg.beta1.powi(t);
-        let bc2 = 1.0 - cfg.beta2.powi(t);
         let one_minus_b1 = 1.0 - cfg.beta1;
         let one_minus_b2 = 1.0 - cfg.beta2;
 
@@ -373,9 +385,17 @@ impl HostAdamW {
         let wte_proj_cfg = emb_shared.filter(|&(rows, cols, beta)| rows > 0 && cols > 0 && beta < 1.0);
 
         self.slots.par_iter_mut().for_each(|(name, slot)| {
-            if slot.frozen {
+            // Skip frozen params, selection-only load_bias, AND inactive experts (zero grad received)!
+            if slot.frozen || !slot.has_grad || name.ends_with(".moe.router.load_bias") {
+                slot.grad.fill(0.0);
+                slot.has_grad = false;
                 return;
             }
+            slot.step_count += 1;
+            slot.has_grad = false;
+            let t = slot.step_count as i32;
+            let bc1 = 1.0 - cfg.beta1.powi(t);
+            let bc2 = 1.0 - cfg.beta2.powi(t);
             let lr = if slot.is_engram { cfg.engram_lr } else { cfg.lr };
             let wd = if slot.weight_decay {
                 cfg.weight_decay

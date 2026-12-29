@@ -25,6 +25,52 @@ pub enum MoeMode {
     TopKSparse,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnchorFreezePolicy {
+    /// No weights frozen (full fine-tune / from-scratch training).
+    #[default]
+    None,
+    /// Legacy v0.1.x policy: freezes ONLY the dense anchor FFN projections (`gate/up/down_proj`).
+    FfnOnly,
+    /// Production Option-A policy: freezes EVERY non-MoE anchor parameter (embeddings, attention,
+    /// DeltaNet, dense FFN, norms, loop conditioner, MTP, AND CPU-offloaded Engram table!).
+    FullAnchor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MoeRouterMode {
+    /// Legacy linear + softmax router (sums to 1; `max_gate_sum <= 1` is inert).
+    #[default]
+    Softmax,
+    /// Crowd-v1.7/v1.8 Option-A router: L2-normalized cosine similarity `temperature * <norm(h), norm(K)> + bias`,
+    /// independent sigmoid gates, hard null-gate suppression `< null_threshold` at Eval (smooth sigmoid at Train),
+    /// selection-only DeepSeek-V3 `load_bias`, and active `max_gate_sum` budget cap!
+    CosineSigmoid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MoeInitMode {
+    /// Legacy random initialization of all three expert projections.
+    #[default]
+    Random,
+    /// LoRA-style Zero-Output Init: Kaiming `gate_proj`/`up_proj`, exact `0.0` `down_proj`,
+    /// `alpha = init_alpha` -> bit-exact Step-0 identity to the frozen anchor!
+    ZeroDown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MoeTargetSections {
+    /// Legacy placement on all Entry + Core + Exit blocks.
+    #[default]
+    AllBlocks,
+    /// Option-A 14-block Core + Exit placement (leaves Entry blocks pure anchor; saves +2.37 GiB on 30x1536).
+    CoreAndExit,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MoeSpec {
     pub mode: MoeMode,
@@ -36,13 +82,77 @@ pub struct MoeSpec {
     /// Switch-Transformer load-balancing auxiliary loss weight (default 0.01).
     #[serde(default = "default_moe_aux_loss_weight")]
     pub aux_loss_weight: f32,
-    /// If true in `FrozenAnchorDelta` mode, keeps the dense anchor FFN weights frozen during MoE training.
+    /// Legacy flag: if true in `FrozenAnchorDelta` mode and `anchor_freeze_policy` is `None`,
+    /// maps to `AnchorFreezePolicy::FfnOnly` for backward compatibility with existing configs.
     #[serde(default)]
     pub freeze_anchor: bool,
+    /// Explicit freeze policy (`None` | `FfnOnly` | `FullAnchor`). Overrides `freeze_anchor` when set.
+    #[serde(default)]
+    pub anchor_freeze_policy: Option<AnchorFreezePolicy>,
+    /// Routing formulation (`Softmax` legacy vs `CosineSigmoid` Option-A).
+    #[serde(default)]
+    pub router_mode: MoeRouterMode,
+    /// Null-gate threshold in `CosineSigmoid` mode: hard zero-suppression below threshold at Eval;
+    /// smooth sigmoid retained during training (`TrainCached` / `TrainRecompute`).
+    #[serde(default = "default_null_threshold")]
+    pub null_threshold: f32,
+    /// Cosine logit scale in `CosineSigmoid` mode (default 10.0, matching Python `CosineSigmoidRouter`).
+    #[serde(default = "default_router_temperature")]
+    pub router_temperature: f32,
+    /// DeepSeek-V3 selection-only load-balance bias (updated outside AdamW & outer momentum).
+    #[serde(default)]
+    pub use_load_bias: bool,
+    /// Per-loop bounded residual scale `2 * tanh(0.5 * alpha[loop_slot, e])`.
+    #[serde(default)]
+    pub per_loop_alpha: bool,
+    /// Initial value of `alpha` when `per_loop_alpha` is enabled (default 1.0).
+    #[serde(default = "default_init_alpha")]
+    pub init_alpha: f32,
+    /// Expert weight initialization (`Random` legacy vs `ZeroDown` bit-exact Step-0 identity).
+    #[serde(default)]
+    pub init_mode: MoeInitMode,
+    /// Which physical sections receive MoE FFN overlays (`AllBlocks` legacy vs `CoreAndExit` Option-A).
+    #[serde(default)]
+    pub target_sections: MoeTargetSections,
+}
+
+impl MoeSpec {
+    /// Resolves effective freeze policy while preserving 100% backward compatibility with old specs.
+    pub fn effective_freeze_policy(&self) -> AnchorFreezePolicy {
+        if let Some(p) = self.anchor_freeze_policy {
+            p
+        } else if self.mode == MoeMode::FrozenAnchorDelta && self.freeze_anchor {
+            AnchorFreezePolicy::FfnOnly
+        } else {
+            AnchorFreezePolicy::None
+        }
+    }
+
+    pub fn applies_to_section(&self, section: BlockSection) -> bool {
+        if self.mode == MoeMode::Dense {
+            return false;
+        }
+        match self.target_sections {
+            MoeTargetSections::AllBlocks => true,
+            MoeTargetSections::CoreAndExit => section != BlockSection::Entry,
+        }
+    }
 }
 
 fn default_moe_aux_loss_weight() -> f32 {
     0.01
+}
+
+fn default_null_threshold() -> f32 {
+    0.5
+}
+
+fn default_router_temperature() -> f32 {
+    10.0
+}
+
+fn default_init_alpha() -> f32 {
+    1.0
 }
 
 /// Declarative, config-driven architecture contract for CrowdGPT v2.
@@ -78,6 +188,9 @@ pub struct ModelSpec {
     pub chunked_ce_tokens: usize,
     pub tie_word_embeddings: bool,
     pub moe: Option<MoeSpec>,
+    /// Optional Crowd-v1.8 identity-init per-head GQA output gate `2*sigmoid(h @ Wg)` (`Wg = 0` init).
+    #[serde(default)]
+    pub gqa_output_gate: bool,
 }
 
 impl ModelSpec {
@@ -116,6 +229,7 @@ impl ModelSpec {
             chunked_ce_tokens: 512,
             tie_word_embeddings: true,
             moe: None,
+            gqa_output_gate: false,
         }
     }
 
@@ -155,6 +269,7 @@ impl ModelSpec {
             chunked_ce_tokens: 32,
             tie_word_embeddings: true,
             moe: None,
+            gqa_output_gate: false,
         }
     }
 
@@ -193,10 +308,11 @@ impl ModelSpec {
             chunked_ce_tokens: 512,
             tie_word_embeddings: true,
             moe: None,
+            gqa_output_gate: false,
         }
     }
 
-    /// Crowd-v1.7 anchor + 4B-A1B MoE slot (Blueprint C: 30 x d=1536 SwiGLU Delta Experts, Top-2).
+    /// Crowd-v1.7 anchor + 4B-A1B MoE slot (Blueprint C legacy Softmax preset).
     pub fn moe_4b_a1b_coarse() -> Self {
         let mut base = Self::crowd_v1_7();
         base.name = "crowd-v2-4b-a1b-moe".into();
@@ -208,6 +324,42 @@ impl ModelSpec {
             max_gate_sum: Some(1.0),
             aux_loss_weight: 0.01,
             freeze_anchor: false,
+            anchor_freeze_policy: None,
+            router_mode: MoeRouterMode::Softmax,
+            null_threshold: 0.5,
+            router_temperature: 10.0,
+            use_load_bias: false,
+            per_loop_alpha: false,
+            init_alpha: 1.0,
+            init_mode: MoeInitMode::Random,
+            target_sections: MoeTargetSections::AllBlocks,
+        });
+        base
+    }
+
+    /// Production Crowd-v1.7/v1.8 Option-A 4B-A1B Delta-MoE contract:
+    /// 14 Core+Exit blocks only, FullAnchor freeze (incl. Engram), CosineSigmoid + Null-Gate,
+    /// ZeroDown Step-0 identity init, per-loop alpha, and active `max_gate_sum = 1.0` cap!
+    pub fn moe_4b_a1b_option_a() -> Self {
+        let mut base = Self::crowd_v1_7();
+        base.name = "crowd-v2-4b-a1b-option-a".into();
+        base.moe = Some(MoeSpec {
+            mode: MoeMode::FrozenAnchorDelta,
+            num_experts: 30,
+            top_k: 2,
+            expert_intermediate_size: 1536,
+            max_gate_sum: Some(1.0),
+            aux_loss_weight: 0.01,
+            freeze_anchor: true,
+            anchor_freeze_policy: Some(AnchorFreezePolicy::FullAnchor),
+            router_mode: MoeRouterMode::CosineSigmoid,
+            null_threshold: 0.5,
+            router_temperature: 10.0,
+            use_load_bias: true,
+            per_loop_alpha: true,
+            init_alpha: 1.0,
+            init_mode: MoeInitMode::ZeroDown,
+            target_sections: MoeTargetSections::CoreAndExit,
         });
         base
     }
@@ -256,7 +408,17 @@ impl ModelSpec {
                 max_gate_sum: Some(1.0),
                 aux_loss_weight: 0.01,
                 freeze_anchor: true,
+                anchor_freeze_policy: None,
+                router_mode: MoeRouterMode::Softmax,
+                null_threshold: 0.5,
+                router_temperature: 10.0,
+                use_load_bias: false,
+                per_loop_alpha: false,
+                init_alpha: 1.0,
+                init_mode: MoeInitMode::Random,
+                target_sections: MoeTargetSections::AllBlocks,
             }),
+            gqa_output_gate: false,
         }
     }
 
@@ -277,9 +439,84 @@ impl ModelSpec {
                 max_gate_sum: Some(1.0),
                 aux_loss_weight: 0.02,
                 freeze_anchor: false,
+                anchor_freeze_policy: None,
+                router_mode: MoeRouterMode::Softmax,
+                null_threshold: 0.5,
+                router_temperature: 10.0,
+                use_load_bias: false,
+                per_loop_alpha: false,
+                init_alpha: 1.0,
+                init_mode: MoeInitMode::Random,
+                target_sections: MoeTargetSections::AllBlocks,
             });
         }
         base
+    }
+
+    /// Tiny deterministic Option-A MoE oracle (Core+Exit only, CosineSigmoid, per_loop_alpha,
+    /// ZeroDown, FullAnchor freeze, max_gate_sum=1.0) for FP64 gradchecks & contract tests.
+    pub fn tiny_v2_option_a_oracle() -> Self {
+        let mut base = Self::tiny_v1_7_oracle();
+        base.name = "crowd-v2-tiny-option-a".into();
+        base.moe = Some(MoeSpec {
+            mode: MoeMode::FrozenAnchorDelta,
+            num_experts: 4,
+            top_k: 2,
+            expert_intermediate_size: 48,
+            max_gate_sum: Some(1.0),
+            aux_loss_weight: 0.02,
+            freeze_anchor: true,
+            anchor_freeze_policy: Some(AnchorFreezePolicy::FullAnchor),
+            router_mode: MoeRouterMode::CosineSigmoid,
+            null_threshold: 0.5,
+            router_temperature: 10.0,
+            use_load_bias: true,
+            per_loop_alpha: true,
+            init_alpha: 1.0,
+            init_mode: MoeInitMode::ZeroDown,
+            target_sections: MoeTargetSections::CoreAndExit,
+        });
+        base
+    }
+
+    /// Single source of truth for parameter freeze checks across Engine, Optimizers, and Server Aggregator!
+    pub fn is_param_frozen(&self, name: &str) -> bool {
+        let Some(moe) = &self.moe else {
+            return false;
+        };
+        match moe.effective_freeze_policy() {
+            AnchorFreezePolicy::None => false,
+            AnchorFreezePolicy::FfnOnly => {
+                !name.contains(".moe.")
+                    && (name.ends_with(".gate_proj.weight")
+                        || name.ends_with(".up_proj.weight")
+                        || name.ends_with(".down_proj.weight")
+                        || name.ends_with(".__packed_gate_up"))
+            }
+            AnchorFreezePolicy::FullAnchor => !name.contains(".moe."),
+        }
+    }
+
+    /// Counts the total number of MoE block executions per forward pass (counting Core loops!)
+    /// so aux-loss reduction matches Python `torch.stack(aux_losses).mean()`.
+    pub fn active_moe_calls_per_forward(&self) -> usize {
+        let Some(moe) = &self.moe else {
+            return 0;
+        };
+        if moe.mode == MoeMode::Dense {
+            return 0;
+        }
+        let mut calls = 0usize;
+        if moe.applies_to_section(BlockSection::Entry) {
+            calls += self.num_entry_layers;
+        }
+        if moe.applies_to_section(BlockSection::Core) {
+            calls += self.num_core_layers * self.num_loops;
+        }
+        if moe.applies_to_section(BlockSection::Exit) {
+            calls += self.num_exit_layers;
+        }
+        calls
     }
 
     pub fn block_uses_deltanet(&self, section: BlockSection, layer_idx: usize) -> bool {
@@ -329,6 +566,9 @@ impl ModelSpec {
                 if !*first_gqa && self.use_value_residual {
                     p += 1; // v_res_alpha
                 }
+                if self.gqa_output_gate {
+                    p += nh * d; // o_gate_proj.weight
+                }
                 *first_gqa = false;
             }
             // Dense SwiGLU MLP anchor (present in Dense and FrozenAnchorDelta, omitted in pure TopKSparse)
@@ -339,11 +579,21 @@ impl ModelSpec {
             if has_dense_anchor {
                 p += 3 * d * ff;
             }
-            // Optional MoE FFN overlay / sparse experts
+            // Optional MoE FFN overlay / sparse experts (respecting CoreAndExit vs AllBlocks!)
             if let Some(moe) = &self.moe {
-                if moe.mode != MoeMode::Dense {
-                    // Router + per-expert SwiGLU
-                    p += d * moe.num_experts + moe.num_experts * 3 * d * moe.expert_intermediate_size;
+                if moe.applies_to_section(section) {
+                    p += d * moe.num_experts; // router.weight or router.keys
+                    if moe.router_mode == MoeRouterMode::CosineSigmoid {
+                        p += moe.num_experts; // router.bias
+                        if moe.use_load_bias {
+                            p += moe.num_experts; // router.load_bias
+                        }
+                    }
+                    if moe.per_loop_alpha {
+                        let slots = if section == BlockSection::Core { self.max_loops } else { 1 };
+                        p += slots * moe.num_experts; // moe.alpha
+                    }
+                    p += moe.num_experts * 3 * d * moe.expert_intermediate_size;
                 }
             }
             p

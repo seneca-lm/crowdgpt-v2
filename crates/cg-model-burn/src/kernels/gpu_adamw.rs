@@ -2249,6 +2249,9 @@ pub struct GpuParamSlot {
     pub weight_decay: bool,
     pub frozen: bool,
     pub numel: usize,
+    /// Per-slot active step count matching `HostAdamW` so inactive experts stay bitwise untouched
+    /// and reactivate with exact unbiased `bc1/bc2`!
+    pub step_count: u64,
 }
 
 /// Complete GPU-resident FP32 Master + AdamW state (full FP32 or compact blockwise 8-bit moments).
@@ -2325,6 +2328,7 @@ impl GpuAdamW {
                 weight_decay,
                 frozen: false,
                 numel,
+                step_count: 0,
             },
         );
     }
@@ -2352,6 +2356,7 @@ impl GpuAdamW {
                 weight_decay,
                 frozen: false,
                 numel,
+                step_count: 0,
             },
         );
     }
@@ -2413,7 +2418,6 @@ impl GpuAdamW {
         emb_shared: Option<(usize, usize, f64)>,
     ) {
         self.step_count += 1;
-        let t = self.step_count as i32;
         let cfg = self.config;
         let clip_coef = if cfg.grad_clip_norm > 0.0
             && precomputed_norm > f64::from(cfg.grad_clip_norm)
@@ -2423,15 +2427,12 @@ impl GpuAdamW {
             1.0
         };
         let eff_scale = grad_scale * clip_coef;
-        let bc1 = 1.0 - cfg.beta1.powi(t);
-        let bc2 = 1.0 - cfg.beta2.powi(t);
         let one_minus_b1 = 1.0 - cfg.beta1;
         let one_minus_b2 = 1.0 - cfg.beta2;
-        let step_size = cfg.lr / bc1;
-        let inv_sqrt_bc2 = 1.0 / bc2.sqrt();
 
         for (name, slot) in self.slots.iter_mut() {
-            if slot.frozen {
+            // Skip frozen params, selection-only load_bias, and inactive experts (no grad)!
+            if slot.frozen || name.ends_with(".moe.router.load_bias") {
                 gpu_grads.remove(name);
                 continue;
             }
@@ -2441,6 +2442,12 @@ impl GpuAdamW {
             let Some(p) = gpu_params.remove(name) else {
                 continue;
             };
+            slot.step_count += 1;
+            let t = slot.step_count as i32;
+            let bc1 = 1.0 - cfg.beta1.powi(t);
+            let bc2 = 1.0 - cfg.beta2.powi(t);
+            let step_size = cfg.lr / bc1;
+            let inv_sqrt_bc2 = 1.0 / bc2.sqrt();
             let decay_mul = if slot.weight_decay {
                 1.0 - cfg.lr * cfg.weight_decay
             } else {
@@ -2915,6 +2922,114 @@ mod tests {
                 cos > 0.999,
                 "bf16res 8-bit GPU AdamW delta cosine too low on {name}: cos={cos:.6}"
             );
+        }
+    }
+
+    #[test]
+    fn host_and_gpu_adamw_inactive_expert_active_inactive_active_parity() {
+        // Verifies unified inactive-expert policy: active -> inactive (2 steps) -> active produces
+        // bitwise-unchanged inactive weights/moments AND exact HostAdamW == GpuAdamW parity!
+        let (dev, _) =
+            open_device(BackendChoice::Cpu, PrecisionMode::F32, None).expect("cpu device");
+        let cfg = HostAdamWConfig {
+            lr: 5e-4,
+            weight_decay: 0.05,
+            grad_clip_norm: 0.0,
+            ..Default::default()
+        };
+        let mut host = HostAdamW::new(cfg);
+        let mut gpu = GpuAdamW::with_mode(cfg, GpuAdamWMode::Fp32);
+        let mut gpu_params = BTreeMap::new();
+
+        let names = [
+            "core_blocks.0.moe.experts.0.gate_proj.weight",
+            "core_blocks.0.moe.experts.1.gate_proj.weight",
+            "core_blocks.0.moe.router.keys",
+            "core_blocks.0.moe.router.load_bias",
+        ];
+        let mut init_map = BTreeMap::new();
+        for (idx, &name) in names.iter().enumerate() {
+            let init: Vec<f32> = (0..64)
+                .map(|i| ((i as f32) * 0.13 + (idx as f32) * 0.5).sin() * 0.2 + 0.05)
+                .collect();
+            host.register(name.into(), init.clone());
+            let m = BurnTensor::<1>::from_data(init.as_slice(), &dev);
+            gpu_params.insert(name.to_owned(), m.clone());
+            gpu.register(name.into(), m, &dev);
+            init_map.insert(name.to_owned(), init);
+        }
+        // Verify no-decay on router.keys & load_bias!
+        assert!(!HostAdamW::should_decay("core_blocks.0.moe.router.keys"));
+        assert!(!HostAdamW::should_decay("core_blocks.0.moe.router.load_bias"));
+        assert!(!HostAdamW::should_decay("core_blocks.0.moe.alpha"));
+
+        let g_vec: Vec<f32> = (0..64).map(|i| ((i as f32) * 0.27).cos() * 0.01).collect();
+        let mut saved_e1_after_step1 = Vec::new();
+
+        // Step 1: both experts active; Steps 2-3: expert 1 INACTIVE; Step 4: expert 1 REACTIVATES!
+        for step_i in 1..=4usize {
+            let mut gpu_grads = BTreeMap::new();
+            let active_list: &[&str] = if step_i == 2 || step_i == 3 {
+                &[
+                    "core_blocks.0.moe.experts.0.gate_proj.weight",
+                    "core_blocks.0.moe.router.keys",
+                    "core_blocks.0.moe.router.load_bias",
+                ]
+            } else {
+                &names
+            };
+            for &name in active_list {
+                host.accumulate(name, &g_vec);
+                gpu_grads.insert(
+                    name.to_owned(),
+                    BurnTensor::<1>::from_data(g_vec.as_slice(), &dev),
+                );
+            }
+            let (h_norm, _) = host.step(1.0);
+            let (g_norm, nf) = gpu.grad_norm_and_finite(&gpu_grads, 1.0);
+            assert!(!nf);
+            assert!((h_norm - g_norm).abs() < 1e-4);
+            gpu.step(&mut gpu_grads, &mut gpu_params, 1.0, g_norm, None);
+
+            let g_exp = gpu.export_master_weights(&gpu_params);
+            // Selection-only load_bias must NEVER change under AdamW!
+            assert_eq!(
+                host.slots["core_blocks.0.moe.router.load_bias"].master,
+                init_map["core_blocks.0.moe.router.load_bias"]
+            );
+            assert_eq!(
+                g_exp["core_blocks.0.moe.router.load_bias"],
+                init_map["core_blocks.0.moe.router.load_bias"]
+            );
+
+            if step_i == 1 {
+                saved_e1_after_step1 =
+                    host.slots["core_blocks.0.moe.experts.1.gate_proj.weight"].master.clone();
+            } else if step_i == 2 || step_i == 3 {
+                // Expert 1 inactive -> BITWISE UNCHANGED in BOTH HostAdamW and GpuAdamW!
+                assert_eq!(
+                    host.slots["core_blocks.0.moe.experts.1.gate_proj.weight"].master,
+                    saved_e1_after_step1
+                );
+                assert_eq!(
+                    g_exp["core_blocks.0.moe.experts.1.gate_proj.weight"],
+                    saved_e1_after_step1
+                );
+            }
+            // Exact Host == GPU parity on every tensor at every step!
+            for &name in &names {
+                let hw = &host.slots[name].master;
+                let gw = &g_exp[name];
+                let max_d = hw
+                    .iter()
+                    .zip(gw.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    max_d < 1e-6,
+                    "Host vs GPU AdamW diverged at step {step_i} on {name}: max_d={max_d}"
+                );
+            }
         }
     }
 }

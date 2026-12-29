@@ -17,6 +17,7 @@ use anyhow::{Context, Result, bail};
 use half::f16;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub mod spk3;
@@ -75,7 +76,7 @@ pub struct DecodedCgpt2 {
 }
 
 /// Returns true if a parameter should be stored losslessly in FP32 (1D control tensors, biases,
-/// norms, loop FiLM, gates, router weights).
+/// norms, loop FiLM, gates, router weights/keys/load_bias, per-loop alpha, GQA output gates).
 pub fn is_lossless_control_tensor(name: &str, len: usize) -> bool {
     len < 256
         || name.ends_with(".bias")
@@ -85,6 +86,10 @@ pub fn is_lossless_control_tensor(name: &str, len: usize) -> bool {
         || name.ends_with("v_res_alpha")
         || name.ends_with("engram.gate")
         || name.ends_with(".moe.router.weight")
+        || name.ends_with(".moe.router.keys")
+        || name.ends_with(".moe.router.load_bias")
+        || name.ends_with(".moe.alpha")
+        || name.ends_with(".o_gate_proj.weight")
         || name.contains("alpha_proj")
         || name.contains("beta_proj")
 }
@@ -554,18 +559,24 @@ pub fn decode_cgpt2(bytes: &[u8]) -> Result<DecodedCgpt2> {
 }
 
 /// Computes DiLoCo pseudo-gradient `delta = theta_start - theta_end` (parallelized).
-pub fn compute_pseudo_gradient(
-    start_weights: &BTreeMap<String, Vec<f32>>,
-    end_weights: &BTreeMap<String, Vec<f32>>,
-) -> Result<BTreeMap<String, Vec<f32>>> {
+/// Accepts either `&BTreeMap<String, Vec<f32>>` or zero-copy `&BTreeMap<String, Arc<Vec<f32>>>`.
+pub fn compute_pseudo_gradient<V1, V2>(
+    start_weights: &BTreeMap<String, V1>,
+    end_weights: &BTreeMap<String, V2>,
+) -> Result<BTreeMap<String, Vec<f32>>>
+where
+    V1: Borrow<Vec<f32>> + Sync,
+    V2: Borrow<Vec<f32>> + Sync,
+{
     let keys: Vec<&String> = start_weights.keys().collect();
     let pairs: Vec<Result<(String, Vec<f32>)>> = keys
         .par_iter()
         .map(|&k| {
-            let a = &start_weights[k];
-            let b = end_weights
+            let a: &[f32] = start_weights[k].borrow();
+            let b: &[f32] = end_weights
                 .get(k)
-                .with_context(|| format!("missing tensor '{k}' in end_weights"))?;
+                .with_context(|| format!("missing tensor '{k}' in end_weights"))?
+                .borrow();
             if a.len() != b.len() {
                 bail!("shape mismatch on '{k}': {} vs {}", a.len(), b.len());
             }
@@ -583,22 +594,28 @@ pub fn compute_pseudo_gradient(
 }
 
 /// Generates an incremental `CGPT2` Checkpoint-Diff (`new - old`) from `from_step -> to_step`.
-pub fn encode_checkpoint_diff(
-    old_weights: &BTreeMap<String, Vec<f32>>,
-    new_weights: &BTreeMap<String, Vec<f32>>,
+/// Accepts either `Vec<f32>` or `Arc<Vec<f32>>` maps for zero-copy server diffing.
+pub fn encode_checkpoint_diff<V1, V2>(
+    old_weights: &BTreeMap<String, V1>,
+    new_weights: &BTreeMap<String, V2>,
     from_step: u64,
     to_step: u64,
     model_spec_sha256: &str,
     zstd_level: i32,
-) -> Result<Vec<u8>> {
+) -> Result<Vec<u8>>
+where
+    V1: Borrow<Vec<f32>> + Sync,
+    V2: Borrow<Vec<f32>> + Sync,
+{
     let keys: Vec<&String> = new_weights.keys().collect();
     let diffs: Vec<Result<(String, Vec<f32>)>> = keys
         .par_iter()
         .map(|&k| {
-            let nw = &new_weights[k];
-            let ow = old_weights
+            let nw: &[f32] = new_weights[k].borrow();
+            let ow: &[f32] = old_weights
                 .get(k)
-                .with_context(|| format!("missing tensor '{k}' in old_weights for diff"))?;
+                .with_context(|| format!("missing tensor '{k}' in old_weights for diff"))?
+                .borrow();
             if nw.len() != ow.len() {
                 bail!("diff length mismatch on '{k}': {} vs {}", nw.len(), ow.len());
             }
@@ -767,6 +784,53 @@ mod tests {
             &new_w["entry_blocks.0.q_proj.weight"],
         );
         assert!(cos_w > 0.9999, "patched weights cosine too low: {cos_w:.6}");
+    }
+
+    #[test]
+    fn cgpt2_moe_controls_stay_lossless_fp32_across_boundary_lengths() {
+        // Astra Preflight C: lengths 255/256/270/2160 MUST stay TAG_LOSSLESS_F32 (never fall through to INT4!)
+        let spec_hash = ModelSpec::tiny_v2_option_a_oracle().spec_sha256();
+        let cases: [(&str, usize); 6] = [
+            ("core_blocks.0.moe.alpha", 255),
+            ("core_blocks.1.moe.alpha", 256),
+            ("core_blocks.2.moe.alpha", 270),
+            ("core_blocks.3.moe.router.load_bias", 256),
+            ("core_blocks.4.moe.router.keys", 2160),
+            ("core_blocks.3.o_gate_proj.weight", 256),
+        ];
+        let mut tensors = BTreeMap::new();
+        for &(name, len) in &cases {
+            assert!(
+                is_lossless_control_tensor(name, len),
+                "control tensor {name} (len={len}) misclassified as lossy!"
+            );
+            let vals: Vec<f32> = (0..len)
+                .map(|i| (((i as f32) * 0.713 + 0.11).sin() * 1.37e-2) + (i as f32) * 1e-6)
+                .collect();
+            tensors.insert(name.to_owned(), vals);
+        }
+
+        for sparse in [None, Some(0.20_f32)] {
+            let blob = encode_cgpt2(
+                &tensors,
+                1,
+                2,
+                &spec_hash,
+                Cgpt2EncodeConfig {
+                    zstd_level: 1,
+                    sparse_keep_ratio: sparse,
+                    is_checkpoint_diff: false,
+                },
+            )
+            .unwrap();
+            let dec = decode_cgpt2(&blob).unwrap();
+            for &(name, _) in &cases {
+                assert_eq!(
+                    dec.tensors[name], tensors[name],
+                    "control tensor {name} lost precision (sparse={sparse:?})!"
+                );
+            }
+        }
     }
 }
 
