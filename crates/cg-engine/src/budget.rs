@@ -45,15 +45,19 @@ impl VramBudgetPlanner {
 
         // Optimizer residency policy:
         // - >= 22/25 GiB: full FP32 GPU-resident AdamW (`12.0 B/param`)
-        // - 11–22 GiB (12 GB / 16 GB GPUs, e.g. RTX 5080/4080/4070/3060, RX 9070 XT):
-        //   compact blockwise 8-bit GPU-resident AdamW (`6.03 B/param`, exact FP32 master)
-        // - < 11 GiB (8 GB floor): host-offloaded Rayon FP32 AdamW (`HostAdamW`)
-        let offload_optimizer_to_host = vram_limit_bytes < 11 * 1024 * 1024 * 1024;
+        // - >= 7.2 GiB on BF16 GPUs (8–16 GB: RTX 3060 Ti/3070/4060/4070/4080/5070/5080, RX 9070 XT):
+        //   zero-duplication BF16 + low-16-bit residual 8-bit GPU AdamW (`4.03 B/param` = `2.67 GB`,
+        //   `<= 1 FP32 ULP`, eliminates CPU `HostAdamW` spikes even on 8 GB BF16 GPUs!)
+        // - >= 11 GiB on non-BF16 GPUs (FP16 12–16 GB): blockwise 8-bit GPU AdamW (`6.03 B/param`)
+        // - < 7.2 GiB (6 GB floor) or non-BF16 < 11 GiB: host-offloaded Rayon FP32 AdamW (`HostAdamW`)
+        let can_bf16res_gpu_optim = precision == PrecisionMode::Bf16
+            && vram_limit_bytes >= (7.2 * 1024.0 * 1024.0 * 1024.0) as u64;
         let offload_engram_to_host = spec.engram.is_some();
         // Auto-enable per-stage host gradient streaming whenever resident weights + gradients
         // + activation/pool headroom exceed the target VRAM ceiling.
-        // Leaves 1B models on >=12 GB and 2B models on 24 GB completely unstreamed (max speed!),
-        // while keeping 8 GB cards safely under budget even at full Crowd-v1.7 `T=4096`!
+        // Leaves 1B BF16 models on >=8 GB (7.2 GiB usable) and 2B models on 24 GB completely
+        // unstreamed (max speed + 100% GPU AdamW!), while keeping 6 GB / 8 GB FP16 / 2B-on-8GB
+        // cards safely under budget even at full Crowd-v1.7 `T=4096`!
         let bf16_compact_grads =
             precision == PrecisionMode::Bf16 && vram_limit_bytes <= 14 * 1024 * 1024 * 1024;
         let full_grad_bytes = if bf16_compact_grads {
@@ -63,9 +67,12 @@ impl VramBudgetPlanner {
         };
         let stream_grads_to_host =
             est_gpu_weights_bytes + full_grad_bytes + 3_500_000_000 > vram_limit_bytes
-                || (core_params >= 100_000_000
+                || (!can_bf16res_gpu_optim
+                    && core_params >= 100_000_000
                     && seq_len >= 4096
                     && vram_limit_bytes <= (8.5 * 1024.0 * 1024.0 * 1024.0) as u64);
+        let offload_optimizer_to_host = stream_grads_to_host
+            || !(can_bf16res_gpu_optim || vram_limit_bytes >= 11 * 1024 * 1024 * 1024);
 
         // When optimizer is offloaded, GPU holds at most one block's autodiff graph + persistent
         // BF16/FP32 gradient accumulator or streaming grad buffer.
@@ -74,12 +81,13 @@ impl VramBudgetPlanner {
         // - Block-level activation checkpointing keeps only boundary activations:
         //   (effective_layers + 4) * B * T * D * elem_bytes
         // - Single-block backward workspace + chunked CE logits ([ce_chunk, vocab] * 4B)
-        // For 1B+ models at full T=4096 on <=9.5 GiB GPUs (8 GB cards), step down micro_batch
+        // For 1B+ models at full T=4096 on <=9.0 GiB GPUs (8 GB cards), step down micro_batch
         // to 1 (`v17_coord` automatically runs 2 exact sub-batches per micro-step) so real
-        // CubeCL PoolArena + backward activation peak stays safely inside 8 GB VRAM!
+        // CubeCL PoolArena + BF16-residual 8-bit GPU AdamW + backward activation peak stays
+        // safely inside 8 GB VRAM (~6.3 GiB real peak inside 8.0 GiB physical)!
         let mut micro_batch = if core_params >= 100_000_000
             && seq_len >= 4096
-            && vram_limit_bytes <= (9.5 * 1024.0 * 1024.0 * 1024.0) as u64
+            && vram_limit_bytes <= (9.0 * 1024.0 * 1024.0 * 1024.0) as u64
         {
             1
         } else {
@@ -147,10 +155,10 @@ impl VramBudgetPlanner {
                 full_grad_bytes
             };
             // Runtime allocator, CubeCL PoolArena & cuDNN/hipBLAS workspace overhead:
-            // Keep conservative 900 MiB reserve on <=10 GiB (8 GB floor); >=11 GiB GPUs
-            // already reserve dedicated `usable_bytes` headroom in `plan_high_vram_policy`.
+            // Keep conservative 900 MiB reserve when streaming/offloading on <=10 GiB;
+            // GPU-resident AdamW tiers reserve additional `usable_bytes` headroom in `plan_high_vram_policy`.
             let runtime_overhead = if core_params >= 100_000_000 && seq_len >= 2048 {
-                if vram_limit_bytes <= 10 * 1024 * 1024 * 1024 {
+                if offload_optimizer_to_host && vram_limit_bytes <= 10 * 1024 * 1024 * 1024 {
                     900 * 1024 * 1024
                 } else {
                     640 * 1024 * 1024
@@ -199,5 +207,49 @@ impl VramBudgetPlanner {
             est_host_ram_bytes,
             fits_budget: peak <= vram_limit_bytes,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+    #[test]
+    fn vram_budget_planner_unlocks_8gb_bf16_and_protects_6gb_and_fp16() {
+        let v17 = ModelSpec::crowd_v1_7();
+
+        // 8 GB BF16 (7.40 GiB usable): B=1, unstreamed BF16 grads, GPU-resident Bf16Residual8Bit eligible!
+        let p8_bf16 = VramBudgetPlanner::plan(&v17, (7.40 * GIB) as u64, PrecisionMode::Bf16, 2, 4096);
+        assert_eq!(p8_bf16.micro_batch, 1);
+        assert!(!p8_bf16.stream_grads_to_host);
+        assert!(!p8_bf16.offload_optimizer_to_host);
+        assert!(p8_bf16.fits_budget);
+
+        // 8 GB FP16 (7.40 GiB usable): stays safely on host-offloaded AdamW + streamed grads
+        let p8_f16 = VramBudgetPlanner::plan(&v17, (7.40 * GIB) as u64, PrecisionMode::F16, 2, 4096);
+        assert_eq!(p8_f16.micro_batch, 1);
+        assert!(p8_f16.stream_grads_to_host);
+        assert!(p8_f16.offload_optimizer_to_host);
+        assert!(p8_f16.fits_budget);
+
+        // 6 GB BF16 (5.50 GiB usable): stays safely on host-offloaded AdamW + streamed grads
+        let p6_bf16 = VramBudgetPlanner::plan(&v17, (5.50 * GIB) as u64, PrecisionMode::Bf16, 2, 4096);
+        assert_eq!(p6_bf16.micro_batch, 1);
+        assert!(p6_bf16.stream_grads_to_host);
+        assert!(p6_bf16.offload_optimizer_to_host);
+
+        // 10 GB BF16 (RTX 3080 10 GB, 9.50 GiB usable): keeps B=2 and GPU AdamW
+        let p10_bf16 = VramBudgetPlanner::plan(&v17, (9.50 * GIB) as u64, PrecisionMode::Bf16, 2, 4096);
+        assert_eq!(p10_bf16.micro_batch, 2);
+        assert!(!p10_bf16.stream_grads_to_host);
+        assert!(!p10_bf16.offload_optimizer_to_host);
+
+        // 2B model on 8 GB BF16: auto-streams grads and offloads optimizer
+        let m2b = ModelSpec::dense_2b_v2_candidate();
+        let p2b_8 = VramBudgetPlanner::plan(&m2b, (7.40 * GIB) as u64, PrecisionMode::Bf16, 2, 4096);
+        assert!(p2b_8.stream_grads_to_host);
+        assert!(p2b_8.offload_optimizer_to_host);
     }
 }

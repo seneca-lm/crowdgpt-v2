@@ -9,7 +9,7 @@
 //! - **Exact parity** with `HostAdamW` (global L2 grad clipping, dynamic FP16 GradScaler NaN/Inf
 //!   guard, decoupled weight decay matching `HostAdamW::should_decay`).
 
-use burn::tensor::{DType, Int, Shape, Tensor as BurnTensor, Transaction};
+use burn::tensor::{DType, Int, Shape, Tensor as BurnTensor, TensorData, Transaction};
 use burn_backend::cubecl::dtype_to_storage_type;
 use burn_cubecl::{
     Cube, CubeBackend, kernel::into_contiguous, ops::numeric::empty_device_dtype,
@@ -22,6 +22,7 @@ use burn_fusion::{
 use burn_ir::{CustomOpIr, OperationIr, TensorIr};
 use cg_engine::{HostAdamW, HostAdamWConfig};
 use cubecl::prelude::*;
+use half::bf16;
 use std::collections::BTreeMap;
 
 type CubeHandleContainer =
@@ -448,6 +449,410 @@ fn fused_adamw_8bit_inplace_kernel<EP: Float, EG: Float>(
 
         mv_packed[pair_idx] = qm0_u | (qv0_u << 8u32) | (qm1_u << 16u32) | (qv1_u << 24u32);
     }
+}
+
+/// Reconstructs an FP32 master weight from its BF16 value (cast to FP32, exact `hi16 << 16` bits)
+/// and signed 16-bit residual (`r_u16` in two's complement) within `<= 1 FP32 ULP`.
+#[cube]
+fn decode_bf16_res(p_f32: f32, r_u16: u32) -> f32 {
+    let hi_u = u32::reinterpret(p_f32);
+    let r_ext = if r_u16 >= 0x8000u32 {
+        r_u16 | 0xFFFF_0000u32
+    } else {
+        r_u16
+    };
+    f32::reinterpret(hi_u + r_ext)
+}
+
+/// Encodes the signed 16-bit residual `w_bits - hi_bits` in pure unsigned modular arithmetic.
+/// Exact for every IEEE-754 finite float except exact positive tie `+32768`, which clamps to
+/// `+32767` (`<= 1 FP32 ULP` = `~6e-8` relative error). Guards sign-flipping subnormal flush to 0.
+#[cube]
+fn encode_bf16_res_u16(w_new: f32, p_f32: f32) -> u32 {
+    let w_u = u32::reinterpret(w_new);
+    let hi_u = u32::reinterpret(p_f32);
+    let diff = w_u - hi_u;
+    let shifted = diff + 32768u32;
+    let clamped = if shifted <= 65536u32 {
+        if diff == 32768u32 { 32767u32 } else { diff }
+    } else {
+        0u32
+    };
+    clamped & 0xFFFFu32
+}
+
+/// Zero-duplication BF16 + low-16-bit residual + blockwise 8-bit GPU AdamW (`BLOCK = 256`).
+///
+/// Memory footprint (eliminates the duplicate 2.64 GB FP32 master buffer on BF16 GPUs!):
+/// - `master_res: u32` (`2.0 B/param`, 2 signed `i16` residuals packed per `u32`)
+/// - `mv_packed: u32` (`2.0 B/param`, 1 `u32` per 2 elements holding `(q_m0, q_v0, q_m1, q_v1)`)
+/// - `scales: f32` (`0.031 B/param`, per-256-block `[absmax_m, max_v]`)
+/// Total optimizer state = `4.03 B/param` (`~2.67 GB` for 661M Crowd-v1.7 — saves `1.32 GB` vs
+/// `Blockwise8Bit` and `5.26 GB` vs `Fp32`, unlocking 100% GPU-resident AdamW even on 8 GB BF16 GPUs!).
+///
+/// Buffers: 5 (<= 8). SMEM: 1.0 KB (<= 32 KB). Atomics: 0.
+#[cube(launch)]
+fn fused_adamw_8bit_bf16res_inplace_kernel<EP: Float, EG: Float>(
+    master_res: &mut Tensor<u32>,
+    mv_packed: &mut Tensor<u32>,
+    scales: &mut Tensor<f32>,
+    grad: &Tensor<EG>,
+    param: &mut Tensor<EP>,
+    eff_scale: f32,
+    beta1: f32,
+    one_minus_b1: f32,
+    beta2: f32,
+    one_minus_b2: f32,
+    step_size: f32,
+    inv_sqrt_bc2: f32,
+    eps: f32,
+    decay_mul: f32,
+    #[define(EP, EG)] _dtypes: [ElemType; 2],
+) {
+    let block_id = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
+    let n_blocks = scales.shape(0) / 2usize;
+    if block_id >= n_blocks {
+        terminate!();
+    }
+    let tid = UNIT_POS_X as usize;
+    let len = param.shape(0);
+    let pair_idx = block_id * 128usize + tid;
+    let i0 = pair_idx * 2usize;
+    let i1 = i0 + 1usize;
+
+    let mut s_abs_m = Shared::<[f32]>::new_slice(128usize);
+    let mut s_max_v = Shared::<[f32]>::new_slice(128usize);
+
+    let zero = f32::new(0.0_f32);
+    let one = f32::new(1.0_f32);
+    let neg_one = f32::new(-1.0_f32);
+    let half = f32::new(0.5_f32);
+    let c127 = f32::new(127.0_f32);
+    let c254 = f32::new(254.0_f32);
+    let c255 = f32::new(255.0_f32);
+    let inv127 = f32::new(1.0_f32 / 127.0_f32);
+    let inv255 = f32::new(1.0_f32 / 255.0_f32);
+
+    let old_sm = scales[block_id * 2usize];
+    let old_sv = scales[block_id * 2usize + 1usize];
+
+    let mut m0 = zero;
+    let mut v0 = zero;
+    let mut m1 = zero;
+    let mut v1 = zero;
+
+    if i0 < len {
+        let res_word = master_res[pair_idx];
+        let r0_old = res_word & 0xFFFFu32;
+        let r1_old = (res_word >> 16u32) & 0xFFFFu32;
+
+        let packed = mv_packed[pair_idx];
+        let qm0 = f32::cast_from(packed & 255u32);
+        let qv0 = f32::cast_from((packed >> 8u32) & 255u32);
+        let qm1 = f32::cast_from((packed >> 16u32) & 255u32);
+        let qv1 = f32::cast_from((packed >> 24u32) & 255u32);
+
+        let sm0_n = (qm0 - c127) * inv127;
+        let m0_old = old_sm * sm0_n * sm0_n.abs();
+        let rv0 = qv0 * inv255;
+        let rv0_2 = rv0 * rv0;
+        let v0_old = old_sv * rv0_2 * rv0_2;
+
+        let w0_old = decode_bf16_res(f32::cast_from(param[i0]), r0_old);
+        let g0 = f32::cast_from(grad[i0]) * eff_scale;
+        m0 = beta1 * m0_old + one_minus_b1 * g0;
+        v0 = beta2 * v0_old + one_minus_b2 * g0 * g0;
+        let denom0 = v0.sqrt() * inv_sqrt_bc2 + eps;
+        let w0_new = w0_old * decay_mul - step_size * (m0 / denom0);
+        let p0_new = EP::cast_from(w0_new);
+        param[i0] = p0_new;
+        let r0_new = encode_bf16_res_u16(w0_new, f32::cast_from(p0_new));
+
+        let mut r1_new = 0u32;
+        if i1 < len {
+            let sm1_n = (qm1 - c127) * inv127;
+            let m1_old = old_sm * sm1_n * sm1_n.abs();
+            let rv1 = qv1 * inv255;
+            let rv1_2 = rv1 * rv1;
+            let v1_old = old_sv * rv1_2 * rv1_2;
+
+            let w1_old = decode_bf16_res(f32::cast_from(param[i1]), r1_old);
+            let g1 = f32::cast_from(grad[i1]) * eff_scale;
+            m1 = beta1 * m1_old + one_minus_b1 * g1;
+            v1 = beta2 * v1_old + one_minus_b2 * g1 * g1;
+            let denom1 = v1.sqrt() * inv_sqrt_bc2 + eps;
+            let w1_new = w1_old * decay_mul - step_size * (m1 / denom1);
+            let p1_new = EP::cast_from(w1_new);
+            param[i1] = p1_new;
+            r1_new = encode_bf16_res_u16(w1_new, f32::cast_from(p1_new));
+        }
+
+        master_res[pair_idx] = r0_new | (r1_new << 16u32);
+    }
+
+    let am0 = m0.abs();
+    let am1 = m1.abs();
+    s_abs_m[tid] = if am0 > am1 { am0 } else { am1 };
+    s_max_v[tid] = if v0 > v1 { v0 } else { v1 };
+    sync_cube();
+
+    let mut stride = 64usize;
+    while stride > 0 {
+        if tid < stride {
+            let om = s_abs_m[tid + stride];
+            if om > s_abs_m[tid] {
+                s_abs_m[tid] = om;
+            }
+            let ov = s_max_v[tid + stride];
+            if ov > s_max_v[tid] {
+                s_max_v[tid] = ov;
+            }
+        }
+        sync_cube();
+        stride /= 2usize;
+    }
+
+    let new_sm = s_abs_m[0];
+    let new_sv = s_max_v[0];
+    if tid == 0 {
+        scales[block_id * 2usize] = new_sm;
+        scales[block_id * 2usize + 1usize] = new_sv;
+    }
+
+    if i0 < len {
+        let inv_sm = if new_sm > zero { one / new_sm } else { zero };
+        let inv_sv = if new_sv > zero { one / new_sv } else { zero };
+
+        let u0 = (m0 * inv_sm).clamp(neg_one, one);
+        let sm0_q = if u0 >= zero {
+            u0.sqrt()
+        } else {
+            zero - (zero - u0).sqrt()
+        };
+        let qm0_u = u32::cast_from((sm0_q * c127 + c127 + half).clamp(zero, c254));
+        let rv0_q = (v0 * inv_sv).clamp(zero, one).sqrt().sqrt();
+        let qv0_u = u32::cast_from((rv0_q * c255 + half).clamp(zero, c255));
+
+        let mut qm1_u = 127u32;
+        let mut qv1_u = 0u32;
+        if i1 < len {
+            let u1 = (m1 * inv_sm).clamp(neg_one, one);
+            let sm1_q = if u1 >= zero {
+                u1.sqrt()
+            } else {
+                zero - (zero - u1).sqrt()
+            };
+            qm1_u = u32::cast_from((sm1_q * c127 + c127 + half).clamp(zero, c254));
+            let rv1_q = (v1 * inv_sv).clamp(zero, one).sqrt().sqrt();
+            qv1_u = u32::cast_from((rv1_q * c255 + half).clamp(zero, c255));
+        }
+
+        mv_packed[pair_idx] = qm0_u | (qv0_u << 8u32) | (qm1_u << 16u32) | (qv1_u << 24u32);
+    }
+}
+
+/// Sums `rows_per_chunk` rows per column of reconstructed `(param_bf16 + master_res)` into
+/// `partial [n_row_chunks, cols]` for shared-mode embedding projection (`embShared < 1.0`).
+/// Buffers: 3 (<= 8). SMEM: 0 B.
+#[cube(launch)]
+fn wte_row_sum_bf16res_partial_kernel<EP: Float>(
+    param: &Tensor<EP>,
+    master_res: &Tensor<u32>,
+    partial: &mut Tensor<f32>,
+    rows: u32,
+    cols: u32,
+    rows_per_chunk: u32,
+    #[define(EP)] _dtype: ElemType,
+) {
+    let col = (CUBE_POS_X as usize) * 256usize + (UNIT_POS_X as usize);
+    let cols_u = cols as usize;
+    if col >= cols_u {
+        terminate!();
+    }
+    let chunk_y = CUBE_POS_Y as usize;
+    let r_start = chunk_y * (rows_per_chunk as usize);
+    let rows_u = rows as usize;
+    let r_end = (r_start + (rows_per_chunk as usize)).min(rows_u);
+    let mut acc = f32::new(0.0_f32);
+    let mut r = r_start;
+    while r < r_end {
+        let idx = r * cols_u + col;
+        let word = master_res[idx / 2usize];
+        let r_u16 = if (idx & 1usize) == 0usize {
+            word & 0xFFFFu32
+        } else {
+            (word >> 16u32) & 0xFFFFu32
+        };
+        let w = decode_bf16_res(f32::cast_from(param[idx]), r_u16);
+        acc = acc + w;
+        r += 1usize;
+    }
+    partial[chunk_y * cols_u + col] = acc;
+}
+
+/// Applies shared-mode row projection `w <- w - dm[col]` in-place on `(param_bf16, master_res)`.
+/// Processes 1 pair `(i0, i1)` per thread so `master_res[pair_idx]` has zero write races.
+/// Buffers: 3 (<= 8). SMEM: 0 B.
+#[cube(launch)]
+fn wte_apply_row_proj_bf16res_kernel<EP: Float>(
+    master_res: &mut Tensor<u32>,
+    param: &mut Tensor<EP>,
+    dm: &Tensor<f32>,
+    cols: u32,
+    #[define(EP)] _dtype: ElemType,
+) {
+    let block_id = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
+    let pair_idx = block_id * 128usize + (UNIT_POS_X as usize);
+    let i0 = pair_idx * 2usize;
+    let len = param.shape(0);
+    if i0 >= len {
+        terminate!();
+    }
+    let cols_u = cols as usize;
+    let word = master_res[pair_idx];
+    let r0_old = word & 0xFFFFu32;
+    let r1_old = (word >> 16u32) & 0xFFFFu32;
+
+    let w0 = decode_bf16_res(f32::cast_from(param[i0]), r0_old) - dm[i0 % cols_u];
+    let p0 = EP::cast_from(w0);
+    param[i0] = p0;
+    let r0_new = encode_bf16_res_u16(w0, f32::cast_from(p0));
+
+    let mut r1_new = 0u32;
+    let i1 = i0 + 1usize;
+    if i1 < len {
+        let w1 = decode_bf16_res(f32::cast_from(param[i1]), r1_old) - dm[i1 % cols_u];
+        let p1 = EP::cast_from(w1);
+        param[i1] = p1;
+        r1_new = encode_bf16_res_u16(w1, f32::cast_from(p1));
+    }
+    master_res[pair_idx] = r0_new | (r1_new << 16u32);
+}
+
+#[inline]
+fn decode_bf16_res_cpu(hi_u32: u32, r_u16: u32) -> f32 {
+    let r_ext = if r_u16 >= 0x8000 {
+        r_u16 | 0xFFFF_0000
+    } else {
+        r_u16
+    };
+    f32::from_bits(hi_u32.wrapping_add(r_ext))
+}
+
+#[inline]
+fn encode_bf16_res_cpu(w: f32, hi_u32: u32) -> u32 {
+    let w_u = w.to_bits();
+    let diff = w_u.wrapping_sub(hi_u32);
+    let shifted = diff.wrapping_add(32768);
+    let clamped = if shifted <= 65536 {
+        if diff == 32768 { 32767 } else { diff }
+    } else {
+        0
+    };
+    clamped & 0xFFFF
+}
+
+/// Encodes an FP32 slice into packed `u32` low-16-bit BF16 residuals (`2.0 B/param`, 2 residuals/`u32`).
+pub fn encode_bf16_residual_words(values: &[f32]) -> Vec<u32> {
+    let packed_len = values.len().div_ceil(2).max(1);
+    let mut out = vec![0u32; packed_len];
+    for (pair_idx, chunk) in values.chunks(2).enumerate() {
+        let w0 = chunk[0];
+        let hi0 = u32::from(bf16::from_f32(w0).to_bits()) << 16;
+        let r0 = encode_bf16_res_cpu(w0, hi0);
+        let r1 = if chunk.len() > 1 {
+            let w1 = chunk[1];
+            let hi1 = u32::from(bf16::from_f32(w1).to_bits()) << 16;
+            encode_bf16_res_cpu(w1, hi1)
+        } else {
+            0u32
+        };
+        out[pair_idx] = r0 | (r1 << 16);
+    }
+    out
+}
+
+/// Uploads packed low-16-bit BF16 residual words directly as a `DType::U32` GPU tensor
+/// (zero temporary FP32 master GPU allocation).
+pub fn upload_bf16_residual_u32(values: &[f32], device: &burn::tensor::Device) -> BurnTensor<1, Int> {
+    let words = encode_bf16_residual_words(values);
+    let packed_len = words.len();
+    BurnTensor::<1, Int>::from_data(TensorData::new(words, [packed_len]), (device, DType::U32))
+}
+
+fn tensor_data_to_u32_vec(data: TensorData) -> Vec<u32> {
+    match data.dtype() {
+        DType::U32 => data.try_into_vec::<u32>().expect("u32 tensor"),
+        DType::I32 => data
+            .try_into_vec::<i32>()
+            .expect("i32 tensor")
+            .into_iter()
+            .map(|x| x as u32)
+            .collect(),
+        _ => data
+            .convert::<i64>()
+            .try_into_vec::<i64>()
+            .expect("i64 tensor")
+            .into_iter()
+            .map(|x| x as u32)
+            .collect(),
+    }
+}
+
+fn decode_bf16_residual_data(param_data: &TensorData, res_data: TensorData, len: usize) -> Vec<f32> {
+    let res_words = tensor_data_to_u32_vec(res_data);
+    let mut out = Vec::with_capacity(len);
+    match param_data.dtype() {
+        DType::BF16 => {
+            let bytes = param_data.bytes();
+            for i in 0..len {
+                let hi16 = u16::from_le_bytes([bytes[i * 2], bytes[i * 2 + 1]]);
+                let hi_u = u32::from(hi16) << 16;
+                let word = res_words[i / 2];
+                let r_u16 = if (i & 1) == 0 {
+                    word & 0xFFFF
+                } else {
+                    (word >> 16) & 0xFFFF
+                };
+                out.push(decode_bf16_res_cpu(hi_u, r_u16));
+            }
+        }
+        DType::F32 => {
+            let bytes = param_data.bytes();
+            for i in 0..len {
+                let hi_u = u32::from_le_bytes([
+                    bytes[i * 4],
+                    bytes[i * 4 + 1],
+                    bytes[i * 4 + 2],
+                    bytes[i * 4 + 3],
+                ]);
+                let word = res_words[i / 2];
+                let r_u16 = if (i & 1) == 0 {
+                    word & 0xFFFF
+                } else {
+                    (word >> 16) & 0xFFFF
+                };
+                out.push(decode_bf16_res_cpu(hi_u, r_u16));
+            }
+        }
+        other => {
+            let vals = param_data
+                .clone()
+                .convert::<f32>()
+                .try_into_vec::<f32>()
+                .unwrap_or_else(|e| panic!("unsupported param dtype {other:?}: {e:?}"));
+            for (i, &p) in vals.iter().take(len).enumerate() {
+                let word = res_words[i / 2];
+                let r_u16 = if (i & 1) == 0 {
+                    word & 0xFFFF
+                } else {
+                    (word >> 16) & 0xFFFF
+                };
+                out.push(decode_bf16_res_cpu(p.to_bits(), r_u16));
+            }
+        }
+    }
+    out
 }
 
 /// Computes `[sum_sq, non_finite_flag]` (`[2]` FP32) for a single GPU gradient tensor.
@@ -1339,12 +1744,481 @@ fn fused_adamw_8bit_wte_projected(
     (w_new, mv_out, sc_out, p_new)
 }
 
+/// Computes exact FP64 column means of `(param_bf16 + master_res)` on GPU (`~1.5 MiB` partial reduction).
+fn gpu_wte_row_mean_bf16res_f64(
+    param: &BurnTensor<1>,
+    master_res: &BurnTensor<1, Int>,
+    rows: usize,
+    cols: usize,
+) -> Vec<f64> {
+    let p_dt = param.dtype();
+    if let (Ok(p_ft), Ok(r_ft)) = (
+        param.clone().try_into_primitive::<Cube>(),
+        master_res.clone().try_into_primitive::<Cube>(),
+    ) {
+        const ROWS_PER_CHUNK: usize = 256;
+        let n_row_chunks = (rows + ROWS_PER_CHUNK - 1) / ROWS_PER_CHUNK;
+        let partial_len = n_row_chunks * cols;
+        let client = p_ft.client.clone();
+        let stream = StreamId::current();
+        let (p_ir, r_ir) = (p_ft.into_ir(), r_ft.into_ir());
+        let out_ir = TensorIr::uninit(
+            client.create_empty_handle(),
+            Shape::new([partial_len]),
+            DType::F32,
+        );
+        let out_id = out_ir.id;
+        let op = OperationIr::Custom(CustomOpIr::new(
+            "cg_gpu_wte_row_sum_bf16res",
+            &[p_ir.clone(), r_ir.clone()],
+            &[out_ir],
+        ));
+        let mut outs = client.register(
+            stream,
+            op,
+            OperationFn(move |handles: &mut CubeHandleContainer| {
+                let p_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&p_ir));
+                let r_c = into_contiguous(handles.get_int_tensor::<CubeBackend>(&r_ir));
+                let c_client = p_c.client.clone();
+                let c_dev = p_c.device.clone();
+                let part_c = empty_device_dtype(
+                    c_client.clone(),
+                    c_dev,
+                    Shape::new([partial_len]),
+                    DType::F32,
+                );
+                let col_blocks = ((cols + 255) / 256).max(1);
+                wte_row_sum_bf16res_partial_kernel::launch(
+                    &c_client,
+                    CubeCount::Static(col_blocks as u32, n_row_chunks as u32, 1),
+                    CubeDim::new_1d(256),
+                    p_c.into_tensor_arg(),
+                    r_c.into_tensor_arg(),
+                    part_c.clone().into_tensor_arg(),
+                    rows as u32,
+                    cols as u32,
+                    ROWS_PER_CHUNK as u32,
+                    dtype_to_storage_type(p_dt),
+                );
+                handles.register_float_tensor::<CubeBackend>(&out_id, part_c);
+                Ok(())
+            }),
+        );
+        let part_t = BurnTensor::<1>::from_primitive::<Cube>(outs.pop().unwrap());
+        let part_vec = part_t
+            .into_data()
+            .try_into_vec::<f32>()
+            .expect("wte bf16res row sum partial f32");
+        let mut col_sum = vec![0.0_f64; cols];
+        for row_chunk in part_vec.chunks_exact(cols) {
+            for (acc, &val) in col_sum.iter_mut().zip(row_chunk.iter()) {
+                *acc += f64::from(val);
+            }
+        }
+        let inv_rows = 1.0 / (rows as f64);
+        for v in &mut col_sum {
+            *v *= inv_rows;
+        }
+        return col_sum;
+    }
+
+    let len = rows * cols;
+    let p_data = param.clone().into_data();
+    let r_data = master_res.clone().into_data();
+    let w_vec = decode_bf16_residual_data(&p_data, r_data, len);
+    let mut col_sum = vec![0.0_f64; cols];
+    for row in w_vec.chunks_exact(cols) {
+        for (acc, &val) in col_sum.iter_mut().zip(row.iter()) {
+            *acc += f64::from(val);
+        }
+    }
+    let inv_rows = 1.0 / (rows as f64);
+    for v in &mut col_sum {
+        *v *= inv_rows;
+    }
+    col_sum
+}
+
+/// Runs ONE fused zero-duplication BF16+residual 8-bit AdamW step on GPU (in-place when refcount == 1).
+#[allow(clippy::too_many_arguments)]
+fn fused_adamw_8bit_bf16res_update_tensor(
+    master_res: BurnTensor<1, Int>,
+    mv_packed: BurnTensor<1, Int>,
+    scales: BurnTensor<1>,
+    grad: BurnTensor<1>,
+    param: BurnTensor<1>,
+    eff_scale: f32,
+    beta1: f32,
+    one_minus_b1: f32,
+    beta2: f32,
+    one_minus_b2: f32,
+    step_size: f32,
+    inv_sqrt_bc2: f32,
+    eps: f32,
+    decay_mul: f32,
+) -> (BurnTensor<1, Int>, BurnTensor<1, Int>, BurnTensor<1>, BurnTensor<1>) {
+    let len = param.dims()[0];
+    let packed_len = master_res.dims()[0];
+    let scales_len = scales.dims()[0];
+    let n_blocks = scales_len / 2;
+    let p_dt = param.dtype();
+    let g_dt = grad.dtype();
+
+    let is_cube = master_res.clone().try_into_primitive::<Cube>().is_ok()
+        && mv_packed.clone().try_into_primitive::<Cube>().is_ok()
+        && scales.clone().try_into_primitive::<Cube>().is_ok()
+        && grad.clone().try_into_primitive::<Cube>().is_ok()
+        && param.clone().try_into_primitive::<Cube>().is_ok();
+
+    if is_cube {
+        let res_ft = master_res.try_into_primitive::<Cube>().unwrap();
+        let mv_ft = mv_packed.try_into_primitive::<Cube>().unwrap();
+        let sc_ft = scales.try_into_primitive::<Cube>().unwrap();
+        let g_ft = grad.try_into_primitive::<Cube>().unwrap();
+        let p_ft = param.try_into_primitive::<Cube>().unwrap();
+
+        let client = res_ft.client.clone();
+        let stream = StreamId::current();
+        let (res_ir, mv_ir, sc_ir, g_ir, p_ir) = (
+            res_ft.into_ir(),
+            mv_ft.into_ir(),
+            sc_ft.into_ir(),
+            g_ft.into_ir(),
+            p_ft.into_ir(),
+        );
+        let out_res_ir = TensorIr::uninit(
+            client.create_empty_handle(),
+            Shape::new([packed_len]),
+            DType::U32,
+        );
+        let out_mv_ir = TensorIr::uninit(
+            client.create_empty_handle(),
+            Shape::new([packed_len]),
+            DType::U32,
+        );
+        let out_sc_ir = TensorIr::uninit(
+            client.create_empty_handle(),
+            Shape::new([scales_len]),
+            DType::F32,
+        );
+        let out_p_ir = TensorIr::uninit(client.create_empty_handle(), Shape::new([len]), p_dt);
+        let (ores_id, omv_id, osc_id, op_id) =
+            (out_res_ir.id, out_mv_ir.id, out_sc_ir.id, out_p_ir.id);
+
+        let op_ir = OperationIr::Custom(CustomOpIr::new(
+            "cg_fused_gpu_adamw_8bit_bf16res",
+            &[
+                res_ir.clone(),
+                mv_ir.clone(),
+                sc_ir.clone(),
+                g_ir.clone(),
+                p_ir.clone(),
+            ],
+            &[out_res_ir, out_mv_ir, out_sc_ir, out_p_ir],
+        ));
+        let mut outputs = client.register(
+            stream,
+            op_ir,
+            OperationFn(move |handles: &mut CubeHandleContainer| {
+                let mut res_c = into_contiguous(handles.get_int_tensor::<CubeBackend>(&res_ir));
+                let mut mv_c = into_contiguous(handles.get_int_tensor::<CubeBackend>(&mv_ir));
+                let mut sc_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&sc_ir));
+                let g_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&g_ir));
+                let mut p_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&p_ir));
+                let c_client = p_c.client.clone();
+
+                if !res_c.can_mut() {
+                    res_c = res_c.copy();
+                }
+                if !mv_c.can_mut() {
+                    mv_c = mv_c.copy();
+                }
+                if !sc_c.can_mut() {
+                    sc_c = sc_c.copy();
+                }
+                // `param` is READ-WRITE (holds top 16 bits of master weight!): MUST copy, never empty!
+                if !p_c.can_mut() {
+                    p_c = p_c.copy();
+                }
+
+                fused_adamw_8bit_bf16res_inplace_kernel::launch(
+                    &c_client,
+                    grid_2d(n_blocks),
+                    CubeDim::new_1d(128),
+                    res_c.clone().into_tensor_arg(),
+                    mv_c.clone().into_tensor_arg(),
+                    sc_c.clone().into_tensor_arg(),
+                    g_c.into_tensor_arg(),
+                    p_c.clone().into_tensor_arg(),
+                    eff_scale,
+                    beta1,
+                    one_minus_b1,
+                    beta2,
+                    one_minus_b2,
+                    step_size,
+                    inv_sqrt_bc2,
+                    eps,
+                    decay_mul,
+                    [dtype_to_storage_type(p_dt), dtype_to_storage_type(g_dt)],
+                );
+                handles.register_int_tensor::<CubeBackend>(&ores_id, res_c);
+                handles.register_int_tensor::<CubeBackend>(&omv_id, mv_c);
+                handles.register_float_tensor::<CubeBackend>(&osc_id, sc_c);
+                handles.register_float_tensor::<CubeBackend>(&op_id, p_c);
+                Ok(())
+            }),
+        );
+        let p_out = BurnTensor::<1>::from_primitive::<Cube>(outputs.pop().unwrap());
+        let sc_out = BurnTensor::<1>::from_primitive::<Cube>(outputs.pop().unwrap());
+        let mv_out = BurnTensor::<1, Int>::from_primitive::<Cube>(outputs.pop().unwrap());
+        let res_out = BurnTensor::<1, Int>::from_primitive::<Cube>(outputs.pop().unwrap());
+        return (res_out, mv_out, sc_out, p_out);
+    }
+
+    // Exact CPU reference fallback
+    let dev = param.device();
+    let mv_orig_dtype = mv_packed.dtype();
+    let res_orig_dtype = master_res.dtype();
+    let p_data = param.into_data();
+    let res_data = master_res.into_data();
+    let mut w_vec = decode_bf16_residual_data(&p_data, res_data, len);
+    let mut mv_vec = tensor_data_to_u32_vec(mv_packed.into_data());
+    let mut sc_vec = scales.into_data().try_into_vec::<f32>().expect("scales f32");
+    let g_vec = if g_dt == DType::F32 {
+        grad.into_data().try_into_vec::<f32>().expect("g f32")
+    } else {
+        grad.cast(DType::F32)
+            .into_data()
+            .try_into_vec::<f32>()
+            .expect("g cast f32")
+    };
+
+    for b in 0..n_blocks {
+        let old_sm = sc_vec[b * 2];
+        let old_sv = sc_vec[b * 2 + 1];
+        let mut bm = [0.0_f32; 256];
+        let mut bv = [0.0_f32; 256];
+        let mut new_sm = 0.0_f32;
+        let mut new_sv = 0.0_f32;
+        let b_start = b * 256;
+        let b_end = (b_start + 256).min(len);
+        for local in 0..(b_end - b_start) {
+            let idx = b_start + local;
+            let pair = mv_vec[idx / 2];
+            let shift = (idx & 1) * 16;
+            let qm = ((pair >> shift) & 255) as f32;
+            let qv = ((pair >> (shift + 8)) & 255) as f32;
+            let sm_n = (qm - 127.0) / 127.0;
+            let m_old = old_sm * sm_n * sm_n.abs();
+            let rv = qv / 255.0;
+            let rv2 = rv * rv;
+            let v_old = old_sv * rv2 * rv2;
+            let g = g_vec[idx] * eff_scale;
+            let m = beta1 * m_old + one_minus_b1 * g;
+            let v = beta2 * v_old + one_minus_b2 * g * g;
+            let denom = v.sqrt() * inv_sqrt_bc2 + eps;
+            w_vec[idx] = w_vec[idx] * decay_mul - step_size * (m / denom);
+            bm[local] = m;
+            bv[local] = v;
+            new_sm = new_sm.max(m.abs());
+            new_sv = new_sv.max(v);
+        }
+        sc_vec[b * 2] = new_sm;
+        sc_vec[b * 2 + 1] = new_sv;
+        let inv_sm = if new_sm > 0.0 { 1.0 / new_sm } else { 0.0 };
+        let inv_sv = if new_sv > 0.0 { 1.0 / new_sv } else { 0.0 };
+        let mut local = 0usize;
+        while b_start + local < b_end {
+            let i0 = b_start + local;
+            let u0 = (bm[local] * inv_sm).clamp(-1.0, 1.0);
+            let s0 = if u0 >= 0.0 { u0.sqrt() } else { -(-u0).sqrt() };
+            let qm0 = (s0 * 127.0 + 127.0 + 0.5).clamp(0.0, 254.0) as u32;
+            let qv0 = ((bv[local] * inv_sv).clamp(0.0, 1.0).sqrt().sqrt() * 255.0 + 0.5)
+                .clamp(0.0, 255.0) as u32;
+            let (mut qm1, mut qv1) = (127u32, 0u32);
+            if i0 + 1 < b_end {
+                let u1 = (bm[local + 1] * inv_sm).clamp(-1.0, 1.0);
+                let s1 = if u1 >= 0.0 { u1.sqrt() } else { -(-u1).sqrt() };
+                qm1 = (s1 * 127.0 + 127.0 + 0.5).clamp(0.0, 254.0) as u32;
+                qv1 = ((bv[local + 1] * inv_sv).clamp(0.0, 1.0).sqrt().sqrt() * 255.0 + 0.5)
+                    .clamp(0.0, 255.0) as u32;
+            }
+            mv_vec[i0 / 2] = qm0 | (qv0 << 8) | (qm1 << 16) | (qv1 << 24);
+            local += 2;
+        }
+    }
+
+    let (p_new, res_words) = if p_dt == DType::BF16 {
+        let bf_vals: Vec<bf16> = w_vec.iter().map(|&w| bf16::from_f32(w)).collect();
+        let res_w = encode_bf16_residual_words(&w_vec);
+        let p_t = BurnTensor::<1>::from_data(TensorData::new(bf_vals, [len]), (&dev, DType::BF16));
+        (p_t, res_w)
+    } else {
+        let p_t = BurnTensor::<1>::from_data(w_vec.as_slice(), &dev);
+        let p_cast = if p_dt == DType::F32 { p_t } else { p_t.cast(p_dt) };
+        (p_cast, vec![0u32; packed_len])
+    };
+    let res_new = if res_orig_dtype == DType::U32 {
+        BurnTensor::<1, Int>::from_data(TensorData::new(res_words, [packed_len]), (&dev, DType::U32))
+    } else {
+        let res_i32: Vec<i32> = res_words.into_iter().map(|x| x as i32).collect();
+        BurnTensor::<1, Int>::from_data(TensorData::new(res_i32, [packed_len]), (&dev, DType::I32))
+    };
+    let mv_new = if mv_orig_dtype == DType::U32 {
+        BurnTensor::<1, Int>::from_data(TensorData::new(mv_vec, [packed_len]), (&dev, DType::U32))
+    } else {
+        let mv_i32: Vec<i32> = mv_vec.into_iter().map(|x| x as i32).collect();
+        BurnTensor::<1, Int>::from_data(TensorData::new(mv_i32, [packed_len]), (&dev, DType::I32))
+    };
+    let sc_new = BurnTensor::<1>::from_data(sc_vec.as_slice(), &dev);
+    (res_new, mv_new, sc_new, p_new)
+}
+
+/// Runs zero-duplication BF16+residual 8-bit GPU AdamW on `embed_tokens.weight` with exact
+/// shared-mode row-mean projection (`dW <- dW - (1 - beta) * mean_rows(dW)`).
+#[allow(clippy::too_many_arguments)]
+fn fused_adamw_8bit_bf16res_wte_projected(
+    master_res: BurnTensor<1, Int>,
+    mv_packed: BurnTensor<1, Int>,
+    scales: BurnTensor<1>,
+    grad: BurnTensor<1>,
+    param: BurnTensor<1>,
+    rows: usize,
+    cols: usize,
+    emb_shared_beta: f64,
+    eff_scale: f32,
+    beta1: f32,
+    one_minus_b1: f32,
+    beta2: f32,
+    one_minus_b2: f32,
+    step_size: f32,
+    inv_sqrt_bc2: f32,
+    eps: f32,
+    decay_mul: f32,
+) -> (BurnTensor<1, Int>, BurnTensor<1, Int>, BurnTensor<1>, BurnTensor<1>) {
+    let len = param.dims()[0];
+    let packed_len = master_res.dims()[0];
+    let dev = param.device();
+    let p_dt = param.dtype();
+
+    let m0 = gpu_wte_row_mean_bf16res_f64(&param, &master_res, rows, cols);
+    let (res_mid, mv_out, sc_out, p_mid) = fused_adamw_8bit_bf16res_update_tensor(
+        master_res,
+        mv_packed,
+        scales,
+        grad,
+        param,
+        eff_scale,
+        beta1,
+        one_minus_b1,
+        beta2,
+        one_minus_b2,
+        step_size,
+        inv_sqrt_bc2,
+        eps,
+        decay_mul,
+    );
+    let m1 = gpu_wte_row_mean_bf16res_f64(&p_mid, &res_mid, rows, cols);
+    let scale = 1.0 - emb_shared_beta.clamp(0.0, 1.0);
+    let dm_vec: Vec<f32> = m1
+        .iter()
+        .zip(m0.iter())
+        .map(|(&a, &b)| ((a - b) * scale) as f32)
+        .collect();
+
+    if let (Ok(res_ft), Ok(p_ft)) = (
+        res_mid.clone().try_into_primitive::<Cube>(),
+        p_mid.clone().try_into_primitive::<Cube>(),
+    ) {
+        let dm_t = BurnTensor::<1>::from_data(dm_vec.as_slice(), &dev);
+        let dm_ft = dm_t.try_into_primitive::<Cube>().unwrap();
+        let client = res_ft.client.clone();
+        let stream = StreamId::current();
+        let (res_ir, p_ir, dm_ir) = (res_ft.into_ir(), p_ft.into_ir(), dm_ft.into_ir());
+        let out_res = TensorIr::uninit(
+            client.create_empty_handle(),
+            Shape::new([packed_len]),
+            DType::U32,
+        );
+        let out_p = TensorIr::uninit(client.create_empty_handle(), Shape::new([len]), p_dt);
+        let (ores_id, op_id) = (out_res.id, out_p.id);
+        let op = OperationIr::Custom(CustomOpIr::new(
+            "cg_fused_gpu_adamw_8bit_bf16res_wte_proj",
+            &[res_ir.clone(), p_ir.clone(), dm_ir.clone()],
+            &[out_res, out_p],
+        ));
+        let mut outs = client.register(
+            stream,
+            op,
+            OperationFn(move |handles: &mut CubeHandleContainer| {
+                let mut res_c = into_contiguous(handles.get_int_tensor::<CubeBackend>(&res_ir));
+                let mut p_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&p_ir));
+                let dm_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&dm_ir));
+                let c_client = p_c.client.clone();
+                if !res_c.can_mut() {
+                    res_c = res_c.copy();
+                }
+                if !p_c.can_mut() {
+                    p_c = p_c.copy();
+                }
+                let blocks = packed_len.div_ceil(128).max(1);
+                wte_apply_row_proj_bf16res_kernel::launch(
+                    &c_client,
+                    grid_2d(blocks),
+                    CubeDim::new_1d(128),
+                    res_c.clone().into_tensor_arg(),
+                    p_c.clone().into_tensor_arg(),
+                    dm_c.into_tensor_arg(),
+                    cols as u32,
+                    dtype_to_storage_type(p_dt),
+                );
+                handles.register_int_tensor::<CubeBackend>(&ores_id, res_c);
+                handles.register_float_tensor::<CubeBackend>(&op_id, p_c);
+                Ok(())
+            }),
+        );
+        let p_out = BurnTensor::<1>::from_primitive::<Cube>(outs.pop().unwrap());
+        let res_out = BurnTensor::<1, Int>::from_primitive::<Cube>(outs.pop().unwrap());
+        return (res_out, mv_out, sc_out, p_out);
+    }
+
+    let res_orig_dtype = res_mid.dtype();
+    let p_data = p_mid.into_data();
+    let r_data = res_mid.into_data();
+    let mut w_vec = decode_bf16_residual_data(&p_data, r_data, len);
+    for row in w_vec.chunks_exact_mut(cols) {
+        for (w, &d) in row.iter_mut().zip(dm_vec.iter()) {
+            *w -= d;
+        }
+    }
+    let (p_new, res_words) = if p_dt == DType::BF16 {
+        let bf_vals: Vec<bf16> = w_vec.iter().map(|&w| bf16::from_f32(w)).collect();
+        let res_w = encode_bf16_residual_words(&w_vec);
+        let p_t = BurnTensor::<1>::from_data(TensorData::new(bf_vals, [len]), (&dev, DType::BF16));
+        (p_t, res_w)
+    } else {
+        let p_t = BurnTensor::<1>::from_data(w_vec.as_slice(), &dev);
+        let p_cast = if p_dt == DType::F32 { p_t } else { p_t.cast(p_dt) };
+        (p_cast, vec![0u32; packed_len])
+    };
+    let res_new = if res_orig_dtype == DType::U32 {
+        BurnTensor::<1, Int>::from_data(TensorData::new(res_words, [packed_len]), (&dev, DType::U32))
+    } else {
+        let res_i32: Vec<i32> = res_words.into_iter().map(|x| x as i32).collect();
+        BurnTensor::<1, Int>::from_data(TensorData::new(res_i32, [packed_len]), (&dev, DType::I32))
+    };
+    (res_new, mv_out, sc_out, p_new)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuAdamWMode {
     /// Full FP32 `master`, `m`, `v` (`12.0 B/param` — 24–32+ GB GPUs).
     Fp32,
-    /// Exact FP32 `master` + blockwise 8-bit `(m, v)` packed in `u32` (`6.03 B/param` — 12–16 GB GPUs).
+    /// Exact FP32 `master` + blockwise 8-bit `(m, v)` packed in `u32` (`6.03 B/param` — FP16 12–16 GB GPUs).
     Blockwise8Bit,
+    /// Zero-duplication BF16 param + low-16-bit residual + blockwise 8-bit `(m, v)`
+    /// (`4.03 B/param`, `<= 1 FP32 ULP` — 8–16 GB BF16 GPUs, saves 1.32 GB VRAM vs `Blockwise8Bit`!).
+    Bf16Residual8Bit,
 }
 
 impl GpuAdamWMode {
@@ -1352,6 +2226,7 @@ impl GpuAdamWMode {
         match self {
             Self::Fp32 => "gpu-adamw-fp32",
             Self::Blockwise8Bit => "gpu-adamw-8bit",
+            Self::Bf16Residual8Bit => "gpu-adamw-8bit-bf16res",
         }
     }
 
@@ -1359,12 +2234,14 @@ impl GpuAdamWMode {
         match self {
             Self::Fp32 => 12.0,
             Self::Blockwise8Bit => 6.03125,
+            Self::Bf16Residual8Bit => 4.03125,
         }
     }
 }
 
 pub struct GpuParamSlot {
     pub master: Option<BurnTensor<1>>,
+    pub master_res: Option<BurnTensor<1, Int>>,
     pub m: Option<BurnTensor<1>>,
     pub v: Option<BurnTensor<1>>,
     pub mv_packed: Option<BurnTensor<1, Int>>,
@@ -1417,7 +2294,7 @@ impl GpuAdamW {
                 None,
                 None,
             ),
-            GpuAdamWMode::Blockwise8Bit => {
+            GpuAdamWMode::Blockwise8Bit | GpuAdamWMode::Bf16Residual8Bit => {
                 let packed_len = numel.div_ceil(2).max(1);
                 let n_blocks = numel.div_ceil(256).max(1);
                 let mv_packed = BurnTensor::<1, Int>::zeros([packed_len], device).cast(DType::U32);
@@ -1440,6 +2317,34 @@ impl GpuAdamW {
             name,
             GpuParamSlot {
                 master: Some(master),
+                master_res: None,
+                m,
+                v,
+                mv_packed,
+                mv_scales,
+                weight_decay,
+                frozen: false,
+                numel,
+            },
+        );
+    }
+
+    /// Registers a 2D BF16 parameter under zero-duplication `Bf16Residual8Bit` mode, storing only
+    /// its packed low-16-bit residual (`2.0 B/param`) and sharing the top 16 bits with `gpu_params[name]`.
+    pub fn register_bf16_residual(
+        &mut self,
+        name: String,
+        numel: usize,
+        master_res: BurnTensor<1, Int>,
+        device: &burn::tensor::Device,
+    ) {
+        let weight_decay = HostAdamW::should_decay(&name);
+        let (m, v, mv_packed, mv_scales) = Self::alloc_zero_moments(self.mode, numel, device);
+        self.slots.insert(
+            name,
+            GpuParamSlot {
+                master: None,
+                master_res: Some(master_res),
                 m,
                 v,
                 mv_packed,
@@ -1536,7 +2441,6 @@ impl GpuAdamW {
             let Some(p) = gpu_params.remove(name) else {
                 continue;
             };
-            let master = slot.master.take().expect("gpu master");
             let decay_mul = if slot.weight_decay {
                 1.0 - cfg.lr * cfg.weight_decay
             } else {
@@ -1546,6 +2450,7 @@ impl GpuAdamW {
             let is_wte = name == "embed_tokens.weight" || name == "wte.weight";
             match self.mode {
                 GpuAdamWMode::Fp32 => {
+                    let master = slot.master.take().expect("gpu master");
                     let m = slot.m.take().expect("gpu m");
                     let v = slot.v.take().expect("gpu v");
                     let (w_new, m_new, v_new, p_new) = match emb_shared {
@@ -1595,6 +2500,7 @@ impl GpuAdamW {
                     gpu_params.insert(name.clone(), p_new);
                 }
                 GpuAdamWMode::Blockwise8Bit => {
+                    let master = slot.master.take().expect("gpu master");
                     let mv_packed = slot.mv_packed.take().expect("gpu mv_packed");
                     let mv_scales = slot.mv_scales.take().expect("gpu mv_scales");
                     let (w_new, mv_new, sc_new, p_new) = match emb_shared {
@@ -1643,6 +2549,82 @@ impl GpuAdamW {
                     slot.mv_scales = Some(sc_new);
                     gpu_params.insert(name.clone(), p_new);
                 }
+                GpuAdamWMode::Bf16Residual8Bit => {
+                    let mv_packed = slot.mv_packed.take().expect("gpu mv_packed");
+                    let mv_scales = slot.mv_scales.take().expect("gpu mv_scales");
+                    if let Some(master_res) = slot.master_res.take() {
+                        let (res_new, mv_new, sc_new, p_new) = match emb_shared {
+                            Some((rows, cols, beta))
+                                if is_wte
+                                    && beta < 1.0
+                                    && slot.numel == rows.saturating_mul(cols) =>
+                            {
+                                fused_adamw_8bit_bf16res_wte_projected(
+                                    master_res,
+                                    mv_packed,
+                                    mv_scales,
+                                    g,
+                                    p,
+                                    rows,
+                                    cols,
+                                    beta,
+                                    eff_scale,
+                                    cfg.beta1,
+                                    one_minus_b1,
+                                    cfg.beta2,
+                                    one_minus_b2,
+                                    step_size,
+                                    inv_sqrt_bc2,
+                                    cfg.eps,
+                                    decay_mul,
+                                )
+                            }
+                            _ => fused_adamw_8bit_bf16res_update_tensor(
+                                master_res,
+                                mv_packed,
+                                mv_scales,
+                                g,
+                                p,
+                                eff_scale,
+                                cfg.beta1,
+                                one_minus_b1,
+                                cfg.beta2,
+                                one_minus_b2,
+                                step_size,
+                                inv_sqrt_bc2,
+                                cfg.eps,
+                                decay_mul,
+                            ),
+                        };
+                        slot.master_res = Some(res_new);
+                        slot.mv_packed = Some(mv_new);
+                        slot.mv_scales = Some(sc_new);
+                        gpu_params.insert(name.clone(), p_new);
+                    } else {
+                        // 1D FP32 control tensor (~0.5 MB total): keep exact FP32 master + 8-bit moments
+                        let master = slot.master.take().expect("gpu 1d master");
+                        let (w_new, mv_new, sc_new, p_new) = fused_adamw_8bit_update_tensor(
+                            master,
+                            mv_packed,
+                            mv_scales,
+                            g,
+                            p,
+                            eff_scale,
+                            cfg.beta1,
+                            one_minus_b1,
+                            cfg.beta2,
+                            one_minus_b2,
+                            step_size,
+                            inv_sqrt_bc2,
+                            cfg.eps,
+                            decay_mul,
+                        );
+                        slot.master = Some(w_new);
+                        slot.mv_packed = Some(mv_new);
+                        slot.mv_scales = Some(sc_new);
+                        gpu_params.insert(name.clone(), p_new);
+                    }
+                }
             }
         }
         gpu_grads.clear();
@@ -1650,27 +2632,56 @@ impl GpuAdamW {
 
     /// Downloads all FP32 master weights from GPU in bounded 512 MiB `Transaction` batches
     /// (called only once per round for delta encoding or checkpoint saving).
-    pub fn export_master_weights(&self) -> BTreeMap<String, Vec<f32>> {
+    /// For `Bf16Residual8Bit` slots, reconstructs exact FP32 (`<= 1 ULP`) from `(gpu_params[name], master_res)`.
+    pub fn export_master_weights(
+        &self,
+        gpu_params: &BTreeMap<String, BurnTensor<1>>,
+    ) -> BTreeMap<String, Vec<f32>> {
         const MAX_TX_BYTES: usize = 512 * 1024 * 1024;
+        enum ExportEntry {
+            MasterF32(String),
+            Bf16Residual(String, usize),
+        }
         let mut out = BTreeMap::new();
         let mut iter = self.slots.iter().peekable();
         while iter.peek().is_some() {
-            let mut names = Vec::new();
+            let mut entries = Vec::new();
             let mut tx = Transaction::default();
             let mut batch_bytes = 0usize;
             while let Some((name, slot)) = iter.next() {
                 if let Some(m) = &slot.master {
-                    names.push(name.clone());
+                    entries.push(ExportEntry::MasterF32(name.clone()));
                     tx = tx.register(m.clone());
+                    batch_bytes += slot.numel * 4;
+                    if batch_bytes >= MAX_TX_BYTES {
+                        break;
+                    }
+                } else if let Some(res) = &slot.master_res {
+                    let p = gpu_params
+                        .get(name)
+                        .unwrap_or_else(|| panic!("missing gpu_params['{name}'] for bf16res export"));
+                    entries.push(ExportEntry::Bf16Residual(name.clone(), slot.numel));
+                    tx = tx.register(p.clone());
+                    tx = tx.register(res.clone());
                     batch_bytes += slot.numel * 4;
                     if batch_bytes >= MAX_TX_BYTES {
                         break;
                     }
                 }
             }
-            let datas = tx.execute();
-            for (name, data) in names.into_iter().zip(datas.into_iter()) {
-                out.insert(name, data.try_into_vec::<f32>().expect("gpu master f32"));
+            let mut datas = tx.execute().into_iter();
+            for entry in entries {
+                match entry {
+                    ExportEntry::MasterF32(name) => {
+                        let d = datas.next().expect("master data");
+                        out.insert(name, d.try_into_vec::<f32>().expect("gpu master f32"));
+                    }
+                    ExportEntry::Bf16Residual(name, numel) => {
+                        let p_data = datas.next().expect("bf16 param data");
+                        let r_data = datas.next().expect("bf16 res data");
+                        out.insert(name, decode_bf16_residual_data(&p_data, r_data, numel));
+                    }
+                }
             }
         }
         out
@@ -1743,7 +2754,7 @@ mod tests {
             gpu8.step(&mut gpu_grads, &mut gpu_params, 1.0, g_norm, emb_proj);
         }
 
-        let exported = gpu8.export_master_weights();
+        let exported = gpu8.export_master_weights(&gpu_params);
         for (name, _) in shapes {
             let h_init = &init_map[name];
             let h_end = &host.slots[name].master;
@@ -1760,6 +2771,149 @@ mod tests {
             assert!(
                 cos > 0.999,
                 "8-bit GPU AdamW delta cosine too low on {name}: cos={cos:.6}"
+            );
+        }
+    }
+
+    #[test]
+    fn bf16_residual_encode_decode_is_within_one_f32_ulp_across_edge_cases() {
+        let mut cases = vec![
+            0.0_f32,
+            -0.0_f32,
+            f32::from_bits(0x0000_0001), // smallest +subnormal
+            f32::from_bits(0x8000_0001), // smallest -subnormal
+            f32::from_bits(0x0000_7FFF),
+            f32::from_bits(0x0000_8000),
+            f32::from_bits(0x3F80_0000), // 1.0
+            f32::from_bits(0x3F80_7FFF), // +32767
+            f32::from_bits(0x3F80_8000), // +32768 even tie -> 1 ULP clamp
+            f32::from_bits(0x3F81_8000), // -32768 odd tie -> exact!
+            f32::from_bits(0xBF80_8000), // negative even tie -> 1 ULP clamp
+            f32::from_bits(0xBF81_8000), // negative odd tie -> exact!
+            -1e-7_f32,
+            1.2345678e-4_f32,
+            -987.6543_f32,
+            f32::MAX,
+            -f32::MAX,
+        ];
+        // Dense sweep across realistic weight distribution
+        for i in 0..4096usize {
+            let x = (((i * 2654435761usize) as u32) as f32 / (u32::MAX as f32) - 0.5) * 4.0;
+            cases.push(x);
+        }
+
+        let words = encode_bf16_residual_words(&cases);
+        for (i, &w) in cases.iter().enumerate() {
+            let hi_u = u32::from(bf16::from_f32(w).to_bits()) << 16;
+            let word = words[i / 2];
+            let r_u16 = if (i & 1) == 0 {
+                word & 0xFFFF
+            } else {
+                (word >> 16) & 0xFFFF
+            };
+            let recon = decode_bf16_res_cpu(hi_u, r_u16);
+            assert!(recon.is_finite(), "non-finite reconstruction for {w:?}");
+            let ulp_diff = (w.to_bits() as i64 - recon.to_bits() as i64).unsigned_abs();
+            assert!(
+                ulp_diff <= 1,
+                "expected <= 1 FP32 ULP for {w:?} (0x{:08x}), got {recon:?} (0x{:08x}), diff={ulp_diff}",
+                w.to_bits(),
+                recon.to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn bf16_residual_8bit_adamw_matches_fp32_host_adamw_across_steps_and_wte_projection() {
+        let (dev, _) =
+            open_device(BackendChoice::Cpu, PrecisionMode::F32, None).expect("cpu device");
+        let cfg = HostAdamWConfig {
+            lr: 4e-4,
+            weight_decay: 0.01,
+            grad_clip_norm: 1.0,
+            ..Default::default()
+        };
+        let mut host = HostAdamW::new(cfg);
+        let mut g_res = GpuAdamW::with_mode(cfg, GpuAdamWMode::Bf16Residual8Bit);
+        let mut gpu_params = BTreeMap::new();
+
+        // Mix 2D BF16 odd-length weight, 2D BF16 WTE with shared-mode projection, and 1D FP32 norm!
+        let specs: [(&str, usize, bool); 3] = [
+            ("core_blocks.0.gate_proj.weight", 513, false),
+            ("core_blocks.0.norm1.weight", 64, true),
+            ("embed_tokens.weight", 128 * 32, false),
+        ];
+        let mut init_map = BTreeMap::new();
+        for (name, n, is_1d) in specs {
+            let init: Vec<f32> = (0..n)
+                .map(|i| {
+                    if is_1d {
+                        1.0 + (((i * 13) % 31) as f32 - 15.0) * 0.003
+                    } else {
+                        (((i * 37 + 11) % 211) as f32 - 105.0) * 0.005
+                    }
+                })
+                .collect();
+            host.register(name.into(), init.clone());
+            if is_1d {
+                let master = BurnTensor::<1>::from_data(init.as_slice(), &dev);
+                gpu_params.insert(name.to_owned(), master.clone());
+                g_res.register(name.into(), master, &dev);
+            } else {
+                let bf_vals: Vec<bf16> = init.iter().map(|&w| bf16::from_f32(w)).collect();
+                let p_bf16 = BurnTensor::<1>::from_data(
+                    TensorData::new(bf_vals, [n]),
+                    (&dev, DType::BF16),
+                );
+                let res_u32 = upload_bf16_residual_u32(&init, &dev);
+                gpu_params.insert(name.to_owned(), p_bf16);
+                g_res.register_bf16_residual(name.into(), n, res_u32, &dev);
+            }
+            init_map.insert(name.to_owned(), init);
+        }
+
+        let emb_proj = Some((128usize, 32usize, 0.1_f64));
+        for step_idx in 0..8usize {
+            let mut gpu_grads = BTreeMap::new();
+            for (name, n, _) in specs {
+                let g: Vec<f32> = (0..n)
+                    .map(|i| {
+                        let base = (((i * 19 + step_idx * 43 + 7) % 199) as f32 - 99.0) * 0.002;
+                        let scale = if i % 17 == 0 { 0.02 } else { 1.0 };
+                        base * scale + if name == "embed_tokens.weight" { 0.03 } else { 0.0 }
+                    })
+                    .collect();
+                host.accumulate(name, &g);
+                gpu_grads.insert(name.to_owned(), BurnTensor::<1>::from_data(g.as_slice(), &dev));
+            }
+
+            let m0 = host.wte_row_mean_f64(128, 32).expect("m0");
+            let (h_norm, _) = host.step(1.0);
+            host.project_wte_step(&m0, 128, 32, 0.1);
+
+            let (g_norm, non_fin) = g_res.grad_norm_and_finite(&gpu_grads, 1.0);
+            assert!(!non_fin);
+            assert!((h_norm - g_norm).abs() < 1e-4 * h_norm.max(1.0));
+            g_res.step(&mut gpu_grads, &mut gpu_params, 1.0, g_norm, emb_proj);
+        }
+
+        let exported = g_res.export_master_weights(&gpu_params);
+        for (name, _, _) in specs {
+            let h_init = &init_map[name];
+            let h_end = &host.slots[name].master;
+            let g_end = &exported[name];
+            let (mut dot, mut nh, mut ng) = (0.0_f64, 0.0_f64, 0.0_f64);
+            for ((&w0, &wh), &wg) in h_init.iter().zip(h_end.iter()).zip(g_end.iter()) {
+                let dh = f64::from(wh - w0);
+                let dg = f64::from(wg - w0);
+                dot += dh * dg;
+                nh += dh * dh;
+                ng += dg * dg;
+            }
+            let cos = dot / (nh.sqrt() * ng.sqrt() + 1e-18);
+            assert!(
+                cos > 0.999,
+                "bf16res 8-bit GPU AdamW delta cosine too low on {name}: cos={cos:.6}"
             );
         }
     }

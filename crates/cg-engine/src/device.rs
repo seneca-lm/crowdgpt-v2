@@ -12,6 +12,18 @@ pub enum BackendChoice {
     Cpu,
 }
 
+impl BackendChoice {
+    /// Overrides the numeric device index for indexed GPU backends (`cuda`, `rocm`, `vulkan`).
+    pub fn with_index(self, index: usize) -> Self {
+        match self {
+            Self::Cuda(_) => Self::Cuda(index),
+            Self::Rocm(_) => Self::Rocm(index),
+            Self::Vulkan(_) => Self::Vulkan(index),
+            other => other,
+        }
+    }
+}
+
 impl FromStr for BackendChoice {
     type Err = String;
 
@@ -110,4 +122,21 @@ pub struct EngineCapabilities {
     pub supports_f16: bool,
     pub active_precision: PrecisionMode,
     pub vram_budget_bytes: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_choice_parses_and_overrides_device_index() {
+        assert_eq!("cuda:1".parse::<BackendChoice>().unwrap(), BackendChoice::Cuda(1));
+        assert_eq!("rocm:2".parse::<BackendChoice>().unwrap(), BackendChoice::Rocm(2));
+        assert_eq!("vulkan:1".parse::<BackendChoice>().unwrap(), BackendChoice::Vulkan(1));
+        assert_eq!(BackendChoice::Cuda(0).with_index(1), BackendChoice::Cuda(1));
+        assert_eq!(BackendChoice::Rocm(0).with_index(2), BackendChoice::Rocm(2));
+        assert_eq!(BackendChoice::Vulkan(0).with_index(3), BackendChoice::Vulkan(3));
+        assert_eq!(BackendChoice::Metal.with_index(1), BackendChoice::Metal);
+        assert_eq!(BackendChoice::Cpu.with_index(1), BackendChoice::Cpu);
+    }
 }

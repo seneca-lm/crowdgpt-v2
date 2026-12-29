@@ -34,9 +34,12 @@ struct Cli {
     /// Drop-in `crowdgpt-rs` / `rs_release.py` hardware self-check (`--check --device <dev>`).
     #[arg(long)]
     check: bool,
-    /// Target device for top-level `--check` (`cuda|rocm|vulkan|metal|cpu|auto`).
+    /// Target device for top-level `--check` (`cuda[:N]|rocm[:N]|vulkan[:N]|metal|cpu|auto`).
     #[arg(long, default_value = "auto")]
     device: BackendChoice,
+    /// Optional GPU device index override (equivalent to `--device <backend>:<N>`; or env `CROWDGPT_DEVICE_INDEX`).
+    #[arg(long)]
+    device_index: Option<usize>,
     #[command(subcommand)]
     cmd: Option<Command>,
 }
@@ -47,6 +50,8 @@ enum Command {
     Check {
         #[arg(long, default_value = "auto")]
         device: BackendChoice,
+        #[arg(long)]
+        device_index: Option<usize>,
         #[arg(long, default_value = "auto")]
         dtype: PrecisionMode,
     },
@@ -56,6 +61,8 @@ enum Command {
         preset: String,
         #[arg(long, default_value = "auto")]
         device: BackendChoice,
+        #[arg(long)]
+        device_index: Option<usize>,
         #[arg(long, default_value = "auto")]
         dtype: PrecisionMode,
         #[arg(long)]
@@ -78,6 +85,8 @@ enum Command {
         preset: String,
         #[arg(long, default_value = "auto")]
         device: BackendChoice,
+        #[arg(long)]
+        device_index: Option<usize>,
         #[arg(long, default_value = "auto")]
         dtype: PrecisionMode,
         #[arg(long)]
@@ -122,6 +131,9 @@ enum Command {
         no_tui: bool,
         #[arg(long, default_value = "auto")]
         device: BackendChoice,
+        /// Optional GPU device index override (equivalent to `--device <backend>:<N>`; or env `CROWDGPT_DEVICE_INDEX`).
+        #[arg(long)]
+        device_index: Option<usize>,
         #[arg(long, default_value = "max")]
         layout: String,
         #[arg(long, default_value_t = 0)]
@@ -215,6 +227,18 @@ fn load_saved_auth_token(state_dir: &std::path::Path, server_url: &str) -> Optio
     }
 }
 
+fn resolve_device_choice(device: BackendChoice, device_index: Option<usize>) -> BackendChoice {
+    let idx = device_index.or_else(|| {
+        std::env::var("CROWDGPT_DEVICE_INDEX")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+    });
+    match idx {
+        Some(i) => device.with_index(i),
+        None => device,
+    }
+}
+
 fn preset_spec(name: &str) -> Result<ModelSpec> {
     match name.to_ascii_lowercase().as_str() {
         "v17" => Ok(ModelSpec::crowd_v1_7()),
@@ -244,9 +268,10 @@ async fn async_main() -> Result<()> {
     let cli = Cli::parse();
     if cli.check {
         let _ = cg_model_burn::init_persistent_kernel_cache(None);
+        let check_device = resolve_device_choice(cli.device, cli.device_index);
         match BurnComputeEngine::new(
             ModelSpec::tiny_v1_7_oracle(),
-            cli.device,
+            check_device,
             PrecisionMode::Auto,
             8 * 1024 * 1024 * 1024,
             1,
@@ -275,7 +300,12 @@ async fn async_main() -> Result<()> {
         bail!("no subcommand provided (pass --help, --check, check, bench, train, or run)");
     };
     match cmd {
-        Command::Check { device, dtype } => {
+        Command::Check {
+            device,
+            device_index,
+            dtype,
+        } => {
+            let device = resolve_device_choice(device, device_index);
             let _ = cg_model_burn::init_persistent_kernel_cache(None);
             let detected_vram_bytes = cg_model_burn::detect_device_vram_bytes(device);
             let (resolved_vram_bytes, vram_auto) =
@@ -306,12 +336,14 @@ async fn async_main() -> Result<()> {
         Command::Bench {
             preset,
             device,
+            device_index,
             dtype,
             vram_limit_gb,
             batch,
             seq_len,
             duration_secs,
         } => {
+            let device = resolve_device_choice(device, device_index);
             let _ = cg_model_burn::init_persistent_kernel_cache(None);
             let spec = preset_spec(&preset)?;
             let (vram_limit_bytes, _) =
@@ -345,6 +377,7 @@ async fn async_main() -> Result<()> {
             volunteer_id,
             preset,
             device,
+            device_index,
             dtype,
             vram_limit_gb,
             batch,
@@ -359,6 +392,7 @@ async fn async_main() -> Result<()> {
             no_gaming_pause,
             pause_on_proc,
         } => {
+            let device = resolve_device_choice(device, device_index);
             let spec = preset_spec(&preset)?;
             let (vram_limit_bytes, _) =
                 cg_model_burn::resolve_vram_limit_bytes(device, vram_limit_gb);
@@ -487,6 +521,7 @@ async fn async_main() -> Result<()> {
             server,
             no_tui,
             device,
+            device_index,
             layout,
             rounds,
             vram_gb,
@@ -503,6 +538,7 @@ async fn async_main() -> Result<()> {
             no_gaming_pause,
             pause_on_proc,
         } => {
+            let device = resolve_device_choice(device, device_index);
             let resolved_state_dir =
                 state_dir.unwrap_or_else(|| PathBuf::from("./crowdgpt-v17-state"));
             let _ = cg_model_burn::init_persistent_kernel_cache(Some(

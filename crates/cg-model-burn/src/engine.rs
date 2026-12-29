@@ -5,6 +5,7 @@ use crate::cache::{
 };
 use crate::deltanet::gated_deltanet_forward;
 use crate::engram::HostEngramTable;
+use crate::kernels::act_compress::SavedTensor;
 use crate::kernels::fused_attn::{
     FlashAttnSaved, fused_flash_attn_bwd_dt, fused_flash_attn_fwd_dt,
 };
@@ -25,7 +26,7 @@ use crate::kernels::fused_deltanet::{
     DeltaNetSaved, deltanet_bwd_scale, deltanet_wy_dtype, fused_chunkwise_wy_bwd_prescaled,
     fused_chunkwise_wy_fwd,
 };
-use crate::kernels::gpu_adamw::{GpuAdamW, GpuAdamWMode};
+use crate::kernels::gpu_adamw::{GpuAdamW, GpuAdamWMode, upload_bf16_residual_u32};
 use crate::kernels::native_blas::{
     fast_linear_bwd_2d_accum, fast_linear_bwd_pair_shared_x_accum,
 };
@@ -188,8 +189,11 @@ pub struct BurnComputeEngine {
     max_cached_fused_blocks: usize,
     /// Whether cached `FfnSaved` blocks also retain `act_c = swiglu(gate_up_c)`.
     /// Enabled automatically when VRAM headroom permits (e.g. `<=2048` tok/step on >=14 GiB or
-    /// any batch on >=22 GiB); dropped on 4k-token 16 GB / 12 GB runs to save ~0.5-1.0 GiB!
+    /// uncompressed 32 GB+ runs); dropped when activation compression or tight VRAM is active.
     save_ffn_act: bool,
+    /// Whether cached `StageFusedCache` blocks compress large BF16/F16 saved activation tensors
+    /// to blockwise INT8 (`1.031 B/elem`), nearly doubling cached zero-recompute blocks on 10–24 GB GPUs.
+    compress_saved_acts: bool,
     /// When true (auto-enabled when weights + full FP32 gpu_grads exceed VRAM limit, e.g. 2B on
     /// 8 GB VRAM), batches stage gradients on GPU up to `stream_flush_threshold_bytes` (~384 MiB),
     /// then downloads them via a single Burn `Transaction` directly into FP32 `host_optim` so
@@ -215,39 +219,78 @@ pub struct BurnComputeEngine {
 }
 
 struct FfnSaved {
-    h_c: Tensor<2>,
-    z2_c: Tensor<2>,
+    h_c: SavedTensor<2>,
+    z2_c: SavedTensor<2>,
     inv2: Tensor<1>,
-    anchor: Option<(Tensor<2>, Option<Tensor<2>>)>,
+    anchor: Option<(SavedTensor<2>, Option<SavedTensor<2>>)>,
     moe: Option<MoeSaved>,
 }
 
+impl FfnSaved {
+    fn compress_in_place(&mut self) {
+        // Keep pre-norm2 residual `h_c` exact (avoids residual outlier amplification in rmsnorm_bwd);
+        // compress post-norm `z2_c` and large FFN `gate_up_c` (`128 MiB/block`).
+        self.z2_c.compress_in_place();
+        if let Some((gate_up, opt_act)) = &mut self.anchor {
+            gate_up.compress_in_place();
+            if let Some(act) = opt_act {
+                act.compress_in_place();
+            }
+        }
+    }
+}
+
 struct GqaBlockSaved {
-    z1_c: Tensor<2>,
+    z1_c: SavedTensor<2>,
     inv1: Tensor<1>,
-    qkv_c: Option<Tensor<2>>,
+    qkv_c: Option<SavedTensor<2>>,
     q_inv: Option<Tensor<2>>,
     k_inv: Option<Tensor<2>>,
-    v_raw_c: Option<Tensor<3>>,
-    a_flat_c: Tensor<2>,
+    v_raw_c: Option<SavedTensor<3>>,
+    a_flat_c: SavedTensor<2>,
     attn: FlashAttnSaved,
     ffn: FfnSaved,
 }
 
+impl GqaBlockSaved {
+    fn compress_in_place(&mut self) {
+        self.z1_c.compress_in_place();
+        if let Some(qkv) = &mut self.qkv_c {
+            qkv.compress_in_place();
+        }
+        if let Some(v_raw) = &mut self.v_raw_c {
+            v_raw.compress_in_place();
+        }
+        self.a_flat_c.compress_in_place();
+        self.ffn.compress_in_place();
+    }
+}
+
 struct DeltaNetBlockSaved {
-    z1_c: Tensor<2>,
+    z1_c: SavedTensor<2>,
     inv1: Tensor<1>,
-    qkvg_c: Tensor<2>,
+    qkvg_c: SavedTensor<2>,
     q_inv: Tensor<2>,
     k_inv: Tensor<2>,
-    g_out_c: Tensor<3>,
+    g_out_c: SavedTensor<3>,
     sig_a: Tensor<3>,
     beta: Tensor<3>,
-    y_c: Tensor<3>,
+    y_c: SavedTensor<3>,
     o_inv: Tensor<2>,
-    normed_2d_c: Tensor<2>,
+    normed_2d_c: SavedTensor<2>,
     dn: DeltaNetSaved,
     ffn: FfnSaved,
+}
+
+impl DeltaNetBlockSaved {
+    fn compress_in_place(&mut self) {
+        // Keep pre-o_norm `y_c` exact; compress large linear/gate/post-norm tensors (~150 MiB/block saved!).
+        self.z1_c.compress_in_place();
+        self.qkvg_c.compress_in_place();
+        self.g_out_c.compress_in_place();
+        self.normed_2d_c.compress_in_place();
+        self.ffn.compress_in_place();
+    }
 }
 
 struct EngramSaved {
@@ -269,6 +312,16 @@ enum StageFusedCache {
     Engram(Box<EngramSaved>),
     LoopCond(LoopCondSaved),
     FinalNorm(Tensor<1>),
+}
+
+impl StageFusedCache {
+    fn compress_in_place(&mut self) {
+        match self {
+            Self::DeltaNet(s) => s.compress_in_place(),
+            Self::Gqa(s) => s.compress_in_place(),
+            _ => {}
+        }
+    }
 }
 
 impl BurnComputeEngine {
@@ -388,7 +441,7 @@ impl BurnComputeEngine {
         keep_controls_f32: bool,
     ) -> Result<()> {
         let core = if let Some(g_opt) = &self.gpu_optim {
-            g_opt.export_master_weights()
+            g_opt.export_master_weights(&self.gpu_params)
         } else {
             let mut m = BTreeMap::new();
             for (name, slot) in &self.host_optim.slots {
@@ -400,46 +453,77 @@ impl BurnComputeEngine {
         save_hf_checkpoint(dir, &self.spec, &core, engram, dtype, keep_controls_f32)
     }
 
-    /// Plans `(gpu_optim_mode, max_cached_fused_blocks)` jointly against `vram_limit_bytes` so:
-    /// - 8 GB floor (`< 11 GiB`): `0` cached blocks, fused `HostAdamW` (~5.4 GiB peak VRAM).
-    /// - 12–16 GB GPUs (RTX 5080/4080/5070/4070/3060, RX 9070 XT): **compact blockwise 8-bit
-    ///   `GpuAdamW`** (`6.03 B/param = 3.99 GB`, exact FP32 master weights, eliminates the ~1.25 s
-    ///   per-step CPU `HostAdamW` stall in `Vxtzq/CrowdGPT#562`!) PLUS selective block caching!
-    /// - 24–32 GB GPUs (RTX 3090/4090/5090, R9700): full FP32 `GpuAdamW` (`~44–92 ms` optim)
-    ///   PLUS up to all 28/28 cached blocks at `B=2, T=2048` / `T=4096`.
+    /// Plans `(gpu_optim_mode, max_cached_fused_blocks, compress_saved_acts, save_ffn_act)`
+    /// jointly against `vram_limit_bytes` so:
+    /// - 6 GB floor (`< 7.2 GiB`) / non-BF16 `< 11 GiB`: `0` cached blocks, fused `HostAdamW`.
+    /// - 8 GB BF16 (`>= 7.2 GiB`, e.g. RTX 3060 Ti/3070/4060/4060 Ti 8 GB): **zero-duplication
+    ///   `Bf16Residual8Bit` GPU AdamW** (`4.03 B/param = 2.67 GB`, `<= 1 FP32 ULP`, 0 CPU spikes!).
+    /// - 10–16 GB BF16 (RTX 3080/3060-12G/4070/5070/4080/5080, RX 9070 XT): `Bf16Residual8Bit`
+    ///   GPU AdamW + **blockwise INT8 saved-activation compression** (~10/28 cached blocks on 12 GB,
+    ///   ~20/28 cached blocks on 16 GB RTX 5080 with exact FP32 grads!).
+    /// - 24 GB BF16 (RTX 3090/4090): full FP32 `GpuAdamW` + INT8 saved-activation compression
+    ///   -> **28/28 ALL blocks cached** (zero block recomputation!).
+    /// - 32+ GB (R9700, RTX 5090): full FP32 `GpuAdamW` + **28/28 uncompressed** (`compress=false`,
+    ///   `save_ffn_act=true` -> zero compression overhead!).
     fn plan_high_vram_policy(
         spec: &ModelSpec,
         caps: &EngineCapabilities,
         budget: &VramBudgetPlan,
         core_params: usize,
-        save_ffn_act: bool,
-    ) -> (Option<GpuAdamWMode>, usize) {
+    ) -> (Option<GpuAdamWMode>, usize, bool, bool) {
         if caps.backend.contains("cpu") || budget.stream_grads_to_host {
-            return (None, 0);
+            return (None, 0, false, false);
         }
         let eff_layers = spec.effective_layers();
+        let tokens_per_step = budget.micro_batch.saturating_mul(budget.seq_len);
+        let save_ffn_act_uncomp = (budget.vram_limit_bytes >= 22 * 1024 * 1024 * 1024)
+            || (budget.vram_limit_bytes >= 14 * 1024 * 1024 * 1024 && tokens_per_step <= 2048);
+
         // Weighted per-block cache footprint across DeltaNet (75%) + GQA (25%) stages:
-        // ~34 B/elem without `act_c` (`save_ffn_act=false`) and ~40 B/elem with `act_c`.
-        let per_block_factor: u64 = if save_ffn_act { 44 } else { 35 };
-        let per_block_bytes = (budget.micro_batch as u64)
+        // - Uncompressed: ~35 B/elem (`save_ffn_act=false`) / ~44 B/elem (`save_ffn_act=true`).
+        // - Compressed (blockwise-64 INT8 on large linear/post-norm activations while keeping
+        //   pre-norm residuals `h_c`/`y_c` exact, `save_ffn_act=false`): ~21.8 B/elem actual -> `23 B/elem`.
+        let uncomp_factor: u64 = if save_ffn_act_uncomp { 44 } else { 35 };
+        let comp_factor: u64 = 23;
+        let elem_base = (budget.micro_batch as u64)
             .saturating_mul(budget.seq_len as u64)
             .saturating_mul(spec.hidden_size as u64)
-            .saturating_mul(per_block_factor)
             .max(1);
+        let uncomp_per_block_bytes = elem_base.saturating_mul(uncomp_factor).max(1);
+        let comp_per_block_bytes = elem_base.saturating_mul(comp_factor).max(1);
+
         let fp32_optim_bytes = (core_params as u64).saturating_mul(12);
-        // 8-bit blockwise GPU AdamW: 4B FP32 master + 2B packed (m_q8, v_q8) + 0.03125B scales
         let q8_optim_bytes = ((core_params as f64) * GpuAdamWMode::Blockwise8Bit.bytes_per_param())
             .ceil() as u64;
+        let bf16res_optim_bytes =
+            ((core_params as f64) * GpuAdamWMode::Bf16Residual8Bit.bytes_per_param()).ceil() as u64;
 
         let gpu_optim_env = std::env::var("CG_GPU_OPTIM")
             .ok()
             .map(|v| v.trim().to_ascii_lowercase());
         let env_mode: Option<Option<GpuAdamWMode>> = match gpu_optim_env.as_deref() {
             Some("0" | "false" | "off" | "no" | "host") => Some(None),
+            Some("bf16res" | "res8" | "compact8") => Some(Some(
+                if caps.active_precision == PrecisionMode::Bf16 {
+                    GpuAdamWMode::Bf16Residual8Bit
+                } else {
+                    GpuAdamWMode::Blockwise8Bit
+                },
+            )),
             Some("8bit" | "8" | "compact" | "q8") => Some(Some(GpuAdamWMode::Blockwise8Bit)),
             Some("1" | "true" | "on" | "yes" | "fp32" | "f32" | "32") => {
                 Some(Some(GpuAdamWMode::Fp32))
             }
+            _ => None,
+        };
+
+        let act_compress_env: Option<bool> = match std::env::var("CG_ACT_COMPRESS")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("0" | "false" | "off" | "no") => Some(false),
+            Some("1" | "true" | "on" | "yes") => Some(true),
             _ => None,
         };
 
@@ -449,9 +533,13 @@ impl BurnComputeEngine {
             22 * 1024 * 1024 * 1024
         };
         let min_q8_limit: u64 = 11 * 1024 * 1024 * 1024;
+        let min_bf16res_limit: u64 = (7.2 * 1024.0 * 1024.0 * 1024.0) as u64;
         let usable_bytes = if budget.vram_limit_bytes >= 22 * 1024 * 1024 * 1024 {
             (budget.vram_limit_bytes as f64 * 0.90) as u64
-        } else if budget.vram_limit_bytes >= 14 * 1024 * 1024 * 1024 {
+        } else if budget.vram_limit_bytes >= 14 * 1024 * 1024 * 1024
+            || budget.vram_limit_bytes < (9.2 * 1024.0 * 1024.0 * 1024.0) as u64
+        {
+            // 16 GB+ GPUs and 8 GB BF16 (`0` cached blocks, 512 MiB already reserved by resolve_vram_limit_bytes)
             (budget.vram_limit_bytes as f64 * 0.88) as u64
         } else {
             (budget.vram_limit_bytes as f64 * 0.85) as u64
@@ -462,7 +550,7 @@ impl BurnComputeEngine {
         } else if budget.offload_optimizer_to_host {
             None
         } else {
-            let min_cache_with_fp32 = per_block_bytes.saturating_mul((eff_layers / 4) as u64);
+            let min_cache_with_fp32 = uncomp_per_block_bytes.saturating_mul((eff_layers / 4) as u64);
             if budget.vram_limit_bytes >= min_fp32_limit
                 && budget
                     .est_gpu_peak_bytes
@@ -471,6 +559,14 @@ impl BurnComputeEngine {
                     <= usable_bytes
             {
                 Some(GpuAdamWMode::Fp32)
+            } else if caps.active_precision == PrecisionMode::Bf16
+                && budget.vram_limit_bytes >= min_bf16res_limit
+                && budget
+                    .est_gpu_peak_bytes
+                    .saturating_add(bf16res_optim_bytes)
+                    <= usable_bytes
+            {
+                Some(GpuAdamWMode::Bf16Residual8Bit)
             } else if budget.vram_limit_bytes >= min_q8_limit
                 && budget
                     .est_gpu_peak_bytes
@@ -483,26 +579,40 @@ impl BurnComputeEngine {
             }
         };
 
-        // Optional explicit override `CG_CACHE_BLOCKS=N`
-        if let Ok(raw) = std::env::var("CG_CACHE_BLOCKS") {
-            if let Ok(n) = raw.trim().parse::<usize>() {
-                return (gpu_optim_mode, n.min(eff_layers));
-            }
-        }
+        let forced_cache_blocks = std::env::var("CG_CACHE_BLOCKS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok());
 
-        if budget.vram_limit_bytes < 10 * 1024 * 1024 * 1024 {
-            return (gpu_optim_mode, 0);
+        if budget.vram_limit_bytes < (9.2 * 1024.0 * 1024.0 * 1024.0) as u64 {
+            let blocks = forced_cache_blocks.unwrap_or(0).min(eff_layers);
+            let compress = blocks > 0 && act_compress_env.unwrap_or(true);
+            return (gpu_optim_mode, blocks, compress, false);
         }
 
         let optim_bytes = match gpu_optim_mode {
             Some(GpuAdamWMode::Fp32) => fp32_optim_bytes,
             Some(GpuAdamWMode::Blockwise8Bit) => q8_optim_bytes,
+            Some(GpuAdamWMode::Bf16Residual8Bit) => bf16res_optim_bytes,
             None => 0,
         };
         let base_plus_optim = budget.est_gpu_peak_bytes.saturating_add(optim_bytes);
         let headroom = usable_bytes.saturating_sub(base_plus_optim);
-        let max_blocks = ((headroom / per_block_bytes) as usize).min(eff_layers);
-        (gpu_optim_mode, max_blocks)
+        let uncomp_blocks = ((headroom / uncomp_per_block_bytes) as usize).min(eff_layers);
+        let comp_blocks = ((headroom / comp_per_block_bytes) as usize).min(eff_layers);
+
+        let compress_saved_acts = match act_compress_env {
+            Some(v) => v,
+            None => uncomp_blocks < eff_layers && comp_blocks > uncomp_blocks,
+        };
+        let max_blocks = if let Some(forced) = forced_cache_blocks {
+            forced.min(eff_layers)
+        } else if compress_saved_acts {
+            comp_blocks
+        } else {
+            uncomp_blocks
+        };
+        let save_ffn_act = !compress_saved_acts && save_ffn_act_uncomp;
+        (gpu_optim_mode, max_blocks, compress_saved_acts, save_ffn_act)
     }
 
     pub fn from_weights(
@@ -515,8 +625,8 @@ impl BurnComputeEngine {
     ) -> Result<Self> {
         let compute_dtype = burn_dtype(caps.active_precision);
         // When host-gradient streaming is active, keep 2D stage grads in `compute_dtype` (F16/BF16).
-        // When unstreamed, keep BF16 grads on <=14 GiB BF16 GPUs (1.32 GB vs 2.64 GB, giving 12 GB
-        // cards like RTX 3060/4070/5070 plenty of headroom for 8-bit GPU AdamW at B=2, T=4096!)
+        // When unstreamed, keep BF16 grads on <=14 GiB BF16 GPUs (1.32 GB vs 2.64 GB, unlocking
+        // 8 GB BF16 zero-duplication GPU AdamW and giving 12 GB cards ~10 cached compressed blocks!)
         // and FP32 grads on >=15 GiB / F16 / F32 budgets.
         let grad_dtype = if budget.stream_grads_to_host {
             compute_dtype
@@ -533,16 +643,8 @@ impl BurnComputeEngine {
         let mut gpu_params = BTreeMap::new();
         let mut host_optim = HostAdamW::new(HostAdamWConfig::default());
         let stream_grads_to_host = budget.stream_grads_to_host;
-        let tokens_per_step = budget.micro_batch.saturating_mul(budget.seq_len);
-        let save_ffn_act = (budget.vram_limit_bytes >= 22 * 1024 * 1024 * 1024)
-            || (budget.vram_limit_bytes >= 14 * 1024 * 1024 * 1024 && tokens_per_step <= 2048);
-        let (gpu_optim_mode, max_cached_fused_blocks) = Self::plan_high_vram_policy(
-            &spec,
-            &caps,
-            &budget,
-            spec.core_param_count(),
-            save_ffn_act,
-        );
+        let (gpu_optim_mode, max_cached_fused_blocks, compress_saved_acts, save_ffn_act) =
+            Self::plan_high_vram_policy(&spec, &caps, &budget, spec.core_param_count());
         let mut gpu_optim = gpu_optim_mode
             .map(|mode| GpuAdamW::with_mode(HostAdamWConfig::default(), mode));
 
@@ -567,14 +669,22 @@ impl BurnComputeEngine {
             is_1d_control.insert(name.clone(), is_1d);
 
             if let Some(g_opt) = gpu_optim.as_mut() {
-                let master_f32 = upload_f32_1d(values, &device, DType::F32);
-                let param_t = if target_dtype == DType::F32 {
-                    upload_f32_1d(values, &device, DType::F32)
+                if g_opt.mode() == GpuAdamWMode::Bf16Residual8Bit && target_dtype == DType::BF16 {
+                    // Direct CPU->GPU BF16 + low-16-bit residual upload (ZERO FP32 master GPU alloc!)
+                    let param_t = upload_f32_1d(values, &device, DType::BF16);
+                    let master_res = upload_bf16_residual_u32(values, &device);
+                    gpu_params.insert(name.clone(), param_t);
+                    g_opt.register_bf16_residual(name.clone(), numel, master_res, &device);
                 } else {
-                    cast_to(master_f32.clone(), target_dtype)
-                };
-                gpu_params.insert(name.clone(), param_t);
-                g_opt.register(name.clone(), master_f32, &device);
+                    let master_f32 = upload_f32_1d(values, &device, DType::F32);
+                    let param_t = if target_dtype == DType::F32 {
+                        upload_f32_1d(values, &device, DType::F32)
+                    } else {
+                        cast_to(master_f32.clone(), target_dtype)
+                    };
+                    gpu_params.insert(name.clone(), param_t);
+                    g_opt.register(name.clone(), master_f32, &device);
+                }
                 if is_frozen {
                     g_opt.set_frozen(&name, true);
                 }
@@ -627,6 +737,7 @@ impl BurnComputeEngine {
             ckpt_stages,
             max_cached_fused_blocks,
             save_ffn_act,
+            compress_saved_acts,
             stream_grads_to_host,
             pending_gpu_grad_bytes: 0,
             stream_flush_threshold_bytes: 384 * 1024 * 1024,
@@ -709,6 +820,10 @@ impl BurnComputeEngine {
         self.max_cached_fused_blocks
     }
 
+    pub fn compress_saved_acts(&self) -> bool {
+        self.compress_saved_acts
+    }
+
     pub fn grad_dtype_label(&self) -> &'static str {
         match self.grad_dtype {
             DType::BF16 => "bf16",
@@ -721,9 +836,10 @@ impl BurnComputeEngine {
         self.stream_grads_to_host = enable;
         if enable {
             self.max_cached_fused_blocks = 0;
+            self.compress_saved_acts = false;
             self.grad_dtype = self.compute_dtype;
             if let Some(g_opt) = self.gpu_optim.take() {
-                let masters = g_opt.export_master_weights();
+                let masters = g_opt.export_master_weights(&self.gpu_params);
                 for (name, vals) in masters {
                     let frozen = g_opt.slots.get(&name).is_some_and(|s| s.frozen);
                     self.host_optim.register(name.clone(), vals);
@@ -930,20 +1046,28 @@ impl BurnComputeEngine {
                 let target_dtype = if is_1d { DType::F32 } else { self.compute_dtype };
                 self.gpu_params.remove(name);
                 slot.master = None;
+                slot.master_res = None;
                 slot.m = None;
                 slot.v = None;
                 slot.mv_packed = None;
                 slot.mv_scales = None;
-                let master_f32 = upload_f32_1d(src, &self.device, DType::F32);
-                let param_t = if target_dtype == DType::F32 {
-                    upload_f32_1d(src, &self.device, DType::F32)
-                } else {
-                    cast_to(master_f32.clone(), target_dtype)
-                };
-                self.gpu_params.insert(name.clone(), param_t);
                 let (m, v, mv_packed, mv_scales) =
                     GpuAdamW::alloc_zero_moments(g_opt.mode, slot.numel, &self.device);
-                slot.master = Some(master_f32);
+                if g_opt.mode == GpuAdamWMode::Bf16Residual8Bit && target_dtype == DType::BF16 {
+                    let param_t = upload_f32_1d(src, &self.device, DType::BF16);
+                    let master_res = upload_bf16_residual_u32(src, &self.device);
+                    self.gpu_params.insert(name.clone(), param_t);
+                    slot.master_res = Some(master_res);
+                } else {
+                    let master_f32 = upload_f32_1d(src, &self.device, DType::F32);
+                    let param_t = if target_dtype == DType::F32 {
+                        upload_f32_1d(src, &self.device, DType::F32)
+                    } else {
+                        cast_to(master_f32.clone(), target_dtype)
+                    };
+                    self.gpu_params.insert(name.clone(), param_t);
+                    slot.master = Some(master_f32);
+                }
                 slot.m = m;
                 slot.v = v;
                 slot.mv_packed = mv_packed;
@@ -1785,7 +1909,7 @@ impl BurnComputeEngine {
             let act_c = fused_swiglu_fwd_packed(gate_up_c.clone());
             let ff_c = linear_2d_fwd(act_c.clone(), w_down, dt);
             let a_saved = if save {
-                Some((gate_up_c, Some(act_c)))
+                Some((SavedTensor::exact(gate_up_c), Some(SavedTensor::exact(act_c))))
             } else {
                 None
             };
@@ -1811,8 +1935,8 @@ impl BurnComputeEngine {
 
         let saved = if save {
             Some(FfnSaved {
-                h_c: opt_h_c.expect("saved h_c"),
-                z2_c,
+                h_c: SavedTensor::exact(opt_h_c.expect("saved h_c")),
+                z2_c: SavedTensor::exact(z2_c),
                 inv2,
                 anchor: anchor_saved,
                 moe: moe_saved,
@@ -1838,8 +1962,12 @@ impl BurnComputeEngine {
 
         let mut d_z2_in: Option<Tensor<2>> = None;
 
-        if let Some((gate_up_c, opt_act_c)) = saved.anchor {
-            let act_c = opt_act_c.unwrap_or_else(|| fused_swiglu_fwd_packed(gate_up_c.clone()));
+        if let Some((gate_up_s, opt_act_s)) = saved.anchor {
+            let gate_up_c = gate_up_s.into_tensor();
+            let act_c = match opt_act_s {
+                Some(a) => a.into_tensor(),
+                None => fused_swiglu_fwd_packed(gate_up_c.clone()),
+            };
             let w_gate_up = self.gpu_params[&format!("{prefix}.__packed_gate_up")].clone();
             let w_down = self.gpu_params[&format!("{prefix}.down_proj.weight")].clone();
 
@@ -1849,10 +1977,11 @@ impl BurnComputeEngine {
                 .as_ref()
                 .is_some_and(|m| m.mode == MoeMode::FrozenAnchorDelta && m.freeze_anchor);
             let d_out_c = d_out_c_pre.unwrap_or_else(|| cast_to(d_out_2d.clone(), dt));
+            let z2_c = saved.z2_c.into_tensor();
             let d_z2_c = if freeze_anchor {
                 let (d_act_c, _dw_down) = linear_2d_bwd(d_out_c, act_c, w_down, dt);
                 let d_gate_up_c = fused_swiglu_bwd_packed(gate_up_c, d_act_c);
-                let (d_z2_c, _dw_gate_up) = linear_2d_bwd(d_gate_up_c, saved.z2_c, w_gate_up, dt);
+                let (d_z2_c, _dw_gate_up) = linear_2d_bwd(d_gate_up_c, z2_c, w_gate_up, dt);
                 d_z2_c
             } else {
                 let d_act_c = self.linear_2d_bwd_accum(
@@ -1866,7 +1995,7 @@ impl BurnComputeEngine {
                 self.linear_2d_bwd_accum(
                     &format!("{prefix}.__packed_gate_up"),
                     d_gate_up_c,
-                    saved.z2_c,
+                    z2_c,
                     w_gate_up,
                     dt,
                 )
@@ -1905,7 +2034,7 @@ impl BurnComputeEngine {
         );
         let (d_h_2d, d_h_c, d_eff_gain2) = fused_rmsnorm_bwd_film_add(
             d_z2_in.expect("d_z2"),
-            saved.h_c,
+            saved.h_c.into_tensor(),
             saved.inv2,
             norm2_w,
             film2,
@@ -2042,13 +2171,13 @@ impl BurnComputeEngine {
 
         let block_saved = if save {
             Some(Box::new(GqaBlockSaved {
-                z1_c,
+                z1_c: SavedTensor::exact(z1_c),
                 inv1,
-                qkv_c: saved_qkv,
+                qkv_c: saved_qkv.map(SavedTensor::exact),
                 q_inv,
                 k_inv,
-                v_raw_c: saved_v_raw,
-                a_flat_c,
+                v_raw_c: saved_v_raw.map(SavedTensor::exact),
+                a_flat_c: SavedTensor::exact(a_flat_c),
                 attn: attn_saved.expect("attn saved"),
                 ffn: ffn_saved.expect("ffn saved"),
             }))
@@ -2123,7 +2252,7 @@ impl BurnComputeEngine {
         let d_a_flat_c = self.linear_2d_bwd_accum(
             &format!("{prefix}.o_proj.weight"),
             d_h_c,
-            saved.a_flat_c,
+            saved.a_flat_c.into_tensor(),
             w_o,
             dt,
         );
@@ -2156,7 +2285,7 @@ impl BurnComputeEngine {
                 let alpha = self.gpu_params[&alpha_key].clone();
                 let (d_v_raw, dv0_next, d_alpha) = fused_v_res_mix_bwd(
                     d_v_in,
-                    saved.v_raw_c.unwrap(),
+                    saved.v_raw_c.unwrap().into_tensor(),
                     v0,
                     alpha,
                     d_v0_acc.take(),
@@ -2183,7 +2312,7 @@ impl BurnComputeEngine {
             let w_qn = self.gpu_params[&format!("{prefix}.q_norm.weight")].clone();
             let w_kn = self.gpu_params[&format!("{prefix}.k_norm.weight")].clone();
             let (dqkv, dw_qn, dw_kn) = fused_gqa_qkv_bwd_prep(
-                saved.qkv_c.unwrap(),
+                saved.qkv_c.unwrap().into_tensor(),
                 d_q_rope,
                 d_k_rope,
                 d_v_raw,
@@ -2231,7 +2360,7 @@ impl BurnComputeEngine {
         let d_z1_c = self.linear_2d_bwd_accum(
             &format!("{prefix}.__packed_qkv"),
             d_qkv,
-            saved.z1_c,
+            saved.z1_c.into_tensor(),
             w_qkv,
             dt,
         );
@@ -2350,17 +2479,17 @@ impl BurnComputeEngine {
 
         let block_saved = if save {
             Some(Box::new(DeltaNetBlockSaved {
-                z1_c,
+                z1_c: SavedTensor::exact(z1_c),
                 inv1,
-                qkvg_c,
+                qkvg_c: SavedTensor::exact(qkvg_c),
                 q_inv,
                 k_inv,
-                g_out_c,
+                g_out_c: SavedTensor::exact(g_out_c),
                 sig_a,
                 beta,
-                y_c: y,
+                y_c: SavedTensor::exact(y),
                 o_inv,
-                normed_2d_c,
+                normed_2d_c: SavedTensor::exact(normed_2d_c),
                 dn: dn_saved.expect("dn saved"),
                 ffn: ffn_saved.expect("ffn saved"),
             }))
@@ -2427,7 +2556,7 @@ impl BurnComputeEngine {
         let d_normed_2d_c = self.linear_2d_bwd_accum(
             &format!("{prefix}.deltanet.proj.weight"),
             d_h_c,
-            saved.normed_2d_c,
+            saved.normed_2d_c.into_tensor(),
             w_proj,
             dt,
         );
@@ -2436,8 +2565,8 @@ impl BurnComputeEngine {
         let dn_scale = deltanet_bwd_scale(saved.dn.compute_dtype, self.grad_scaler.scale());
         let (d_y_scaled_e, d_g_out, dw_o_norm) = fused_dn_out_bwd(
             d_normed_2d_c,
-            saved.y_c,
-            saved.g_out_c,
+            saved.y_c.into_tensor(),
+            saved.g_out_c.into_tensor(),
             saved.o_inv,
             w_o_norm,
             b,
@@ -2458,7 +2587,7 @@ impl BurnComputeEngine {
 
         // 5-6. Single-launch fused L2-norm bwd (Q/K) + SiLU bwd (G) + 4x transpose -> d_qkvg!
         let d_qkvg = fused_dn_pre_bwd(
-            saved.qkvg_c,
+            saved.qkvg_c.into_tensor(),
             saved.q_inv,
             saved.k_inv,
             d_q,
@@ -2483,7 +2612,7 @@ impl BurnComputeEngine {
             &format!("{prefix}.__packed_ab"),
             d_qkvg,
             d_ab_c.clone(),
-            saved.z1_c,
+            saved.z1_c.into_tensor(),
             w_qkvg,
             w_ab,
             dt,
@@ -3651,6 +3780,9 @@ impl ComputeEngine for BurnComputeEngine {
                         _ => {}
                     }
                 }
+                if self.compress_saved_acts {
+                    f_cache.compress_in_place();
+                }
                 total_aux_loss += aux_loss;
                 saved_fused.push(f_cache);
                 if let Some(v0) = emitted_v0 {
@@ -4499,7 +4631,7 @@ impl ComputeEngine for BurnComputeEngine {
 
     fn export_master_weights(&self) -> BTreeMap<String, Vec<f32>> {
         let mut out = if let Some(g_opt) = &self.gpu_optim {
-            g_opt.export_master_weights()
+            g_opt.export_master_weights(&self.gpu_params)
         } else {
             let mut m = BTreeMap::new();
             for (name, slot) in &self.host_optim.slots {
@@ -4614,55 +4746,178 @@ mod preview_tests {
     }
 
     #[test]
-    fn high_vram_policy_plans_rtx5080_and_32gb_cleanly() {
+    fn high_vram_policy_plans_8gb_to_32gb_cleanly() {
         let spec = ModelSpec::crowd_v1_7();
         let core_params = spec.core_param_count();
-        let make_caps = |backend: &str| EngineCapabilities {
+        let make_caps = |backend: &str, prec: PrecisionMode| EngineCapabilities {
             backend: backend.to_string(),
             device_name: "Test GPU".to_string(),
-            supports_bf16: true,
+            supports_bf16: prec == PrecisionMode::Bf16,
             supports_f16: true,
-            active_precision: PrecisionMode::Bf16,
+            active_precision: prec,
             vram_budget_bytes: None,
         };
-        let eval = |vram_gib: f64, backend: &str| {
+        let eval = |vram_gib: f64, backend: &str, prec: PrecisionMode| {
             let vlim = (vram_gib * (1024.0 * 1024.0 * 1024.0)) as u64;
-            let budget = VramBudgetPlanner::plan(&spec, vlim, PrecisionMode::Bf16, 2, 4096);
-            let tokens_per_step = budget.micro_batch.saturating_mul(budget.seq_len);
-            let save_ffn_act = (vlim >= 22 * 1024 * 1024 * 1024)
-                || (vlim >= 14 * 1024 * 1024 * 1024 && tokens_per_step <= 2048);
+            let budget = VramBudgetPlanner::plan(&spec, vlim, prec, 2, 4096);
             BurnComputeEngine::plan_high_vram_policy(
                 &spec,
-                &make_caps(backend),
+                &make_caps(backend, prec),
                 &budget,
                 core_params,
-                save_ffn_act,
             )
         };
 
-        // 8 GB floor -> HostAdamW, 0 cached blocks
-        let (m8, c8) = eval(7.40, "burn-cuda:0");
-        assert_eq!(m8, None);
+        // 6 GB BF16 floor -> HostAdamW, 0 cached blocks, compress=false
+        let (m6, c6, comp6, _) = eval(5.50, "burn-cuda:0", PrecisionMode::Bf16);
+        assert_eq!(m6, None);
+        assert_eq!(c6, 0);
+        assert!(!comp6);
+
+        // 8 GB FP16 -> HostAdamW, 0 cached blocks
+        let (m8_f16, c8_f16, comp8_f16, _) = eval(7.40, "burn-vulkan:0", PrecisionMode::F16);
+        assert_eq!(m8_f16, None);
+        assert_eq!(c8_f16, 0);
+        assert!(!comp8_f16);
+
+        // 8 GB BF16 (RTX 3060 Ti/3070/4060 8 GB, 7.40 GiB usable) -> Bf16Residual8Bit GPU AdamW (0 CPU spikes!)
+        let (m8, c8, comp8, _) = eval(7.40, "burn-cuda:0", PrecisionMode::Bf16);
+        assert_eq!(m8, Some(GpuAdamWMode::Bf16Residual8Bit));
         assert_eq!(c8, 0);
+        assert!(!comp8);
 
-        // 12 GB GPU -> 8-bit GPU AdamW + >=3 cached blocks
-        let (m12, c12) = eval(11.50, "burn-cuda:0");
-        assert_eq!(m12, Some(GpuAdamWMode::Blockwise8Bit));
-        assert!(c12 >= 3, "expected >=3 cached blocks on 12 GB, got {c12}");
+        // 12 GB BF16 (RTX 3060 12G / 4070 / 5070) -> Bf16Residual8Bit + INT8 act compression + >=9 cached blocks
+        let (m12, c12, comp12, _) = eval(11.50, "burn-cuda:0", PrecisionMode::Bf16);
+        assert_eq!(m12, Some(GpuAdamWMode::Bf16Residual8Bit));
+        assert!(comp12, "expected act_compress=true on 12 GB");
+        assert!(c12 >= 9, "expected >=9 cached blocks on 12 GB, got {c12}");
 
-        // 16 GB RTX 5080 (15.39 GiB auto budget) -> 8-bit GPU AdamW + >=9 cached blocks (up from 5)
-        let (m16, c16) = eval(15.39, "burn-cuda:0");
-        assert_eq!(m16, Some(GpuAdamWMode::Blockwise8Bit));
-        assert!(c16 >= 9, "expected >=9 cached blocks on 16 GB RTX 5080, got {c16}");
+        // 16 GB RTX 5080 (15.39 GiB auto budget) -> Bf16Residual8Bit + INT8 act compression + >=18 cached blocks!
+        let (m16, c16, comp16, _) = eval(15.39, "burn-cuda:0", PrecisionMode::Bf16);
+        assert_eq!(m16, Some(GpuAdamWMode::Bf16Residual8Bit));
+        assert!(comp16, "expected act_compress=true on 16 GB RTX 5080");
+        assert!(c16 >= 18, "expected >=18 cached blocks on 16 GB RTX 5080, got {c16}");
 
-        // 24 GB GPU -> FP32 GPU AdamW + >=14 cached blocks
-        let (m24, c24) = eval(23.50, "burn-cuda:0");
+        // 24 GB GPU (RTX 3090/4090) -> FP32 GPU AdamW + INT8 act compression -> ALL 28/28 cached blocks!
+        let (m24, c24, comp24, _) = eval(23.50, "burn-cuda:0", PrecisionMode::Bf16);
         assert_eq!(m24, Some(GpuAdamWMode::Fp32));
-        assert!(c24 >= 14, "expected >=14 cached blocks on 24 GB, got {c24}");
+        assert!(comp24, "expected act_compress=true on 24 GB");
+        assert_eq!(c24, spec.effective_layers());
 
-        // 32 GB R9700 -> FP32 GPU AdamW + full 28/28 cached blocks
-        let (m32, c32) = eval(31.36, "burn-rocm:0");
+        // 32 GB R9700 -> FP32 GPU AdamW + full 28/28 UNCOMPRESSED cached blocks (zero compression overhead!)
+        let (m32, c32, comp32, save_act32) = eval(31.36, "burn-rocm:0", PrecisionMode::Bf16);
         assert_eq!(m32, Some(GpuAdamWMode::Fp32));
         assert_eq!(c32, spec.effective_layers());
+        assert!(!comp32, "32 GB should skip compression when all 28/28 fit uncompressed");
+        assert!(save_act32);
+    }
+
+    #[test]
+    fn compressed_saved_activations_match_exact_training_step_on_tiny_v17() {
+        let spec = ModelSpec::tiny_v1_7_oracle();
+        let batch = 2usize;
+        let seq = 64usize;
+        let mut eng_exact = BurnComputeEngine::new(
+            spec.clone(),
+            BackendChoice::Cpu,
+            PrecisionMode::F32,
+            2 * 1024 * 1024 * 1024,
+            batch,
+            seq,
+            77,
+        )
+        .expect("init exact engine");
+        let mut eng_comp = BurnComputeEngine::new(
+            spec.clone(),
+            BackendChoice::Cpu,
+            PrecisionMode::F32,
+            2 * 1024 * 1024 * 1024,
+            batch,
+            seq,
+            77,
+        )
+        .expect("init compressed engine");
+
+        eng_exact.max_cached_fused_blocks = spec.effective_layers();
+        eng_exact.compress_saved_acts = false;
+        eng_comp.max_cached_fused_blocks = spec.effective_layers();
+        eng_comp.compress_saved_acts = true;
+        eng_comp.save_ffn_act = false;
+
+        let init = eng_exact.export_master_weights();
+        let vocab = spec.vocab_size as i64;
+        let tokens: Vec<i64> = (0..(batch * (seq + 1)))
+            .map(|i| ((i * 29 + 5) as i64) % vocab)
+            .collect();
+
+        let r_exact = eng_exact
+            .forward_backward_microbatch(&tokens, batch, seq)
+            .expect("exact fwd+bwd");
+        let r_comp = eng_comp
+            .forward_backward_microbatch(&tokens, batch, seq)
+            .expect("comp fwd+bwd");
+        assert!(
+            (r_exact.total_loss - r_comp.total_loss).abs() < 1e-5,
+            "forward loss must be identical: exact={} comp={}",
+            r_exact.total_loss,
+            r_comp.total_loss
+        );
+
+        // Verify raw backward gradient cosine BEFORE AdamW step-1 sign amplification (`> 0.9995`!)
+        eng_exact.flush_gpu_grads_to_host();
+        eng_comp.flush_gpu_grads_to_host();
+        let (mut g_dot, mut g_na, mut g_nb) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for (name, s_ex) in &eng_exact.host_optim.slots {
+            let s_co = &eng_comp.host_optim.slots[name];
+            for (&ge, &gc) in s_ex.grad.iter().zip(s_co.grad.iter()) {
+                let (fe, fc) = (f64::from(ge), f64::from(gc));
+                g_dot += fe * fc;
+                g_na += fe * fe;
+                g_nb += fc * fc;
+            }
+        }
+        let g_cos = g_dot / (g_na.sqrt() * g_nb.sqrt() + 1e-18);
+        assert!(
+            g_cos > 0.9995,
+            "compressed saved-activation raw gradient cosine too low: g_cos={g_cos:.6}"
+        );
+
+        // Run 4 full optimizer steps and verify cumulative weight-delta cosine (`> 0.998`!)
+        for step_i in 0..4usize {
+            if step_i > 0 {
+                let step_tokens: Vec<i64> = (0..(batch * (seq + 1)))
+                    .map(|i| ((i * 29 + step_i * 53 + 5) as i64) % vocab)
+                    .collect();
+                eng_exact
+                    .forward_backward_microbatch(&step_tokens, batch, seq)
+                    .expect("exact fwd+bwd");
+                eng_comp
+                    .forward_backward_microbatch(&step_tokens, batch, seq)
+                    .expect("comp fwd+bwd");
+            }
+            let o_exact = eng_exact.optimizer_step(1.0).expect("exact optim");
+            let o_comp = eng_comp.optimizer_step(1.0).expect("comp optim");
+            assert!(!o_exact.skipped_overflow && !o_comp.skipped_overflow);
+        }
+
+        let w_exact = eng_exact.export_master_weights();
+        let w_comp = eng_comp.export_master_weights();
+        let (mut dot, mut na, mut nb) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for (name, w0) in &init {
+            let we = &w_exact[name];
+            let wc = &w_comp[name];
+            for ((&a0, &ae), &ac) in w0.iter().zip(we.iter()).zip(wc.iter()) {
+                let de = f64::from(ae - a0);
+                let dc = f64::from(ac - a0);
+                dot += de * dc;
+                na += de * de;
+                nb += dc * dc;
+            }
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt() + 1e-18);
+        assert!(
+            cos > 0.998,
+            "compressed saved-activation 4-step weight delta cosine too low: cos={cos:.6} (raw grad cos={g_cos:.6})"
+        );
     }
 }

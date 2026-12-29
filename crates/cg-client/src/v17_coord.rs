@@ -914,6 +914,7 @@ pub struct V17CoordinatorClient {
     last_observed_tok_s_bf16: Option<f64>,
     last_observed_tok_s_fp32: Option<f64>,
     engine: Option<BurnComputeEngine>,
+    solo_ef_tag: Option<String>,
     solo_ef_residual: Option<Vec<f16>>,
 }
 
@@ -934,7 +935,11 @@ impl V17CoordinatorClient {
             / (1024.0 * 1024.0 * 1024.0);
         let compute_cap_tag = cuda_compute_capability_tag(cfg.device).unwrap_or_default();
         let detected_gpu_name = infer_initial_gpu_name(cfg.device);
-        let solo_ef_residual = load_solo_ef_residual(&cfg.state_dir);
+        let solo_ef_tag = std::env::var("CROWDGPT_DEVICE_ID")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| (8..=32).contains(&s.len()));
+        let solo_ef_residual = load_solo_ef_residual(&cfg.state_dir, solo_ef_tag.as_deref());
 
         Ok(Self {
             cfg,
@@ -947,6 +952,7 @@ impl V17CoordinatorClient {
             last_observed_tok_s_bf16: None,
             last_observed_tok_s_fp32: None,
             engine: None,
+            solo_ef_tag,
             solo_ef_residual,
         })
     }
@@ -1902,7 +1908,7 @@ impl V17CoordinatorClient {
 
     fn clear_solo_ef(&mut self) {
         self.solo_ef_residual = None;
-        let _ = std::fs::remove_file(solo_ef_path(&self.cfg.state_dir));
+        let _ = std::fs::remove_file(solo_ef_path(&self.cfg.state_dir, self.solo_ef_tag.as_deref()));
     }
 
     /// Runs ONE complete CrowdGPT v1.7 round against the coordinator and returns the outcome.
@@ -2148,13 +2154,14 @@ impl V17CoordinatorClient {
             let caps = eng.capabilities();
             let bp = eng.budget_plan();
             println!(
-                "Engine ready: {} ({}, {:?}, optim={}, cached_blocks={}/{}, grad={}, ce_chunk={})",
+                "Engine ready: {} ({}, {:?}, optim={}, cached_blocks={}/{}, act_compress={}, grad={}, ce_chunk={})",
                 caps.device_name,
                 caps.backend,
                 caps.active_precision,
                 eng.optimizer_mode_label(),
                 eng.max_cached_fused_blocks(),
                 spec.effective_layers(),
+                if eng.compress_saved_acts() { "int8" } else { "off" },
                 eng.grad_dtype_label(),
                 bp.ce_chunk_tokens,
             );
@@ -2541,7 +2548,9 @@ impl V17CoordinatorClient {
         // Persist updated Solo Error-Feedback residual atomically so restarts keep continuity!
         if ef_used {
             if let Some(buf) = &self.solo_ef_residual {
-                if let Err(err) = save_solo_ef_residual(&self.cfg.state_dir, buf) {
+                if let Err(err) =
+                    save_solo_ef_residual(&self.cfg.state_dir, self.solo_ef_tag.as_deref(), buf)
+                {
                     eprintln!("[v17] warning: could not persist solo_ef_residual.f16: {err}");
                 }
             }
@@ -2778,12 +2787,24 @@ fn emit_task_end(task_id: &str, result: &str, detail: &str) {
     }
 }
 
-fn solo_ef_path(state_dir: &Path) -> PathBuf {
-    state_dir.join("solo_ef_residual.f16")
+fn solo_ef_path(state_dir: &Path, device_tag: Option<&str>) -> PathBuf {
+    match device_tag {
+        Some(tag) if !tag.is_empty() => {
+            let clean: String = tag
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            if !clean.is_empty() {
+                return state_dir.join(format!("solo_ef_residual_{clean}.f16"));
+            }
+            state_dir.join("solo_ef_residual.f16")
+        }
+        _ => state_dir.join("solo_ef_residual.f16"),
+    }
 }
 
-fn load_solo_ef_residual(state_dir: &Path) -> Option<Vec<f16>> {
-    let bytes = std::fs::read(solo_ef_path(state_dir)).ok()?;
+fn load_solo_ef_residual(state_dir: &Path, device_tag: Option<&str>) -> Option<Vec<f16>> {
+    let bytes = std::fs::read(solo_ef_path(state_dir, device_tag)).ok()?;
     if bytes.is_empty() || bytes.len() % 2 != 0 {
         return None;
     }
@@ -2794,13 +2815,13 @@ fn load_solo_ef_residual(state_dir: &Path) -> Option<Vec<f16>> {
     Some(out)
 }
 
-fn save_solo_ef_residual(state_dir: &Path, buf: &[f16]) -> Result<()> {
+fn save_solo_ef_residual(state_dir: &Path, device_tag: Option<&str>, buf: &[f16]) -> Result<()> {
     let mut raw = Vec::with_capacity(buf.len() * 2);
     for &v in buf {
         raw.extend_from_slice(&v.to_le_bytes());
     }
-    let tmp = state_dir.join(".solo_ef_residual.f16.tmp");
-    let dst = solo_ef_path(state_dir);
+    let dst = solo_ef_path(state_dir, device_tag);
+    let tmp = dst.with_extension(format!("f16.{}.tmp", std::process::id()));
     std::fs::write(&tmp, &raw)?;
     std::fs::rename(&tmp, &dst)?;
     Ok(())
@@ -3334,7 +3355,25 @@ fn prune_hf_weight_cache_with_limits(
 /// Loads or creates the persistent machine ID in `<state_dir>/device_id.json`
 /// (`{"id": "<16-hex>", "created": <unix_s>}`), matching `crowdgpt/client/core/device_id.py`
 /// and `crowdgpt-rs` so switching engines keeps the same coordinator device identity.
+///
+/// Honors `CROWDGPT_DEVICE_ID` (when set to an 8..=32 char ID) without touching `device_id.json`,
+/// allowing multi-GPU workers launched by `--gpu N` to share `<state_dir>` while presenting
+/// distinct per-GPU `X-Client-Device` identities to the coordinator.
 fn load_or_create_device_id(state_dir: &Path) -> Result<String> {
+    let env_override = std::env::var("CROWDGPT_DEVICE_ID").ok();
+    load_or_create_device_id_with_override(state_dir, env_override.as_deref())
+}
+
+fn load_or_create_device_id_with_override(
+    state_dir: &Path,
+    env_override: Option<&str>,
+) -> Result<String> {
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim();
+        if (8..=32).contains(&trimmed.len()) {
+            return Ok(trimmed.to_owned());
+        }
+    }
     let json_path = state_dir.join("device_id.json");
     let read_json_id = |p: &Path| -> Option<String> {
         let raw = std::fs::read_to_string(p).ok()?;
@@ -3488,9 +3527,13 @@ mod tests {
             f16::from_f32(3.25),
             f16::from_f32(0.0),
         ];
-        save_solo_ef_residual(&tmp, &data).unwrap();
-        let loaded = load_solo_ef_residual(&tmp).expect("reload solo ef");
+        save_solo_ef_residual(&tmp, None, &data).unwrap();
+        let loaded = load_solo_ef_residual(&tmp, None).expect("reload solo ef");
         assert_eq!(loaded, data);
+        save_solo_ef_residual(&tmp, Some("abc12345-deadbeef"), &data).unwrap();
+        assert!(tmp.join("solo_ef_residual_abc12345-deadbeef.f16").exists());
+        let loaded_gpu = load_solo_ef_residual(&tmp, Some("abc12345-deadbeef")).expect("reload gpu ef");
+        assert_eq!(loaded_gpu, data);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -3698,7 +3741,7 @@ mod tests {
         assert!((8..=32).contains(&dev_id.len()));
 
         // Verify Solo-EF residual was persisted atomically to disk
-        assert!(solo_ef_path(&tmp_state).exists());
+        assert!(solo_ef_path(&tmp_state, None).exists());
 
         // Decompress & inspect the exact HTTP POST payload received by the mock coordinator!
         let submits = state.received_submits.lock().unwrap();
@@ -3863,6 +3906,12 @@ mod tests {
             r#"{"id":"a1b2c3d4e5f60708","created":1700000000.0}"#,
         )
         .unwrap();
+        assert_eq!(load_or_create_device_id(&tmp).unwrap(), "a1b2c3d4e5f60708");
+        assert_eq!(
+            load_or_create_device_id_with_override(&tmp, Some("deadbeef01234567")).unwrap(),
+            "deadbeef01234567"
+        );
+        // Verify override did not clobber device_id.json
         assert_eq!(load_or_create_device_id(&tmp).unwrap(), "a1b2c3d4e5f60708");
         let _ = std::fs::remove_dir_all(&tmp);
 

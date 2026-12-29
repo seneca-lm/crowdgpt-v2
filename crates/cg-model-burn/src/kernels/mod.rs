@@ -1,3 +1,4 @@
+pub mod act_compress;
 pub mod cudnn_sdpa;
 pub mod fused_attn;
 pub mod fused_block_ops;
