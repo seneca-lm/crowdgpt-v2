@@ -58,8 +58,8 @@ impl VramBudgetPlanner {
         // Leaves 1B BF16 models on >=8 GB (7.2 GiB usable) and 2B models on 24 GB completely
         // unstreamed (max speed + 100% GPU AdamW!), while keeping 6 GB / 8 GB FP16 / 2B-on-8GB
         // cards safely under budget even at full Crowd-v1.7 `T=4096`!
-        let bf16_compact_grads =
-            precision == PrecisionMode::Bf16 && vram_limit_bytes <= 14 * 1024 * 1024 * 1024;
+        let bf16_compact_grads = precision == PrecisionMode::Bf16
+            && vram_limit_bytes <= (13.5 * 1024.0 * 1024.0 * 1024.0) as u64;
         let full_grad_bytes = if bf16_compact_grads {
             core_params * 2
         } else {
@@ -170,14 +170,10 @@ impl VramBudgetPlanner {
                 full_grad_bytes
             };
             // Runtime allocator, CubeCL PoolArena & cuDNN/hipBLAS workspace overhead:
-            // Keep conservative 900 MiB reserve when streaming/offloading on <=10 GiB;
-            // GPU-resident AdamW tiers reserve additional `usable_bytes` headroom in `plan_high_vram_policy`.
+            // Reserve a realistic 900 MiB on 1B+ seq>=2048 runs across all VRAM tiers so CubeCL's
+            // PoolArena + CUDA/HIP context never undercount live allocations on Windows WDDM.
             let runtime_overhead = if core_params >= 100_000_000 && seq_len >= 2048 {
-                if offload_optimizer_to_host && vram_limit_bytes <= 10 * 1024 * 1024 * 1024 {
-                    900 * 1024 * 1024
-                } else {
-                    640 * 1024 * 1024
-                }
+                900 * 1024 * 1024
             } else {
                 450 * 1024 * 1024
             };

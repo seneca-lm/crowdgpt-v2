@@ -653,11 +653,16 @@ pub fn init_persistent_kernel_cache(cache_dir: Option<&std::path::Path>) -> bool
 }
 
 /// Computes the safe usable VRAM budget from an explicit `--vram-gb` override or auto-detected
-/// hardware VRAM (reserving 512 MiB for OS/display headroom; falls back to 8 GiB if undetectable).
+/// hardware VRAM (reserving OS/display headroom; falls back to 8 GiB if undetectable).
+///
+/// On Windows WDDM, DWM + desktop apps + Electron/WebUI routinely occupy 1.2–1.5 GiB of VRAM
+/// and the NVIDIA/AMD driver silently overcommits into PCIe Shared GPU Memory (5× slowdown)
+/// instead of throwing CUDA OOM, so Windows reserves 1.5 GiB on `>= 11.5 GiB` GPUs and 1.0 GiB
+/// on `7.5–11.5 GiB` GPUs. Linux/macOS reserve 512 MiB.
+///
 /// Returns `(vram_limit_bytes, was_auto_detected)`.
 pub fn resolve_vram_limit_bytes(choice: BackendChoice, explicit_gb: Option<f64>) -> (u64, bool) {
     const GIB: u64 = 1024 * 1024 * 1024;
-    const MIB: u64 = 1024 * 1024;
 
     if let Some(gb) = explicit_gb {
         if gb.is_finite() && gb > 0.0 {
@@ -666,14 +671,32 @@ pub fn resolve_vram_limit_bytes(choice: BackendChoice, explicit_gb: Option<f64>)
         }
     }
     if let Some(total) = detect_device_vram_bytes(choice) {
-        let usable = if total >= 6 * GIB {
-            total.saturating_sub(512 * MIB).max(6 * GIB)
-        } else {
-            (total.saturating_mul(9) / 10).max(4 * GIB)
-        };
+        let usable = auto_usable_vram_bytes(total, cfg!(target_os = "windows"));
         return (usable, true);
     }
     (8 * GIB, false)
+}
+
+#[inline]
+pub fn auto_usable_vram_bytes(total: u64, is_windows: bool) -> u64 {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+
+    if is_windows {
+        if total >= (11.5 * (GIB as f64)) as u64 {
+            total.saturating_sub(1536 * MIB).max(6 * GIB)
+        } else if total >= (7.5 * (GIB as f64)) as u64 {
+            total.saturating_sub(1024 * MIB).max(6 * GIB)
+        } else if total >= 6 * GIB {
+            total.saturating_sub(512 * MIB).max(5 * GIB)
+        } else {
+            (total.saturating_mul(9) / 10).max(4 * GIB)
+        }
+    } else if total >= 6 * GIB {
+        total.saturating_sub(512 * MIB).max(6 * GIB)
+    } else {
+        (total.saturating_mul(9) / 10).max(4 * GIB)
+    }
 }
 
 #[cfg(test)]
@@ -683,6 +706,7 @@ mod tests {
     #[test]
     fn resolve_vram_limit_explicit_override_and_cpu_fallback() {
         const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
         let (bytes, auto) = resolve_vram_limit_bytes(BackendChoice::Cpu, Some(28.0));
         assert!(!auto);
         assert_eq!(bytes, 28 * GIB);
@@ -696,5 +720,12 @@ mod tests {
         let (bytes_cpu, auto_cpu) = resolve_vram_limit_bytes(BackendChoice::Cpu, None);
         assert!(!auto_cpu);
         assert_eq!(bytes_cpu, 8 * GIB);
+
+        // Windows WDDM reserve: 1.5 GiB on >=11.5 GiB (RTX 5080 15.92 GiB -> 14.42 GiB), 1.0 GiB on 8–10 GiB
+        let rtx5080 = (15.92 * (GIB as f64)) as u64;
+        assert_eq!(auto_usable_vram_bytes(rtx5080, true), rtx5080 - 1536 * MIB);
+        assert_eq!(auto_usable_vram_bytes(rtx5080, false), rtx5080 - 512 * MIB);
+        assert_eq!(auto_usable_vram_bytes(8 * GIB, true), 7 * GIB);
+        assert_eq!(auto_usable_vram_bytes(8 * GIB, false), 8 * GIB - 512 * MIB);
     }
 }
