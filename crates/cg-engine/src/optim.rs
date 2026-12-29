@@ -2,6 +2,7 @@ use half::{bf16, f16};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,6 +242,17 @@ impl ParamSlot {
         self.has_grad = false;
     }
 
+    /// Canonical full optimizer-state reset for fresh reloads & mode transitions (Post-Astra idea_005).
+    /// Clears `m`, `v`, `row_v`, `grad`, `has_grad`, and `step_count` so no history can leak across tickets!
+    pub fn reset_state(&mut self) {
+        self.m.fill(0.0);
+        self.v.fill(0.0);
+        self.row_v.clear();
+        self.grad.fill(0.0);
+        self.has_grad = false;
+        self.step_count = 0;
+    }
+
     pub fn accumulate_grad(&mut self, incoming: &[f32]) {
         assert_eq!(self.grad.len(), incoming.len(), "grad mismatch for {}", self.name);
         for (dst, &src) in self.grad.iter_mut().zip(incoming.iter()) {
@@ -331,6 +343,8 @@ pub struct HostAdamW {
     pub config: HostAdamWConfig,
     pub step_count: u64,
     pub slots: BTreeMap<String, ParamSlot>,
+    /// Counts actual Newton-Schulz-5 executions (verifies Muon/NorMuon dispatch!).
+    pub ns_call_count: AtomicU64,
 }
 
 impl HostAdamW {
@@ -339,7 +353,19 @@ impl HostAdamW {
             config,
             step_count: 0,
             slots: BTreeMap::new(),
+            ns_call_count: AtomicU64::new(0),
         }
+    }
+
+    pub fn ns_calls(&self) -> u64 {
+        self.ns_call_count.load(Ordering::Relaxed)
+    }
+
+    pub fn reset_all_states(&mut self) {
+        for slot in self.slots.values_mut() {
+            slot.reset_state();
+        }
+        self.step_count = 0;
     }
 
     pub fn should_decay(name: &str) -> bool {
@@ -358,10 +384,13 @@ impl HostAdamW {
                 .any(|k| name.contains(k))
     }
 
-    /// Exact Muon/NorMuon 2D matrix eligibility manifest (matches `crowd_moe/muon.py` & Astra #003):
-    /// eligible iff `should_decay(name)` AND `shape_2d == Some((r, c))` with `r >= 2 && c >= 2`.
+    /// Exact Muon/NorMuon 2D matrix eligibility manifest (matches `crowd_moe/muon.py` & Astra #003/`idea_005`):
+    /// eligible iff `should_decay(name)`, NOT an `engram.*` projection (`engram.proj.weight` uses AdamW+decay
+    /// in Python `muon.py:189-209`!), AND `shape_2d == Some((r, c))` with `r >= 2 && c >= 2`.
     pub fn is_muon_eligible(name: &str, shape_2d: Option<(usize, usize)>) -> bool {
-        matches!(shape_2d, Some((r, c)) if r >= 2 && c >= 2) && Self::should_decay(name)
+        matches!(shape_2d, Some((r, c)) if r >= 2 && c >= 2)
+            && !name.starts_with("engram.")
+            && Self::should_decay(name)
     }
 
     pub fn register(&mut self, name: String, initial: Vec<f32>) {
@@ -568,6 +597,7 @@ impl HostAdamW {
         }
 
         let wte_proj_cfg = emb_shared.filter(|&(rows, cols, beta)| rows > 0 && cols > 0 && beta < 1.0);
+        let ns_counter = &self.ns_call_count;
 
         self.slots.par_iter_mut().for_each(|(name, slot)| {
             // Skip frozen params, selection-only load_bias, AND inactive experts (zero grad received)!
@@ -599,6 +629,7 @@ impl HostAdamW {
                     *u_out = one_minus_m * g + mom * buf;
                 }
 
+                ns_counter.fetch_add(1, Ordering::Relaxed);
                 let mut orth = zeropower_via_newtonschulz5_f32(
                     &upd_in,
                     rows,
@@ -1062,9 +1093,11 @@ mod tests {
 
     #[test]
     fn host_muon_and_normuon_eligibility_inactive_expert_and_norm_preservation() {
-        // Eligibility manifest matches Astra #003 & crowd_moe/muon.py strictly:
+        // Eligibility manifest matches Astra #003, idea_005 & crowd_moe/muon.py strictly:
         assert!(HostAdamW::is_muon_eligible("core_blocks.0.moe.experts.0.gate_proj.weight", Some((8, 4))));
         assert!(HostAdamW::is_muon_eligible("core_blocks.0.q_proj.weight", Some((8, 8))));
+        assert!(!HostAdamW::is_muon_eligible("engram.proj.weight", Some((8, 4))));
+        assert!(HostAdamW::should_decay("engram.proj.weight"));
         assert!(!HostAdamW::is_muon_eligible("embed_tokens.weight", Some((64, 8))));
         assert!(!HostAdamW::is_muon_eligible("core_blocks.0.o_gate_proj.weight", Some((4, 8))));
         assert!(!HostAdamW::is_muon_eligible("core_blocks.0.deltanet.alpha_proj.weight", Some((4, 8))));
@@ -1135,5 +1168,67 @@ mod tests {
         let sc = &opt.slots["core_blocks.0.o_gate_proj.weight"];
         assert!(sc.row_v.is_empty());
         assert!((sc.master[0] - (0.25 - 1e-3)).abs() < 1e-5);
+        assert_eq!(opt.ns_calls(), 1, "Expected exactly 1 NS5 call for active expert 0");
+    }
+
+    /// Astra `idea_005` P0 Falsifier: 16 steps of `diag(1, 0)` on Engine A, then canonical fresh reload
+    /// of identical zero master into Engine A and clean Engine B, followed by one step of `I / sqrt(2)`.
+    /// Without clearing `row_v`, row-0 suffers a 19x old-variance leak (cosine 0.93153 < 0.95)!
+    /// With `reset_state()`, A and B MUST match bitwise/FP32-exactly on every row!
+    #[test]
+    fn normuon_reload_clears_row_v_and_stays_history_independent() {
+        let cfg = HostAdamWConfig {
+            mode: HostOptimMode::NorMuon,
+            lr: 1e-3,
+            muon_lr: 3e-3,
+            muon_momentum: 0.95,
+            muon_norm_beta2: 0.95,
+            muon_weight_decay: 0.0,
+            grad_clip_norm: 0.0,
+            ..Default::default()
+        };
+        let key = "core_blocks.0.q_proj.weight".to_string();
+        let mut opt_a = HostAdamW::new(cfg);
+        opt_a.register_with_shape(key.clone(), vec![0.0_f32; 4], Some((2, 2)));
+
+        // Feed 16 steps of diag(1, 0) into A so row 0 accumulates large `row_v` while row 1 stays 0!
+        for _ in 0..16 {
+            opt_a.accumulate(&key, &[1.0, 0.0, 0.0, 0.0]);
+            let (_, skipped, _) = opt_a.step_checked(1.0, None, false);
+            assert!(!skipped);
+        }
+        assert!(opt_a.slots[&key].row_v[0] > 0.005);
+        assert_eq!(opt_a.slots[&key].row_v[1], 0.0);
+
+        // Fresh reload of identical zero master into A (via canonical reset_all_states) and clean B!
+        opt_a.slots.get_mut(&key).unwrap().master.fill(0.0);
+        opt_a.reset_all_states();
+        assert!(opt_a.slots[&key].row_v.is_empty());
+
+        let mut opt_b = HostAdamW::new(cfg);
+        opt_b.register_with_shape(key.clone(), vec![0.0_f32; 4], Some((2, 2)));
+
+        let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+        let g_test = [inv_sqrt2, 0.0, 0.0, inv_sqrt2];
+        opt_a.accumulate(&key, &g_test);
+        opt_b.accumulate(&key, &g_test);
+        let _ = opt_a.step_checked(1.0, None, false);
+        let _ = opt_b.step_checked(1.0, None, false);
+
+        let wa = &opt_a.slots[&key].master;
+        let wb = &opt_b.slots[&key].master;
+        let max_diff = wa
+            .iter()
+            .zip(wb.iter())
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff < 1e-7,
+            "NorMuon post-reload row_v leak detected! wa={wa:?} wb={wb:?} max_diff={max_diff:.3e}"
+        );
+        // Both rows of I/sqrt(2) must move identically (ratio = 1.0000, NOT 0.43845!)
+        let row0 = (wa[0] * wa[0] + wa[1] * wa[1]).sqrt();
+        let row1 = (wa[2] * wa[2] + wa[3] * wa[3]).sqrt();
+        assert!((row0 - row1).abs() < 1e-6, "Row asymmetry after reload: row0={row0} row1={row1}");
     }
 }

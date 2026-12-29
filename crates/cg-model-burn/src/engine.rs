@@ -825,7 +825,11 @@ impl BurnComputeEngine {
     pub fn optimizer_mode_label(&self) -> &'static str {
         match &self.gpu_optim {
             Some(g) => g.mode().label(),
-            None => "host-adamw-fp32",
+            None => match self.host_optim.config.mode {
+                cg_engine::HostOptimMode::AdamW => "host-adamw-fp32",
+                cg_engine::HostOptimMode::Muon => "host-muon-fp32",
+                cg_engine::HostOptimMode::NorMuon => "host-normuon-fp32",
+            },
         }
     }
 
@@ -890,11 +894,20 @@ impl BurnComputeEngine {
         };
     }
 
-    /// Updates the inner AdamW learning rate (both GPU-resident and HostAdamW optimizers).
+    /// Updates the inner learning rate (proportionally scaling `muon_lr` during warmup so Muon
+    /// never stays pinned at peak LR while AdamW warms up — Post-Astra idea_005!).
     pub fn set_learning_rate(&mut self, lr: f32) {
         if lr.is_finite() && lr > 0.0 {
+            let old = self.host_optim.config.lr;
+            if old.is_finite() && old > 0.0 {
+                let ratio = lr / old;
+                self.host_optim.config.muon_lr *= ratio;
+            }
             self.host_optim.config.lr = lr;
             if let Some(g_opt) = self.gpu_optim.as_mut() {
+                if g_opt.config.lr.is_finite() && g_opt.config.lr > 0.0 {
+                    g_opt.config.muon_lr *= lr / g_opt.config.lr;
+                }
                 g_opt.config.lr = lr;
             }
         }
@@ -902,12 +915,7 @@ impl BurnComputeEngine {
 
     /// Updates both base and Engram learning rates simultaneously (used for linear warmup).
     pub fn set_learning_rates(&mut self, lr: f32, engram_lr: f32) {
-        if lr.is_finite() && lr > 0.0 {
-            self.host_optim.config.lr = lr;
-            if let Some(g_opt) = self.gpu_optim.as_mut() {
-                g_opt.config.lr = lr;
-            }
-        }
+        self.set_learning_rate(lr);
         if engram_lr.is_finite() && engram_lr > 0.0 {
             self.host_optim.config.engram_lr = engram_lr;
             if let Some(g_opt) = self.gpu_optim.as_mut() {
@@ -978,6 +986,11 @@ impl BurnComputeEngine {
                     }
                 }
             }
+        }
+        let mode_changed = self.host_optim.config.mode != mode;
+        if mode_changed {
+            // Explicit cold-start policy on family switch (never reinterpret AdamW `m`/`v` as Muon momentum!).
+            self.host_optim.reset_all_states();
         }
         self.host_optim.config.mode = mode;
         if let Some(mlr) = muon_lr.filter(|x| x.is_finite() && *x > 0.0) {
@@ -1165,11 +1178,7 @@ impl BurnComputeEngine {
                     );
                 }
                 slot.master.copy_from_slice(src);
-                slot.m.fill(0.0);
-                slot.v.fill(0.0);
-                slot.grad.fill(0.0);
-                slot.has_grad = false;
-                slot.step_count = 0;
+                slot.reset_state();
             }
             self.host_optim.step_count = 0;
             Self::upload_host_weights_packed_slabs(
