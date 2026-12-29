@@ -557,9 +557,35 @@ pub fn detect_device_vram_bytes(choice: BackendChoice) -> Option<u64> {
     }
 }
 
-/// Enables CubeCL's built-in persistent compiled-kernel cache (PTX / HSACO / SPIR-V / MSL)
-/// before any GPU device is opened so subsequent process launches reuse compiled kernels from
-/// disk instead of paying the 13–19 s cold NVRTC/HIPCC/WGSL compilation stall on step 1.
+fn resolve_default_kernel_cache_dir() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            if !local.is_empty() {
+                return Some(std::path::PathBuf::from(local).join("cubecl"));
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
+            if !xdg.is_empty() {
+                return Some(std::path::PathBuf::from(xdg).join("cubecl"));
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            if !home.is_empty() {
+                return Some(std::path::PathBuf::from(home).join(".cache").join("cubecl"));
+            }
+        }
+    }
+    None
+}
+
+/// Enables CubeCL's persistent compiled-kernel cache (PTX / HSACO / SPIR-V / MSL) and the
+/// direct atomic CUDA PTX file cache (`CG_PTX_CACHE_DIR`) before any GPU device is opened so
+/// subsequent process launches reuse compiled kernels from disk instead of paying the 13–19 s
+/// cold NVRTC/HIPCC compilation stall on step 1.
 ///
 /// Set `CG_KERNEL_CACHE=0` to disable. Safe to call multiple times (first call wins).
 pub fn init_persistent_kernel_cache(cache_dir: Option<&std::path::Path>) -> bool {
@@ -571,6 +597,29 @@ pub fn init_persistent_kernel_cache(cache_dir: Option<&std::path::Path>) -> bool
         Some("0" | "false" | "off" | "no")
     ) {
         return false;
+    }
+    // Configure the direct, atomic file-backed CUDA PTX cache (`vendor/cubecl-cuda`) so Windows
+    // and Linux both persist NVRTC compilations reliably even if Turso WAL stays uncheckpointed
+    // (`default.db` = 0 B on Windows, Issue #571). Also give NVIDIA's driver SASS cache 1 GiB.
+    if std::env::var_os("CG_PTX_CACHE_DIR").is_none() {
+        let ptx_root = cache_dir
+            .map(|d| d.to_path_buf())
+            .or_else(resolve_default_kernel_cache_dir);
+        if let Some(root) = ptx_root {
+            let ptx_dir = root.join("ptx_v1");
+            if std::fs::create_dir_all(&ptx_dir).is_ok() {
+                // SAFETY: called once at startup before GPU runtime initialization.
+                unsafe {
+                    std::env::set_var("CG_PTX_CACHE_DIR", &ptx_dir);
+                }
+            }
+        }
+    }
+    if std::env::var_os("CUDA_CACHE_MAXSIZE").is_none() {
+        // SAFETY: called once at startup before CUDA driver initialization.
+        unsafe {
+            std::env::set_var("CUDA_CACHE_MAXSIZE", "1073741824");
+        }
     }
     #[cfg(any(
         feature = "cuda",

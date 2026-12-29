@@ -356,7 +356,14 @@ impl CudaContext {
 
         logger.log_compilation(&jitc_kernel);
 
-        let ptx = self.compile_to_ptx(&jitc_kernel.source)?;
+        let disk_key = ptx_disk_cache_key(self.arch.version, &jitc_kernel.source);
+        let ptx = if let Some(cached_ptx) = load_ptx_disk_cache(&disk_key) {
+            cached_ptx
+        } else {
+            let compiled = self.compile_to_ptx(&jitc_kernel.source)?;
+            store_ptx_disk_cache(&disk_key, &compiled);
+            compiled
+        };
 
         let cube_dim = jitc_kernel.cube_dim;
         let io = jitc_kernel.io.take();
@@ -417,15 +424,7 @@ impl CudaContext {
         let include_option = format!("--include-path={}", include_path.to_str().unwrap());
         let cccl_include_path = cccl_include_path();
         let cccl_include_option = format!("--include-path={}", cccl_include_path.to_str().unwrap());
-        let strict_math = {
-            static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *STRICT.get_or_init(|| {
-                matches!(
-                    std::env::var("CG_CUDA_STRICT_MATH").ok().as_deref().map(str::trim),
-                    Some("1" | "true" | "TRUE" | "yes" | "on")
-                )
-            })
-        };
+        let strict_math = ptx_cuda_strict_math();
         let mut options = vec![arch.as_str(), include_option.as_str()];
         if !strict_math {
             // Enables hardware SFU fast math (`__expf`, `__logf`, `div.approx.f32`, `rsqrt.approx.f32`,
@@ -588,6 +587,89 @@ impl CudaContext {
     }
 }
 
+fn ptx_cuda_strict_math() -> bool {
+    static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STRICT.get_or_init(|| {
+        matches!(
+            std::env::var("CG_CUDA_STRICT_MATH").ok().as_deref().map(str::trim),
+            Some("1" | "true" | "TRUE" | "yes" | "on")
+        )
+    })
+}
+
+fn ptx_disk_cache_dir() -> Option<&'static std::path::Path> {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::var_os("CG_PTX_CACHE_DIR")?;
+        if dir.is_empty() {
+            return None;
+        }
+        let path = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&path);
+        Some(path)
+    })
+    .as_deref()
+}
+
+fn ptx_disk_cache_key(arch_version: u32, source: &str) -> (String, String) {
+    let strict = ptx_cuda_strict_math();
+    let lineinfo = std::env::var_os("CG_CUDA_LINEINFO").is_some();
+    let subdir = format!(
+        "sm{arch_version}_fm{}_li{}",
+        if strict { 0 } else { 1 },
+        if lineinfo { 1 } else { 0 }
+    );
+    // Two independent salted StableHasher passes -> 128-bit collision-free filename
+    let h1 = StableHasher::hash_one(&(0x4347_5054_5831_u64, arch_version, strict, lineinfo, source));
+    let h2 = StableHasher::hash_one(&(0x9E37_79B9_7F4A_7C15_u64, source.len(), source));
+    (subdir, format!("{h1:?}_{h2:?}").replace(|c: char| !c.is_ascii_alphanumeric() && c != '_', ""))
+}
+
+fn load_ptx_disk_cache_in(base_dir: &std::path::Path, key: &(String, String)) -> Option<Vec<c_char>> {
+    let path = base_dir.join(&key.0).join(format!("{}.ptx", key.1));
+    let bytes = std::fs::read(&path).ok()?;
+    // Valid NVRTC PTX C-string must be non-empty and NUL-terminated.
+    if bytes.len() < 16 || *bytes.last()? != 0 {
+        return None;
+    }
+    Some(bytes.into_iter().map(|b| b as c_char).collect())
+}
+
+fn store_ptx_disk_cache_in(base_dir: &std::path::Path, key: &(String, String), ptx: &[c_char]) {
+    if ptx.len() < 16 || *ptx.last().unwrap_or(&1) != 0 {
+        return;
+    }
+    let dir = base_dir.join(&key.0);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let final_path = dir.join(format!("{}.ptx", key.1));
+    if final_path.exists() {
+        return;
+    }
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = dir.join(format!("{}.{}.{}.tmp", key.1, std::process::id(), seq));
+    let raw: Vec<u8> = ptx.iter().map(|&c| c as u8).collect();
+    if std::fs::write(&tmp_path, &raw).is_ok() {
+        if std::fs::rename(&tmp_path, &final_path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+}
+
+fn load_ptx_disk_cache(key: &(String, String)) -> Option<Vec<c_char>> {
+    load_ptx_disk_cache_in(ptx_disk_cache_dir()?, key)
+}
+
+fn store_ptx_disk_cache(key: &(String, String), ptx: &[c_char]) {
+    if let Some(dir) = ptx_disk_cache_dir() {
+        store_ptx_disk_cache_in(dir, key, ptx);
+    }
+}
+
 /// Writes the PTX for `kernel_id` under the directory named by `CUBECL_CUDA_DUMP_PTX`, if that
 /// variable is set.
 ///
@@ -626,6 +708,38 @@ fn launch_failed(op: &'static str, err: cudarc::driver::DriverError) -> LaunchEr
             reason: format!("{err}"),
             backtrace: BackTrace::capture(),
         },
+    }
+}
+
+#[cfg(test)]
+mod ptx_disk_cache_tests {
+    use super::*;
+
+    #[test]
+    fn ptx_disk_cache_round_trips_and_rejects_corrupt_entries() {
+        let tmp = std::env::temp_dir().join(format!("cg_ptx_cache_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let key = ptx_disk_cache_key(120, "__global__ void k(float* x) { x[0] = 1.0f; }");
+        assert!(key.0.starts_with("sm120_"));
+        assert!(!key.1.is_empty());
+        assert!(load_ptx_disk_cache_in(&tmp, &key).is_none());
+
+        let sample: Vec<c_char> = b".version 8.5\n.target sm_120a\n.entry k() {}\n\0"
+            .iter()
+            .map(|&b| b as c_char)
+            .collect();
+        store_ptx_disk_cache_in(&tmp, &key, &sample);
+        let loaded = load_ptx_disk_cache_in(&tmp, &key).expect("cached PTX hit");
+        assert_eq!(loaded, sample);
+
+        // Truncated (non-NUL-terminated) entry must be ignored rather than crashing cuModuleLoadData
+        let bad_key = ptx_disk_cache_key(120, "__global__ void bad() {}");
+        let bad_dir = tmp.join(&bad_key.0);
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(bad_dir.join(format!("{}.ptx", bad_key.1)), b"truncated_no_nul").unwrap();
+        assert!(load_ptx_disk_cache_in(&tmp, &bad_key).is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

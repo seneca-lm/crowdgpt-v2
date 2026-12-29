@@ -81,22 +81,35 @@ impl VramBudgetPlanner {
         // - Block-level activation checkpointing keeps only boundary activations:
         //   (effective_layers + 4) * B * T * D * elem_bytes
         // - Single-block backward workspace + chunked CE logits ([ce_chunk, vocab] * 4B)
-        // For 1B+ models at full T=4096 on <=9.0 GiB GPUs (8 GB cards), step down micro_batch
-        // to 1 (`v17_coord` automatically runs 2 exact sub-batches per micro-step) so real
-        // CubeCL PoolArena + BF16-residual 8-bit GPU AdamW + backward activation peak stays
-        // safely inside 8 GB VRAM (~6.3 GiB real peak inside 8.0 GiB physical)!
-        let mut micro_batch = if core_params >= 100_000_000
+        // Micro-batch planning (`CG_MICRO_BATCH` override supported; capped to `requested_batch`):
+        // - <= 9.0 GiB (8 GB cards): step down to `micro_batch = 1` for strict OOM safety.
+        // - 10–18 GiB (RTX 3080 10G, RTX 3060/4070/5070 12G, RTX 4080/5080 16G, RX 9070 XT 16G)
+        //   at `seq_len >= 4096` on 1B+ models: split `B=2` into `2 × B=1` (`v17_coord` runs exact
+        //   chunks of `eff_b` with identical averaged gradients & loss). Halving per-block activation
+        //   size jumps cached blocks from 3→12 (10 GB), 9→24 (12 GB), and 19→28/28 (16 GB), cutting
+        //   backward recomputation for +5–10% live throughput (Issue #571) while keeping GPU AdamW!
+        // - >= 20 GiB (24–96 GB cards): keep `requested_batch` (`B=2`), since all 28/28 blocks fit.
+        let env_micro_batch = std::env::var("CG_MICRO_BATCH")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&v| v >= 1);
+        let mut micro_batch = if let Some(ov) = env_micro_batch {
+            ov.min(requested_batch.max(1)).max(1)
+        } else if core_params >= 100_000_000
             && seq_len >= 4096
-            && vram_limit_bytes <= (9.0 * 1024.0 * 1024.0 * 1024.0) as u64
+            && requested_batch >= 2
+            && vram_limit_bytes <= (18.0 * 1024.0 * 1024.0 * 1024.0) as u64
         {
             1
         } else {
             requested_batch.max(1)
         };
         // For large vocabularies (e.g. Crowd-v1.7 V=65,536):
-        // - >=14 GiB GPUs (RTX 4080/5080 16GB, RTX 4090/5090, R9700): `ce_chunk_tokens = 1024`
-        //   halves the 201 MiB `embed_tokens` weight re-reads across LM+MTP heads for only +128 MiB VRAM!
-        // - 8-12 GiB GPUs stay at `512` to preserve strict VRAM headroom.
+        // - >=20 GiB GPUs (RTX 3090/4090/5090, R9700, PRO 5000/6000): `ce_chunk_tokens = 2048`
+        //   (+1.0% repeatable speedup on B=2 T=4096 with abundant VRAM headroom, Issue #571).
+        // - 14–19.9 GiB GPUs (16 GB cards, running B=1 split): `1024` avoids any VRAM cliff while
+        //   matching 2048 speed at B=1.
+        // - 8–12 GiB GPUs stay at `512` to preserve strict VRAM headroom.
         // Optional `CG_CE_CHUNK` env override lets benchmarks test 512/1024/2048 directly.
         let mut ce_chunk_tokens = if let Some(ov) = std::env::var("CG_CE_CHUNK")
             .ok()
@@ -105,7 +118,9 @@ impl VramBudgetPlanner {
         {
             ov
         } else if spec.vocab_size >= 32768 {
-            if vram_limit_bytes >= 14 * 1024 * 1024 * 1024 {
+            if vram_limit_bytes >= 20 * 1024 * 1024 * 1024 {
+                2048
+            } else if vram_limit_bytes >= 14 * 1024 * 1024 * 1024 {
                 1024
             } else {
                 512
@@ -240,11 +255,24 @@ mod tests {
         assert!(p6_bf16.stream_grads_to_host);
         assert!(p6_bf16.offload_optimizer_to_host);
 
-        // 10 GB BF16 (RTX 3080 10 GB, 9.50 GiB usable): keeps B=2 and GPU AdamW
+        // 10–16 GB BF16 at T=4096: split `B=2` into `2 × B=1` (unlocks 12/24/28 cached blocks) + GPU AdamW
         let p10_bf16 = VramBudgetPlanner::plan(&v17, (9.50 * GIB) as u64, PrecisionMode::Bf16, 2, 4096);
-        assert_eq!(p10_bf16.micro_batch, 2);
+        assert_eq!(p10_bf16.micro_batch, 1);
         assert!(!p10_bf16.stream_grads_to_host);
         assert!(!p10_bf16.offload_optimizer_to_host);
+
+        let p16_bf16 = VramBudgetPlanner::plan(&v17, (15.39 * GIB) as u64, PrecisionMode::Bf16, 2, 4096);
+        assert_eq!(p16_bf16.micro_batch, 1);
+        assert_eq!(p16_bf16.ce_chunk_tokens, 1024);
+        assert!(!p16_bf16.stream_grads_to_host);
+        assert!(!p16_bf16.offload_optimizer_to_host);
+
+        // 24 GB BF16 at T=4096: keeps B=2 (all 28/28 blocks already cached) and bumps ce_chunk=2048
+        let p24_bf16 = VramBudgetPlanner::plan(&v17, (23.50 * GIB) as u64, PrecisionMode::Bf16, 2, 4096);
+        assert_eq!(p24_bf16.micro_batch, 2);
+        assert_eq!(p24_bf16.ce_chunk_tokens, 2048);
+        assert!(!p24_bf16.stream_grads_to_host);
+        assert!(!p24_bf16.offload_optimizer_to_host);
 
         // 2B model on 8 GB BF16: auto-streams grads and offloads optimizer
         let m2b = ModelSpec::dense_2b_v2_candidate();

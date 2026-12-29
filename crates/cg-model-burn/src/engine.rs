@@ -537,9 +537,19 @@ impl BurnComputeEngine {
         let usable_bytes = if budget.vram_limit_bytes >= 22 * 1024 * 1024 * 1024 {
             (budget.vram_limit_bytes as f64 * 0.90) as u64
         } else if budget.vram_limit_bytes >= 14 * 1024 * 1024 * 1024
+            && budget.vram_limit_bytes <= (18.0 * 1024.0 * 1024.0 * 1024.0) as u64
+            && budget.micro_batch == 1
+            && budget.seq_len >= 4096
+        {
+            // 16 GB GPUs (e.g. RTX 5080 15.39 GiB auto budget) using the B=1 split: reserve an
+            // extra ~1.0 GiB live Windows desktop + CubeCL PoolArena margin (Issue #571). This
+            // selects 28/28 INT8-compressed cached blocks (~4.05 GB cache, ~1.9 GiB live headroom)
+            // instead of pushing 28 uncompressed blocks (~6.16 GB) into the 16 GB ceiling.
+            (budget.vram_limit_bytes as f64 * 0.82) as u64
+        } else if budget.vram_limit_bytes >= 14 * 1024 * 1024 * 1024
             || budget.vram_limit_bytes < (9.2 * 1024.0 * 1024.0 * 1024.0) as u64
         {
-            // 16 GB+ GPUs and 8 GB BF16 (`0` cached blocks, 512 MiB already reserved by resolve_vram_limit_bytes)
+            // 16–20 GB GPUs (non-split) and 8 GB BF16 (`0` cached blocks, 512 MiB already reserved)
             (budget.vram_limit_bytes as f64 * 0.88) as u64
         } else {
             (budget.vram_limit_bytes as f64 * 0.85) as u64
@@ -4786,19 +4796,19 @@ mod preview_tests {
         assert_eq!(c8, 0);
         assert!(!comp8);
 
-        // 12 GB BF16 (RTX 3060 12G / 4070 / 5070) -> Bf16Residual8Bit + INT8 act compression + >=9 cached blocks
+        // 12 GB BF16 (RTX 3060 12G / 4070 / 5070) -> B=1 split + Bf16Residual8Bit + INT8 act compression -> >=22 cached blocks!
         let (m12, c12, comp12, _) = eval(11.50, "burn-cuda:0", PrecisionMode::Bf16);
         assert_eq!(m12, Some(GpuAdamWMode::Bf16Residual8Bit));
         assert!(comp12, "expected act_compress=true on 12 GB");
-        assert!(c12 >= 9, "expected >=9 cached blocks on 12 GB, got {c12}");
+        assert!(c12 >= 22, "expected >=22 cached blocks on 12 GB with B=1 split, got {c12}");
 
-        // 16 GB RTX 5080 (15.39 GiB auto budget) -> Bf16Residual8Bit + INT8 act compression + >=18 cached blocks!
+        // 16 GB RTX 5080 (15.39 GiB auto budget) -> B=1 split + Bf16Residual8Bit + INT8 act compression -> ALL 28/28 cached blocks!
         let (m16, c16, comp16, _) = eval(15.39, "burn-cuda:0", PrecisionMode::Bf16);
         assert_eq!(m16, Some(GpuAdamWMode::Bf16Residual8Bit));
-        assert!(comp16, "expected act_compress=true on 16 GB RTX 5080");
-        assert!(c16 >= 18, "expected >=18 cached blocks on 16 GB RTX 5080, got {c16}");
+        assert!(comp16, "expected INT8 act compression on 16 GB RTX 5080 for safe live VRAM headroom");
+        assert_eq!(c16, spec.effective_layers(), "expected 28/28 cached blocks on 16 GB RTX 5080 with B=1 split, got {c16}");
 
-        // 24 GB GPU (RTX 3090/4090) -> FP32 GPU AdamW + INT8 act compression -> ALL 28/28 cached blocks!
+        // 24 GB GPU (RTX 3090/4090) -> B=2 + FP32 GPU AdamW + INT8 act compression -> ALL 28/28 cached blocks!
         let (m24, c24, comp24, _) = eval(23.50, "burn-cuda:0", PrecisionMode::Bf16);
         assert_eq!(m24, Some(GpuAdamWMode::Fp32));
         assert!(comp24, "expected act_compress=true on 24 GB");
@@ -4918,6 +4928,80 @@ mod preview_tests {
         assert!(
             cos > 0.998,
             "compressed saved-activation 4-step weight delta cosine too low: cos={cos:.6} (raw grad cos={g_cos:.6})"
+        );
+    }
+
+    #[test]
+    fn b1_microbatch_split_matches_b2_gradients_and_loss_on_tiny_v17() {
+        let spec = ModelSpec::tiny_v1_7_oracle();
+        let seq = 64usize;
+        let mut eng_b2 = BurnComputeEngine::new(
+            spec.clone(),
+            BackendChoice::Cpu,
+            PrecisionMode::F32,
+            2 * 1024 * 1024 * 1024,
+            2,
+            seq,
+            99,
+        )
+        .expect("init b2 engine");
+        let mut eng_b1 = BurnComputeEngine::new(
+            spec.clone(),
+            BackendChoice::Cpu,
+            PrecisionMode::F32,
+            2 * 1024 * 1024 * 1024,
+            1,
+            seq,
+            99,
+        )
+        .expect("init b1 engine");
+
+        let init = eng_b2.export_master_weights();
+        let vocab = spec.vocab_size as i64;
+        let row_len = seq + 1;
+        let tokens_b2: Vec<i64> = (0..(2 * row_len))
+            .map(|i| ((i * 31 + 7) as i64) % vocab)
+            .collect();
+
+        let r_b2 = eng_b2
+            .forward_backward_microbatch(&tokens_b2, 2, seq)
+            .expect("b2 fwd+bwd");
+        let r_b1_a = eng_b1
+            .forward_backward_microbatch(&tokens_b2[..row_len], 1, seq)
+            .expect("b1a fwd+bwd");
+        let r_b1_b = eng_b1
+            .forward_backward_microbatch(&tokens_b2[row_len..], 1, seq)
+            .expect("b1b fwd+bwd");
+
+        let loss_b1_avg = 0.5 * (r_b1_a.total_loss + r_b1_b.total_loss);
+        assert!(
+            (r_b2.total_loss - loss_b1_avg).abs() < 1e-5,
+            "B=2 vs 2xB=1 loss mismatch: b2={} b1_avg={loss_b1_avg}",
+            r_b2.total_loss
+        );
+
+        let o_b2 = eng_b2.optimizer_step(1.0).expect("b2 optim");
+        let o_b1 = eng_b1.optimizer_step(0.5).expect("b1 optim");
+        assert!(!o_b2.skipped_overflow && !o_b1.skipped_overflow);
+
+        let w_b2 = eng_b2.export_master_weights();
+        let w_b1 = eng_b1.export_master_weights();
+        let (mut dot, mut na, mut nb) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for (name, w0) in &init {
+            let wb2 = &w_b2[name];
+            let wb1 = &w_b1[name];
+            for ((&a0, &a2), &a1) in w0.iter().zip(wb2.iter()).zip(wb1.iter()) {
+                let d2 = f64::from(a2 - a0);
+                let d1 = f64::from(a1 - a0);
+                dot += d2 * d1;
+                na += d2 * d2;
+                nb += d1 * d1;
+            }
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt() + 1e-18);
+        assert!(
+            cos > 0.9999,
+            "B=2 vs 2xB=1 weight delta cosine too low: cos={cos:.6}"
         );
     }
 }

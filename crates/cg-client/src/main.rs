@@ -393,6 +393,7 @@ async fn async_main() -> Result<()> {
             pause_on_proc,
         } => {
             let device = resolve_device_choice(device, device_index);
+            let _ = cg_model_burn::init_persistent_kernel_cache(None);
             let spec = preset_spec(&preset)?;
             let (vram_limit_bytes, _) =
                 cg_model_burn::resolve_vram_limit_bytes(device, vram_limit_gb);
