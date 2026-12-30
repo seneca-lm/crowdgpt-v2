@@ -589,6 +589,7 @@ impl ModelSpec {
 
     /// Sliding attention window `W` (`0` = full causal, `W > 0` = attend to `[max(0, q-(W-1))..=q]`)
     /// for a GQA block in `section` at `loop_idx`. Applies strictly to `BlockSection::Core`.
+    /// Missing entries beyond `wins.len()` default to `0` (full causal), matching Python `v17_core.py`!
     pub fn core_gqa_window(&self, section: BlockSection, loop_idx: Option<usize>) -> usize {
         if section != BlockSection::Core {
             return 0;
@@ -596,11 +597,38 @@ impl ModelSpec {
         let Some(wins) = &self.core_gqa_window_by_loop else {
             return 0;
         };
-        if wins.is_empty() {
-            return 0;
+        let idx = loop_idx.unwrap_or(0);
+        wins.get(idx).copied().unwrap_or(0)
+    }
+
+    /// Validates v1.8 optional fields (`core_gqa_layers` unique, strictly sorted, in `1..=num_core_layers`;
+    /// `core_gqa_window_by_loop` fits `u32`). Returns `Err(msg)` on ambiguous or invalid config.
+    pub fn validate_v18_fields(&self) -> Result<(), String> {
+        if let Some(layers) = &self.core_gqa_layers {
+            let mut prev = 0usize;
+            for &l in layers {
+                if l == 0 || l > self.num_core_layers {
+                    return Err(format!(
+                        "core_gqa_layers entry {l} out of 1..={} range",
+                        self.num_core_layers
+                    ));
+                }
+                if l <= prev {
+                    return Err(format!(
+                        "core_gqa_layers must be strictly increasing & unique (got {layers:?})"
+                    ));
+                }
+                prev = l;
+            }
         }
-        let idx = loop_idx.unwrap_or(0).min(wins.len() - 1);
-        wins[idx]
+        if let Some(wins) = &self.core_gqa_window_by_loop {
+            for &w in wins {
+                if w > u32::MAX as usize {
+                    return Err(format!("core_gqa_window_by_loop entry {w} exceeds u32::MAX"));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn effective_layers(&self) -> usize {
@@ -794,5 +822,41 @@ mod tests {
         assert_eq!(v18_win.core_gqa_window(BlockSection::Entry, None), 0);
         assert_eq!(v18_win.core_gqa_window(BlockSection::Exit, None), 0);
         assert_eq!(v17.core_gqa_window(BlockSection::Core, Some(0)), 0);
+
+        // Short window list MUST default missing passes to 0 (full causal), matching Python `v17_core.py`!
+        let mut short_w = v17.clone();
+        short_w.core_gqa_window_by_loop = Some(vec![512]);
+        assert_eq!(short_w.core_gqa_window(BlockSection::Core, Some(0)), 512);
+        assert_eq!(short_w.core_gqa_window(BlockSection::Core, Some(1)), 0);
+        let mut rev_w = v17.clone();
+        rev_w.core_gqa_window_by_loop = Some(vec![0, 512]);
+        assert_eq!(rev_w.core_gqa_window(BlockSection::Core, Some(2)), 0);
+
+        // Changing ONLY v1.8 fields with `name` held constant MUST change `spec_sha256`!
+        let mut same_name_512_0 = v17.clone();
+        same_name_512_0.core_gqa_window_by_loop = Some(vec![512, 0]);
+        let mut same_name_0_512 = v17.clone();
+        same_name_0_512.core_gqa_window_by_loop = Some(vec![0, 512]);
+        let mut same_name_gated = v17.clone();
+        same_name_gated.gqa_output_gate = true;
+        assert_ne!(v17.spec_sha256(), same_name_512_0.spec_sha256());
+        assert_ne!(same_name_512_0.spec_sha256(), same_name_0_512.spec_sha256());
+        assert_ne!(v17.spec_sha256(), same_name_gated.spec_sha256());
+
+        // Validation catches unsorted, duplicate, and out-of-range core_gqa_layers!
+        assert!(v18_258.validate_v18_fields().is_ok());
+        let mut bad_dup = v17.clone();
+        bad_dup.core_gqa_layers = Some(vec![5, 2, 8]);
+        assert!(bad_dup.validate_v18_fields().is_err());
+        let mut bad_oob = v17.clone();
+        bad_oob.core_gqa_layers = Some(vec![2, 9]);
+        assert!(bad_oob.validate_v18_fields().is_err());
+
+        // Pinned pre-gate legacy JSON fixture without any v1.8 fields MUST deserialize to exact v1.7 & sha256!
+        let legacy_json = r#"{"name":"crowd-v1.7-1b","vocab_size":65536,"hidden_size":1536,"intermediate_size":4352,"num_attention_heads":16,"num_key_value_heads":4,"head_dim":96,"num_entry_layers":6,"num_core_layers":8,"num_exit_layers":6,"num_loops":2,"max_loops":3,"native_context_length":4096,"max_position_embeddings":16384,"rope_theta":50000.0,"rms_norm_eps":1e-6,"qk_norm":true,"use_loop_film":true,"use_value_residual":true,"use_deltanet":true,"deltanet_full_every":4,"deltanet_chunk_size":64,"engram":{"buckets":683593,"dim":512,"layer":2},"mtp_weight":0.2,"z_loss_weight":0.0001,"chunked_ce_tokens":512,"tie_word_embeddings":true,"moe":null}"#;
+        let parsed: ModelSpec = serde_json::from_str(legacy_json).expect("legacy v1.7 JSON");
+        assert_eq!(parsed, v17);
+        assert_eq!(parsed.spec_sha256(), v17.spec_sha256());
+        assert_eq!(serde_json::to_string(&v17).unwrap(), legacy_json);
     }
 }

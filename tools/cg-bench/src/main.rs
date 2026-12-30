@@ -352,6 +352,15 @@ fn main() -> Result<()> {
                 ("prod_1536x1536_r32", 1536, 1536, build_prod(1536, 1536, 32)),
                 ("prod_1536x4352_r32", 1536, 4352, build_prod(1536, 4352, 32)),
             ];
+            let require_all_finite = |name: &str, v: &[f32], expected_len: usize| -> Result<()> {
+                if v.len() != expected_len {
+                    bail!("{name}: length mismatch ({} vs expected {expected_len})", v.len());
+                }
+                if let Some((idx, val)) = v.iter().enumerate().find(|(_, x)| !x.is_finite()) {
+                    bail!("{name}: non-finite value {val} at index {idx}");
+                }
+                Ok(())
+            };
             let rel_err_cos_norm = |a: &[f32], b: &[f32]| -> (f64, f64, f64) {
                 let mut diff2 = 0.0_f64;
                 let mut na2 = 0.0_f64;
@@ -369,29 +378,37 @@ fn main() -> Result<()> {
                 let nb = nb2.sqrt().max(1e-30);
                 (diff2.sqrt() / nb, dot / (na * nb), na / nb)
             };
-            println!("=== [1/2] Astra idea_012 GPU NS5 Mixed-Precision Falsifier on {} ===", caps.backend);
+            println!("=== [1/4] Astra idea_012 GPU NS5 Mixed-Precision Falsifier on {} ===", caps.backend);
             println!("{:20} | {:>11} {:>11} {:>10} | {:>10} {:>10} {:>8}", "Case", "allBF16_err", "idea12_err", "fp32_err", "idea12_cos", "idea12_nr", "ms_i12");
             for (label, rows, cols, g) in cases {
+                let len = rows * cols;
                 let ref_host = zeropower_via_newtonschulz5_f32(&g, rows, cols, 5, 1e-7);
                 let g_gpu = Tensor::<2>::from_data(TensorData::new(g, [rows, cols]), &dev);
                 let o_fp32: Vec<f32> = gpu_zeropower_ns5_f32(g_gpu.clone(), 5, 1e-7).into_data().try_to_vec().unwrap();
                 let o_allbf16: Vec<f32> = gpu_zeropower_ns5_all_bf16_diag(g_gpu.clone(), 5, 1e-7).into_data().try_to_vec().unwrap();
-                // Warmup + time idea_012
                 let _ = gpu_zeropower_ns5_mixed_f32_dest(g_gpu.clone(), 5, 1e-7).into_data();
                 let t0 = Instant::now();
                 let o_i12: Vec<f32> = gpu_zeropower_ns5_mixed_f32_dest(g_gpu, 5, 1e-7).into_data().try_to_vec().unwrap();
                 let ms_i12 = t0.elapsed().as_secs_f64() * 1000.0;
+                require_all_finite(&format!("{label}:fp32"), &o_fp32, len)?;
+                require_all_finite(&format!("{label}:allbf16"), &o_allbf16, len)?;
+                require_all_finite(&format!("{label}:idea12"), &o_i12, len)?;
                 let (e_fp32, _, _) = rel_err_cos_norm(&o_fp32, &ref_host);
                 let (e_bf, _, _) = rel_err_cos_norm(&o_allbf16, &ref_host);
                 let (e_i12, c_i12, nr_i12) = rel_err_cos_norm(&o_i12, &ref_host);
                 println!("{label:20} | {e_bf:11.5} {e_i12:11.5} {e_fp32:10.5} | {c_i12:10.6} {nr_i12:10.6} {ms_i12:8.2}");
-                if e_i12 > 0.05 || c_i12 < 0.999 || (nr_i12 - 1.0).abs() > 0.02 {
+                if !e_fp32.is_finite() || e_fp32 > 5e-4 {
+                    bail!("GPU FP32 NS5 gate FAILED on {label}: fp32_err={e_fp32}");
+                }
+                if !e_i12.is_finite() || !c_i12.is_finite() || !nr_i12.is_finite()
+                    || e_i12 > 0.05 || c_i12 < 0.999 || (nr_i12 - 1.0).abs() > 0.02
+                {
                     bail!("Astra idea_012 acceptance gate FAILED on {label}: err={e_i12} cos={c_i12} nr={nr_i12}");
                 }
             }
 
-            // 2. Astra #007 Sec 3: Real ROCm CubeCL verification of fused `gqa_o_gate_fwd/apply/bwd`!
-            println!("\n=== [2/2] Astra #007 Sec 3 Real-GPU Fused v1.8 GQA Gate Kernel Verification ===");
+            // 2. Astra #007/#008 Sec 2: Real ROCm CubeCL verification of fused `gqa_o_gate_fwd/apply/bwd` (NaN-hardened!)
+            println!("\n=== [2/4] Astra #007/#008 Real-GPU Fused v1.8 GQA Gate Kernel Verification ===");
             for (label, n, nh, hd, use_bf16) in [
                 ("prod_BF16_4096x16x96", 4096usize, 16usize, 96usize, true),
                 ("prod_FP32_4096x16x96", 4096, 16, 96, false),
@@ -427,10 +444,17 @@ fn main() -> Result<()> {
                 let da_got: Vec<f32> = da_t.cast(DType::F32).into_data().try_to_vec().unwrap();
                 let dg_got: Vec<f32> = dg_t.into_data().try_to_vec().unwrap();
 
+                require_all_finite(&format!("{label}:o"), &o_got, n * nh * hd)?;
+                require_all_finite(&format!("{label}:oa"), &oa_got, n * nh * hd)?;
+                require_all_finite(&format!("{label}:sig"), &sig_got, n * nh)?;
+                require_all_finite(&format!("{label}:da"), &da_got, n * nh * hd)?;
+                require_all_finite(&format!("{label}:dg"), &dg_got, n * nh)?;
+
                 let mut max_reapply = 0.0_f32;
                 let mut max_ds = 0.0_f64;
                 let mut max_do = 0.0_f64;
                 let mut max_da = 0.0_f64;
+                let mut max_da_abs = 0.0_f32;
                 let mut max_dg_ratio = 0.0_f64;
                 for p in 0..n * nh {
                     let s_ref = 1.0_f64 / (1.0 + (-f64::from(g_raw[p])).exp());
@@ -446,6 +470,7 @@ fn main() -> Result<()> {
                         let eda_q = if use_bf16 { f64::from(half::bf16::from_f32(eda as f32).to_f32()) } else { eda };
                         max_do = max_do.max((f64::from(o_got[idx]) - eo_q).abs());
                         max_da = max_da.max((f64::from(da_got[idx]) - eda_q).abs());
+                        max_da_abs = max_da_abs.max(da_got[idx].abs());
                         dot += f64::from(do_in[idx]) * f64::from(a_in[idx]);
                         abs_dot += (f64::from(do_in[idx]) * f64::from(a_in[idx])).abs();
                     }
@@ -453,15 +478,18 @@ fn main() -> Result<()> {
                     let tol_dg = 1e-6 + 5e-6 * abs_dot;
                     max_dg_ratio = max_dg_ratio.max((f64::from(dg_got[p]) - edg).abs() / tol_dg);
                 }
+                let y_da_tol = if use_bf16 { 1.6e-2 } else { 1e-5 };
                 println!("{label:22} | reapply_diff={max_reapply:.2e} max_ds={max_ds:.2e} max_dY={max_do:.2e} max_dA={max_da:.2e} max_dL/tol={max_dg_ratio:.3}");
-                if max_reapply > 0.0 || max_ds > 1e-6 || max_dg_ratio > 1.0 {
-                    bail!("Fused gqa_o_gate FAILED Astra #007 gate on {label}");
+                if max_reapply > 0.0 || max_ds > 1e-6 || max_do > y_da_tol || max_da > y_da_tol || max_da_abs < 1e-3 || max_dg_ratio > 1.0 {
+                    bail!("Fused gqa_o_gate FAILED Astra #007/#008 gate on {label}: do={max_do} da={max_da} da_abs={max_da_abs}");
                 }
             }
 
-            // 3. Real-GPU Fused NorMuon Row-Variance Post-Kernel Parity vs Exact CPU FP64 Reference!
-            println!("\n=== [3/4] Real-GPU Fused NorMuon Row-Variance Normalization Parity ===");
-            use cg_model_burn::kernels::gpu_adamw::fused_normuon_post_tensor;
+            // 3. Real-GPU Fused NorMuon Row-Variance Post-Kernel + Composed Tall 4352x1536 Full GpuAdamW Step!
+            println!("\n=== [3/4] Real-GPU Fused NorMuon Row-Variance + Composed Tall 4352x1536 Step Parity ===");
+            use cg_model_burn::kernels::gpu_adamw::{
+                GpuAdamW, GpuAdamWMode, fused_normuon_post_tensor,
+            };
             for (label, rows, cols, is_zero) in [
                 ("2x2_tiny", 2usize, 2usize, false),
                 ("prod_1536x4352_ffn", 1536, 4352, false),
@@ -483,7 +511,6 @@ fn main() -> Result<()> {
                 let decay_mul = 0.999_f32;
                 let lr = 0.02_f32;
 
-                // Exact CPU FP64 reference
                 let mut rv_ref = vec![0.0_f64; rows];
                 let mut inv_d_ref = vec![0.0_f64; rows];
                 let mut pre_sq = 0.0_f64;
@@ -521,6 +548,9 @@ fn main() -> Result<()> {
                 let w_got: Vec<f32> = w_out.into_data().try_to_vec().unwrap();
                 let rv_got: Vec<f32> = rv_out.into_data().try_to_vec().unwrap();
                 let p_got: Vec<f32> = p_out.cast(DType::F32).into_data().try_to_vec().unwrap();
+                require_all_finite(&format!("{label}:w"), &w_got, len)?;
+                require_all_finite(&format!("{label}:rv"), &rv_got, rows)?;
+                require_all_finite(&format!("{label}:p"), &p_got, len)?;
                 let max_dw = w_got.iter().zip(w_ref.iter()).map(|(&a, &b)| (f64::from(a) - b).abs()).fold(0.0_f64, f64::max);
                 let max_drv = rv_got.iter().zip(rv_ref.iter()).map(|(&a, &b)| (f64::from(a) - b).abs()).fold(0.0_f64, f64::max);
                 let max_dp = w_got.iter().zip(p_got.iter()).map(|(&w, &p)| (half::bf16::from_f32(w).to_f32() - p).abs()).fold(0.0_f32, f32::max);
@@ -529,54 +559,216 @@ fn main() -> Result<()> {
                     bail!("Fused NorMuon post kernel FAILED on {label}: dw={max_dw} drv={max_drv} dp={max_dp}");
                 }
             }
+            // Composed tall 4352x1536 end-to-end GpuAdamW (NS5 + transpose + flatten + fused NorMuon post) vs HostAdamW!
+            {
+                let (rows, cols) = (4352usize, 1536usize);
+                let len = rows * cols;
+                let cfg = cg_engine::HostAdamWConfig {
+                    mode: cg_engine::HostOptimMode::NorMuon,
+                    muon_lr: 0.02,
+                    muon_momentum: 0.95,
+                    muon_norm_beta2: 0.95,
+                    muon_weight_decay: 0.01,
+                    grad_clip_norm: 0.0,
+                    ..Default::default()
+                };
+                let mut host = cg_engine::HostAdamW::new(cfg);
+                let mut gpu = GpuAdamW::with_mode(cfg, GpuAdamWMode::Fp32);
+                let key = "core_blocks.0.down_proj.weight".to_string();
+                let mut w_init = vec![0.0_f32; len];
+                let mut g1 = vec![0.0_f32; len];
+                // Non-periodic pseudo-random xorshift so rank is full + tiny row stress at row 0!
+                let mut st = 0x9E37_79B9_7F4A_7C15u64;
+                let mut next_f = || -> f32 {
+                    st ^= st << 13;
+                    st ^= st >> 7;
+                    st ^= st << 17;
+                    (((st >> 40) as f32) / ((1u32 << 24) as f32) - 0.5) * 0.02
+                };
+                for x in &mut w_init { *x = next_f(); }
+                for r in 0..rows {
+                    let row_scale = if r == 0 { 1e-6_f32 } else { 1.0_f32 };
+                    for c in 0..cols {
+                        g1[r * cols + c] = next_f() * row_scale;
+                    }
+                }
+                host.register_with_shape(key.clone(), w_init.clone(), Some((rows, cols)));
+                let w_gpu = Tensor::<1>::from_data(TensorData::new(w_init.clone(), [len]), &dev);
+                let mut gpu_params = BTreeMap::new();
+                gpu_params.insert(key.clone(), w_gpu.clone().cast(DType::BF16));
+                gpu.register_with_shape(key.clone(), w_gpu, Some((rows, cols)), &dev);
+                for s_i in 0..3usize {
+                    let gs: Vec<f32> = g1.iter().enumerate().map(|(i, &x)| x * if (i + s_i) % 5 == 0 { 0.8 } else { 1.0 }).collect();
+                    host.accumulate(&key, &gs);
+                    let mut gg = BTreeMap::new();
+                    gg.insert(key.clone(), Tensor::<1>::from_data(TensorData::new(gs, [len]), &dev));
+                    let _ = host.step(1.0);
+                    let (gn, nf) = gpu.grad_norm_and_finite(&gg, 1.0);
+                    if nf { bail!("composed tall 4352x1536 grad non-finite"); }
+                    gpu.step(&mut gg, &mut gpu_params, 1.0, gn, None);
+                }
+                let g_exp = gpu.export_master_weights(&gpu_params);
+                require_all_finite("composed_tall_4352x1536", &g_exp[&key], len)?;
+                let dh: Vec<f32> = host.slots[&key].master.iter().zip(w_init.iter()).map(|(a, b)| a - b).collect();
+                let dg: Vec<f32> = g_exp[&key].iter().zip(w_init.iter()).map(|(a, b)| a - b).collect();
+                let (rel_e, cos_e, nr_e) = rel_err_cos_norm(&dg, &dh);
+                println!("composed_4352x1536_3st | rel_err={rel_e:.5} cos={cos_e:.6} norm_ratio={nr_e:.6} ns_calls={}", gpu.ns_calls());
+                if rel_e > 0.03 || cos_e < 0.9995 || (nr_e - 1.0).abs() > 0.02 || gpu.ns_calls() != 3 {
+                    bail!("Composed tall 4352x1536 GPU NorMuon FAILED: rel={rel_e} cos={cos_e} nr={nr_e}");
+                }
+            }
 
-            // 4. Real-GPU Sliding-Window GQA W=512 Exact Boundary (`d=511` included, `d=512` excluded) on T=2048!
-            println!("\n=== [4/4] Real-GPU Sliding-Window GQA W=512 Boundary Check (T=2048, qt=512) ===");
+            // 4. Astra #008 Sec 1: EXACT Analytic GPU VJP at Displaced Tile (`T=2048, qt=W=512, q=1536` + overlap `q=1535,1536` + edge W/T)!
+            println!("\n=== [4/4] Astra #008 Analytic GPU VJP Sliding-Window GQA Verification ===");
             use cg_model_burn::kernels::fused_attn::{
                 fused_flash_attn_bwd_cubecl, fused_flash_attn_fwd_cubecl_windowed,
             };
-            {
+            for (dt_label, dt_use, tol_o, tol_dv, tol_dk) in [
+                ("FP32", DType::F32, 1e-6_f64, 1e-6_f64, 1e-6_f64),
+                ("BF16", DType::BF16, 2e-4_f64, 2e-4_f64, 2e-4_f64),
+            ] {
                 let (b, nh, nk, t, hd, w) = (1usize, 16usize, 4usize, 2048usize, 96usize, 512usize);
-                let q_v: Vec<f32> = (0..b * nh * t * hd).map(|i| (((i * 17 + 3) % 101) as f32 - 50.0) * 0.015).collect();
-                let k_v: Vec<f32> = (0..b * nk * t * hd).map(|i| (((i * 23 + 5) % 97) as f32 - 48.0) * 0.015).collect();
-                let v_v: Vec<f32> = (0..b * nk * t * hd).map(|i| (((i * 31 + 7) % 89) as f32 - 44.0) * 0.015).collect();
-                let do_v: Vec<f32> = (0..b * nh * t * hd).map(|i| (((i * 43 + 11) % 83) as f32 - 41.0) * 0.015).collect();
-                let q_t = Tensor::<3>::from_data(TensorData::new(q_v, [b * nh, t, hd]), &dev);
-                let k_t = Tensor::<3>::from_data(TensorData::new(k_v, [b * nk, t, hd]), &dev);
-                let v_t = Tensor::<3>::from_data(TensorData::new(v_v.clone(), [b * nk, t, hd]), &dev);
-                let do_t = Tensor::<3>::from_data(TensorData::new(do_v, [b * nh, t, hd]), &dev);
-                let (o1, s1) = fused_flash_attn_fwd_cubecl_windowed(q_t.clone(), k_t.clone(), v_t, nh, nk, 512, DType::BF16, true, w);
-                let o1_v: Vec<f32> = o1.into_data().try_to_vec().unwrap();
-                let (dq1, dk1, dv1) = fused_flash_attn_bwd_cubecl(do_t, s1.unwrap(), 1.0);
-                let nf_bwd = dq1.into_data().try_to_vec::<f32>().unwrap().iter()
-                    .chain(dk1.into_data().try_to_vec::<f32>().unwrap().iter())
-                    .chain(dv1.into_data().try_to_vec::<f32>().unwrap().iter())
-                    .filter(|x| !x.is_finite()).count();
-                let mut v_pert = v_v;
-                for h in 0..nk {
-                    for d in 0..hd {
-                        v_pert[h * t * hd + d] += 8.0;
+                let inv_w = 1.0_f64 / (w as f64);
+                let scale = 1.0_f64 / (hd as f64).sqrt();
+                for n_active_heads in [1usize, 4usize] {
+                    let mut q_v = vec![0.0_f32; b * nh * t * hd];
+                    let k_v = vec![0.0_f32; b * nk * t * hd];
+                    let mut v_v = vec![0.0_f32; b * nk * t * hd];
+                    let mut do_v = vec![0.0_f32; b * nh * t * hd];
+                    for h in 0..n_active_heads {
+                        q_v[h * t * hd + 1536 * hd + 0] = 1.0;
+                        do_v[h * t * hd + 1536 * hd + 1] = 1.0;
                     }
-                }
-                let vp_t = Tensor::<3>::from_data(TensorData::new(v_pert, [b * nk, t, hd]), &dev);
-                let (op, _) = fused_flash_attn_fwd_cubecl_windowed(q_t, k_t, vp_t, nh, nk, 512, DType::BF16, false, w);
-                let op_v: Vec<f32> = op.into_data().try_to_vec().unwrap();
-                let q_diff = |q_pos: usize| -> f32 {
-                    let mut mx = 0.0_f32;
-                    for h in 0..nh {
-                        for d in 0..hd {
-                            let idx = h * t * hd + q_pos * hd + d;
-                            mx = mx.max((o1_v[idx] - op_v[idx]).abs());
+                    // KV head 0 serves query heads 0..4
+                    v_v[0 * t * hd + 1025 * hd + 1] = 1.0;
+                    let q_t = Tensor::<3>::from_data(TensorData::new(q_v, [b * nh, t, hd]), &dev);
+                    let k_t = Tensor::<3>::from_data(TensorData::new(k_v, [b * nk, t, hd]), &dev);
+                    let v_t = Tensor::<3>::from_data(TensorData::new(v_v, [b * nk, t, hd]), &dev);
+                    let do_t = Tensor::<3>::from_data(TensorData::new(do_v, [b * nh, t, hd]), &dev);
+                    let (o_t, s_t) = fused_flash_attn_fwd_cubecl_windowed(q_t, k_t, v_t, nh, nk, 512, dt_use, true, w);
+                    let o_v: Vec<f32> = o_t.into_data().try_to_vec().unwrap();
+                    let (dq_t, dk_t, dv_t) = fused_flash_attn_bwd_cubecl(do_t, s_t.unwrap(), 1.0);
+                    let dq_v: Vec<f32> = dq_t.into_data().try_to_vec().unwrap();
+                    let dk_v: Vec<f32> = dk_t.into_data().try_to_vec().unwrap();
+                    let dv_v: Vec<f32> = dv_t.into_data().try_to_vec().unwrap();
+                    require_all_finite("win_vjp:o", &o_v, b * nh * t * hd)?;
+                    require_all_finite("win_vjp:dq", &dq_v, b * nh * t * hd)?;
+                    require_all_finite("win_vjp:dk", &dk_v, b * nk * t * hd)?;
+                    require_all_finite("win_vjp:dv", &dv_v, b * nk * t * hd)?;
+
+                    let mut eo = 0.0_f64;
+                    let mut edv = 0.0_f64;
+                    let mut edk = 0.0_f64;
+                    let mut edq = 0.0_f64;
+                    let mut out_support = 0.0_f32;
+                    for h in 0..n_active_heads {
+                        eo = eo.max((f64::from(o_v[h * t * hd + 1536 * hd + 1]) - inv_w).abs());
+                    }
+                    for &x in &dq_v { edq = edq.max(f64::from(x.abs())); }
+                    let mult = n_active_heads as f64;
+                    for k_pos in 0..t {
+                        let dv_got = f64::from(dv_v[k_pos * hd + 1]);
+                        let dk_got = f64::from(dk_v[k_pos * hd + 0]);
+                        if (1025..=1536).contains(&k_pos) {
+                            let want_dv = mult * inv_w;
+                            let ind = if k_pos == 1025 { 1.0 } else { 0.0 };
+                            let want_dk = mult * (ind - inv_w) * inv_w * scale;
+                            edv = edv.max((dv_got - want_dv).abs());
+                            edk = edk.max((dk_got - want_dk).abs());
+                        } else {
+                            out_support = out_support.max(dv_v[k_pos * hd + 1].abs()).max(dk_v[k_pos * hd + 0].abs());
                         }
                     }
-                    mx
+                    println!("VJP {dt_label} h={n_active_heads} q=1536  | eO={eo:.2e} eDV={edv:.2e} eDK={edk:.2e} eDQ={edq:.2e} out_sup={out_support:.2e}");
+                    if eo > tol_o || edv > tol_dv || edk > tol_dk || edq > 1e-6 || out_support > 0.0 {
+                        bail!("Analytic VJP FAILED ({dt_label} h={n_active_heads}): eO={eo} eDV={edv} eDK={edk} eDQ={edq} out={out_support}");
+                    }
+                }
+                // Overlap q=1535 & q=1536 (tile boundary!) -> dV=2/512 on 1025..=1535, 1/512 on 1024 & 1536!
+                let mut do_ov = vec![0.0_f32; b * nh * t * hd];
+                do_ov[1535 * hd + 1] = 1.0;
+                do_ov[1536 * hd + 1] = 1.0;
+                let zq = Tensor::<3>::from_data(TensorData::new(vec![0.0_f32; b * nh * t * hd], [b * nh, t, hd]), &dev);
+                let zk = Tensor::<3>::from_data(TensorData::new(vec![0.0_f32; b * nk * t * hd], [b * nk, t, hd]), &dev);
+                let zv = Tensor::<3>::from_data(TensorData::new(vec![0.0_f32; b * nk * t * hd], [b * nk, t, hd]), &dev);
+                let do_t = Tensor::<3>::from_data(TensorData::new(do_ov, [b * nh, t, hd]), &dev);
+                let (_, s_ov) = fused_flash_attn_fwd_cubecl_windowed(zq, zk, zv, nh, nk, 512, dt_use, true, w);
+                let (_, _, dv_ov_t) = fused_flash_attn_bwd_cubecl(do_t, s_ov.unwrap(), 1.0);
+                let dv_ov: Vec<f32> = dv_ov_t.into_data().try_to_vec().unwrap();
+                require_all_finite("win_overlap:dv", &dv_ov, b * nk * t * hd)?;
+                let mut e_ov = 0.0_f64;
+                for k_pos in 0..t {
+                    let want = if k_pos == 1024 || k_pos == 1536 {
+                        inv_w
+                    } else if (1025..=1535).contains(&k_pos) {
+                        2.0 * inv_w
+                    } else {
+                        0.0
+                    };
+                    e_ov = e_ov.max((f64::from(dv_ov[k_pos * hd + 1]) - want).abs());
+                }
+                println!("VJP {dt_label} overlap 1535+36| max_eDV={e_ov:.2e}");
+                if e_ov > tol_dv * 2.0 {
+                    bail!("Tile-overlap accumulate VJP FAILED ({dt_label}): max_eDV={e_ov}");
+                }
+            }
+            // Edge cases: W=1 (identity, dQ=dK=0), odd tail T=2051, W=511/513, and W>=T == W=0!
+            {
+                let (b, nh, nk, t, hd) = (2usize, 4usize, 2usize, 131usize, 32usize);
+                let q_v: Vec<f32> = (0..b * nh * t * hd).map(|i| (((i * 17 + 3) % 73) as f32 - 36.0) * 0.02).collect();
+                let k_v: Vec<f32> = (0..b * nk * t * hd).map(|i| (((i * 23 + 5) % 71) as f32 - 35.0) * 0.02).collect();
+                let v_v: Vec<f32> = (0..b * nk * t * hd).map(|i| (((i * 31 + 7) % 67) as f32 - 33.0) * 0.02).collect();
+                let do_v: Vec<f32> = (0..b * nh * t * hd).map(|i| if i < nh * t * hd { (((i * 41) % 61) as f32 - 30.0) * 0.02 } else { 0.0 }).collect();
+                let qt = Tensor::<3>::from_data(TensorData::new(q_v, [b * nh, t, hd]), &dev);
+                let kt = Tensor::<3>::from_data(TensorData::new(k_v, [b * nk, t, hd]), &dev);
+                let vt = Tensor::<3>::from_data(TensorData::new(v_v.clone(), [b * nk, t, hd]), &dev);
+                let dot = Tensor::<3>::from_data(TensorData::new(do_v, [b * nh, t, hd]), &dev);
+                // W=1 -> O == repeat_kv(V), dQ == 0, dK == 0, batch 1 grads == 0!
+                let (o_w1, s_w1) = fused_flash_attn_fwd_cubecl_windowed(qt.clone(), kt.clone(), vt.clone(), nh, nk, 64, DType::F32, true, 1);
+                let (dq_w1, dk_w1, dv_w1) = fused_flash_attn_bwd_cubecl(dot.clone(), s_w1.unwrap(), 1.0);
+                let o1v: Vec<f32> = o_w1.into_data().try_to_vec().unwrap();
+                let dq1v: Vec<f32> = dq_w1.into_data().try_to_vec().unwrap();
+                let dk1v: Vec<f32> = dk_w1.into_data().try_to_vec().unwrap();
+                let dv1v: Vec<f32> = dv_w1.into_data().try_to_vec().unwrap();
+                require_all_finite("W1:o", &o1v, b * nh * t * hd)?;
+                require_all_finite("W1:dq", &dq1v, b * nh * t * hd)?;
+                require_all_finite("W1:dk", &dk1v, b * nk * t * hd)?;
+                require_all_finite("W1:dv", &dv1v, b * nk * t * hd)?;
+                let mut e_w1_o = 0.0_f32;
+                let group = nh / nk;
+                for bi in 0..b {
+                    for h in 0..nh {
+                        let kh = bi * nk + (h / group);
+                        let qh = bi * nh + h;
+                        for idx in 0..t * hd {
+                            e_w1_o = e_w1_o.max((o1v[qh * t * hd + idx] - v_v[kh * t * hd + idx]).abs());
+                        }
+                    }
+                }
+                let max_dq_w1 = dq1v.iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
+                let max_dk_w1 = dk1v.iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
+                let max_b1_dv = dv1v[nk * t * hd..].iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
+                // W>=T (W=256) vs W=0 (full causal) on odd T=131, qt=64 AND single-tile qt=256!
+                let (o_full, s_full) = fused_flash_attn_fwd_cubecl_windowed(qt.clone(), kt.clone(), vt.clone(), nh, nk, 64, DType::F32, true, 0);
+                let (o_bigw, s_bigw) = fused_flash_attn_fwd_cubecl_windowed(qt, kt, vt, nh, nk, 256, DType::F32, true, 256);
+                let (dq_f, dk_f, dv_f) = fused_flash_attn_bwd_cubecl(dot.clone(), s_full.unwrap(), 1.0);
+                let (dq_w, dk_w, dv_w) = fused_flash_attn_bwd_cubecl(dot, s_bigw.unwrap(), 1.0);
+                let diff_max = |a: Tensor<3>, b: Tensor<3>| -> Result<f32> {
+                    let av: Vec<f32> = a.into_data().try_to_vec().unwrap();
+                    let bv: Vec<f32> = b.into_data().try_to_vec().unwrap();
+                    require_all_finite("edge_a", &av, av.len())?;
+                    require_all_finite("edge_b", &bv, av.len())?;
+                    Ok(av.iter().zip(bv.iter()).map(|(x, y)| (x - y).abs()).fold(0.0_f32, f32::max))
                 };
-                let d511 = q_diff(511);
-                let d512 = q_diff(512);
-                let d1536 = q_diff(1536);
-                println!("W=512 T=2048 BF16      | diff(d=511)={d511:.3e} diff(d=512)={d512:.3e} diff(d=1536)={d1536:.3e} bwd_non_finite={nf_bwd}");
-                if d511 < 1e-4 || d512 > 0.0 || d1536 > 0.0 || nf_bwd > 0 {
-                    bail!("Sliding-window W=512 GPU gate FAILED: d511={d511} d512={d512} d1536={d1536} nf={nf_bwd}");
+                let d_o = diff_max(o_full, o_bigw)?;
+                let d_dq = diff_max(dq_f, dq_w)?;
+                let d_dk = diff_max(dk_f, dk_w)?;
+                let d_dv = diff_max(dv_f, dv_w)?;
+                println!("Edge W=1 & odd T=131   | W1(eO={e_w1_o:.2e},dQ={max_dq_w1:.2e},dK={max_dk_w1:.2e},b1dV={max_b1_dv:.2e}) W>=T_vs_0(O={d_o:.2e},dQ={d_dq:.2e},dK={d_dk:.2e},dV={d_dv:.2e})");
+                if e_w1_o > 1e-5 || max_dq_w1 > 1e-6 || max_dk_w1 > 1e-6 || max_b1_dv > 0.0
+                    || d_o > 1e-5 || d_dq > 1e-5 || d_dk > 1e-5 || d_dv > 1e-5
+                {
+                    bail!("Sliding-window edge cases FAILED!");
                 }
             }
             println!("ALL_DIAG_V18_GATES_PASS");

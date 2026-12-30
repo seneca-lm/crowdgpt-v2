@@ -84,6 +84,9 @@ enum Command {
         /// ZeroDown, CoreAndExit, per_loop_alpha, load_bias) and run 2 rounds to verify CoW RAM!
         #[arg(long)]
         option_a: bool,
+        /// Local optimizer family (`adamw`, `muon`, `normuon`).
+        #[arg(long, default_value = "adamw")]
+        optim: String,
     },
 }
 
@@ -390,6 +393,7 @@ async fn run_fleet_regime(
             for &d in &round_times {
                 total_idle_sec += barrier_dur - d;
             }
+            let mut sub_tokens: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
             for (w, lease) in workers.iter_mut().zip(leases.into_iter()) {
                 let rep = w.execute_lease(lease, None).await?;
                 if rep.used_checkpoint_diff {
@@ -399,7 +403,10 @@ async fn run_fleet_regime(
                 }
                 dl_bytes += rep.downloaded_bytes;
                 ul_bytes += rep.uploaded_delta_bytes;
-                total_useful_tokens += u64::from(rep.local_steps) * u64::from(tokens_per_step);
+                sub_tokens.insert(
+                    rep.submission_id,
+                    u64::from(rep.local_steps) * u64::from(tokens_per_step),
+                );
             }
             wall_t += barrier_dur;
             let tick = cluster.agg.process_pending_once().await?;
@@ -408,6 +415,12 @@ async fn run_fleet_regime(
                 lag_sum += v.lag;
                 lag_count += 1;
                 max_lag = max_lag.max(v.lag);
+                // Credit ONLY accepted submissions identically to async regimes (Astra #008 Sec 3)!
+                if v.accepted {
+                    if let Some(&toks) = sub_tokens.get(&v.submission_id) {
+                        total_useful_tokens += toks;
+                    }
+                }
             }
             if let (Some(hl), Some(hp)) = (tick.heldout_loss, tick.heldout_ppl) {
                 final_loss = hl;
@@ -668,6 +681,9 @@ async fn main() -> Result<()> {
                 }
             }
             let (pre_attack_loss, pre_attack_ppl) = cluster.agg.evaluate_heldout()?;
+            let pre_attack_step = cluster.agg.outer.global_step;
+            let pre_attack_embed = cluster.agg.outer.master["embed_tokens.weight"].clone();
+            let pre_attack_norm = cluster.agg.outer.master["norm.weight"].clone();
 
             let mut attacker = VolunteerWorker::new(
                 "adversary-gpu",
@@ -712,6 +728,22 @@ async fn main() -> Result<()> {
             }
 
             let (post_attack_loss, post_attack_ppl) = cluster.agg.evaluate_heldout()?;
+            let post_attack_step = cluster.agg.outer.global_step;
+            let embed_drift = pre_attack_embed
+                .iter()
+                .zip(cluster.agg.outer.master["embed_tokens.weight"].iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            let norm_drift = pre_attack_norm
+                .iter()
+                .zip(cluster.agg.outer.master["norm.weight"].iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            if post_attack_step != pre_attack_step || embed_drift > 0.0 || norm_drift > 0.0 {
+                bail!(
+                    "poisoning defense mutated server state: step {pre_attack_step}->{post_attack_step}, embed_drift={embed_drift}, norm_drift={norm_drift}"
+                );
+            }
             let status: ClusterStatusResponse = reqwest::Client::new()
                 .get(format!("{}/v2/status", cluster.coord_url))
                 .send()
@@ -749,6 +781,7 @@ async fn main() -> Result<()> {
             local_steps,
             sparse_keep_ratio,
             option_a,
+            optim,
         } => {
             let mut spec = ModelSpec::moe_100m_smoke();
             if option_a {
@@ -818,6 +851,18 @@ async fn main() -> Result<()> {
                 "entry_blocks.0.moe.router.weight"
             };
             let router_before = cluster.agg.outer.master[router_key].clone();
+            let expert_keys: Vec<String> = cluster
+                .agg
+                .outer
+                .master
+                .keys()
+                .filter(|k| k.contains(".moe.experts.") && k.ends_with(".down_proj.weight"))
+                .cloned()
+                .collect();
+            let experts_before: Vec<(String, Vec<f32>)> = expert_keys
+                .iter()
+                .map(|k| (k.clone(), (*cluster.agg.outer.master[k]).clone()))
+                .collect();
             let unique_snap_before = cluster.agg.outer.unique_snapshot_bytes();
 
             let mut worker = VolunteerWorker::new(
@@ -832,7 +877,18 @@ async fn main() -> Result<()> {
                 2000.0,
                 false,
             )?;
+            let opt_mode = match optim.to_ascii_lowercase().as_str() {
+                "adamw" => cg_engine::HostOptimMode::AdamW,
+                "muon" => cg_engine::HostOptimMode::Muon,
+                "normuon" => cg_engine::HostOptimMode::NorMuon,
+                other => bail!("unknown --optim '{other}'; expected adamw, muon, or normuon"),
+            };
+            if opt_mode != cg_engine::HostOptimMode::AdamW {
+                worker.engine.set_optimizer_mode(opt_mode, None, None);
+            }
             worker.sparse_keep_ratio = sparse_keep_ratio;
+            let resolved_optim_mode = worker.engine.optimizer_mode_label().to_owned();
+            let ns_calls_before = worker.engine.optimizer_ns_calls();
 
             let n_rounds = if option_a { 2usize } else { 1usize };
             let mut last_rep = None;
@@ -861,6 +917,22 @@ async fn main() -> Result<()> {
             });
             let router_max_diff =
                 max_diff_slice(&router_before, &cluster.agg.outer.master[router_key]);
+            let ns_calls_delta = worker.engine.optimizer_ns_calls().saturating_sub(ns_calls_before);
+            if opt_mode != cg_engine::HostOptimMode::AdamW && ns_calls_delta == 0 {
+                bail!("Expected positive Newton-Schulz calls under {resolved_optim_mode}, got 0!");
+            }
+            let mut active_expert_max_diff = 0.0_f32;
+            let mut moved_expert_slices = 0usize;
+            for (ek, before_v) in &experts_before {
+                let d = max_diff_slice(before_v, &cluster.agg.outer.master[ek]);
+                if d > 0.0 {
+                    moved_expert_slices += 1;
+                    active_expert_max_diff = active_expert_max_diff.max(d);
+                }
+            }
+            if active_expert_max_diff <= 0.0 || moved_expert_slices == 0 {
+                bail!("No MoE expert down_proj slice moved on server master after accepted round!");
+            }
             let unique_snap_after = cluster.agg.outer.unique_snapshot_bytes();
             let naive_full_snap_bytes = unique_snap_before * (n_rounds + 1);
             let cow_savings_ratio =
@@ -876,6 +948,14 @@ async fn main() -> Result<()> {
             }
 
             let raw_bf16_bytes = (spec.core_param_count() + spec.engram_table_param_count()) * 2;
+            let trainable_bf16_bytes: usize = cluster
+                .agg
+                .outer
+                .master
+                .iter()
+                .filter(|(k, _)| !spec.is_param_frozen(k))
+                .map(|(_, v)| v.len() * 2)
+                .sum();
             let v = &tick.verdicts[0];
             println!(
                 "{}",
@@ -883,6 +963,8 @@ async fn main() -> Result<()> {
                     "experiment": if option_a { "phase3_moe_100m_option_a_gpu" } else { "phase3_moe_100m_expert_smoke_gpu" },
                     "preset": spec.name,
                     "option_a": option_a,
+                    "optim_mode": resolved_optim_mode,
+                    "ns_calls_delta": ns_calls_delta,
                     "rounds": n_rounds,
                     "device": format!("{device:?}"),
                     "dtype": format!("{dtype:?}"),
@@ -893,6 +975,8 @@ async fn main() -> Result<()> {
                     "embed_max_diff": embed_max_diff,
                     "engram_max_diff": engram_max_diff,
                     "router_max_diff": router_max_diff,
+                    "active_expert_max_diff": active_expert_max_diff,
+                    "moved_expert_slices": moved_expert_slices,
                     "unique_snapshot_bytes_before": unique_snap_before,
                     "unique_snapshot_bytes_after": unique_snap_after,
                     "cow_ram_savings_vs_naive_x": (cow_savings_ratio * 100.0).round() / 100.0,
@@ -900,7 +984,8 @@ async fn main() -> Result<()> {
                     "local_steps": rep.local_steps,
                     "cgpt2_upload_bytes": rep.uploaded_delta_bytes,
                     "cgpt2_upload_mib": ((rep.uploaded_delta_bytes as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0,
-                    "compression_vs_bf16": ((raw_bf16_bytes as f64 / rep.uploaded_delta_bytes as f64) * 100.0).round() / 100.0,
+                    "compression_vs_all_bf16": ((raw_bf16_bytes as f64 / rep.uploaded_delta_bytes as f64) * 100.0).round() / 100.0,
+                    "compression_vs_trainable_bf16": ((trainable_bf16_bytes as f64 / rep.uploaded_delta_bytes as f64) * 100.0).round() / 100.0,
                     "canary_loss_before": v.canary_loss_before,
                     "canary_loss_after": v.canary_loss_after,
                     "global_step": tick.new_global_step,

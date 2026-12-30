@@ -603,6 +603,9 @@ fn dispatch_causal_softmax_lse(
 ) -> Result<(BurnTensor<3>, BurnTensor<2>), BurnTensor<3>> {
     let [b_nh, n_q, end] = scores.dims();
     let e_dtype = scores.dtype();
+    let q_start_u32 = u32::try_from(q_start).expect("q_start exceeds u32::MAX");
+    let k_start_u32 = u32::try_from(k_start).expect("k_start exceeds u32::MAX");
+    let window_u32 = u32::try_from(window_size).expect("window_size exceeds u32::MAX");
 
     if scores.clone().try_into_primitive::<Cube>().is_err() {
         return Err(scores);
@@ -653,9 +656,9 @@ fn dispatch_causal_softmax_lse(
                     s_c.clone().into_tensor_arg(),
                     lse_c.clone().into_tensor_arg(),
                     scale,
-                    q_start as u32,
-                    k_start as u32,
-                    window_size as u32,
+                    q_start_u32,
+                    k_start_u32,
+                    window_u32,
                     SOFTMAX_BLOCK,
                     dtype_to_storage_type(dt),
                 );
@@ -683,9 +686,9 @@ fn dispatch_causal_softmax_lse(
                     p_c.clone().into_tensor_arg(),
                     lse_c.clone().into_tensor_arg(),
                     scale,
-                    q_start as u32,
-                    k_start as u32,
-                    window_size as u32,
+                    q_start_u32,
+                    k_start_u32,
+                    window_u32,
                     SOFTMAX_BLOCK,
                     dtype_to_storage_type(dt),
                 );
@@ -715,6 +718,9 @@ fn dispatch_bwd_p_ds(
 ) -> Result<(BurnTensor<3>, BurnTensor<3>), (BurnTensor<3>, BurnTensor<3>, BurnTensor<2>, BurnTensor<2>)> {
     let [b_nh, n_q, end] = scores.dims();
     let e_dtype = scores.dtype();
+    let q_start_u32 = u32::try_from(q_start).expect("q_start exceeds u32::MAX");
+    let k_start_u32 = u32::try_from(k_start).expect("k_start exceeds u32::MAX");
+    let window_u32 = u32::try_from(window_size).expect("window_size exceeds u32::MAX");
 
     let is_cube = scores.clone().try_into_primitive::<Cube>().is_ok()
         && dp.clone().try_into_primitive::<Cube>().is_ok()
@@ -791,9 +797,9 @@ fn dispatch_bwd_p_ds(
                     dv_c.into_tensor_arg(),
                     scale,
                     scale * ds_scale,
-                    q_start as u32,
-                    k_start as u32,
-                    window_size as u32,
+                    q_start_u32,
+                    k_start_u32,
+                    window_u32,
                     dtype_to_storage_type(dt),
                 );
                 handles.register_float_tensor::<CubeBackend>(&p_id, s_c);
@@ -832,9 +838,9 @@ fn dispatch_bwd_p_ds(
                     ds_c.clone().into_tensor_arg(),
                     scale,
                     scale * ds_scale,
-                    q_start as u32,
-                    k_start as u32,
-                    window_size as u32,
+                    q_start_u32,
+                    k_start_u32,
+                    window_u32,
                     dtype_to_storage_type(dt),
                 );
                 handles.register_float_tensor::<CubeBackend>(&p_id, p_c);

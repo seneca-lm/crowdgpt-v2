@@ -339,6 +339,7 @@ impl BurnComputeEngine {
         seq_len: usize,
         seed: u64,
     ) -> Result<Self> {
+        spec.validate_v18_fields().map_err(anyhow::Error::msg)?;
         let (device, caps) = open_device(backend, precision, Some(vram_limit_bytes))?;
         let budget = VramBudgetPlanner::plan(
             &spec,
@@ -367,6 +368,7 @@ impl BurnComputeEngine {
         requested_batch: usize,
         seq_len: usize,
     ) -> Result<Self> {
+        spec.validate_v18_fields().map_err(anyhow::Error::msg)?;
         let (device, caps) = open_device(backend, precision, Some(vram_limit_bytes))?;
         let budget = VramBudgetPlanner::plan(
             &spec,
@@ -640,6 +642,7 @@ impl BurnComputeEngine {
         core_weights: BTreeMap<String, Vec<f32>>,
         engram_weights: Option<Vec<f32>>,
     ) -> Result<Self> {
+        spec.validate_v18_fields().map_err(anyhow::Error::msg)?;
         let compute_dtype = burn_dtype(caps.active_precision);
         // When host-gradient streaming is active, keep 2D stage grads in `compute_dtype` (F16/BF16).
         // When unstreamed, keep BF16 grads on <=14 GiB BF16 GPUs (1.32 GB vs 2.64 GB, unlocking
@@ -833,6 +836,13 @@ impl BurnComputeEngine {
                 cg_engine::HostOptimMode::Muon => "host-muon-fp32",
                 cg_engine::HostOptimMode::NorMuon => "host-normuon-fp32",
             },
+        }
+    }
+
+    pub fn optimizer_ns_calls(&self) -> u64 {
+        match &self.gpu_optim {
+            Some(g) => g.ns_calls(),
+            None => self.host_optim.ns_calls(),
         }
     }
 
