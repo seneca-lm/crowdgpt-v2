@@ -155,6 +155,10 @@ fn default_init_alpha() -> f32 {
     1.0
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// Declarative, config-driven architecture contract for CrowdGPT v2.
 /// Covers Dense, Looped Dense, Hybrid GQA + Gated DeltaNet, CPU-Engram, MTP, and MoE FFN slots.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -189,8 +193,17 @@ pub struct ModelSpec {
     pub tie_word_embeddings: bool,
     pub moe: Option<MoeSpec>,
     /// Optional Crowd-v1.8 identity-init per-head GQA output gate `2*sigmoid(h @ Wg)` (`Wg = 0` init).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub gqa_output_gate: bool,
+    /// Optional explicit 1-indexed Core layer list that use full/windowed GQA instead of DeltaNet
+    /// (e.g. `Some(vec![2, 5, 8])` for Crowd-v1.8 `{2,5,8}`; `None` uses `deltanet_full_every`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_gqa_layers: Option<Vec<usize>>,
+    /// Optional per-loop sliding attention window for Core GQA blocks (`0` = full causal, `W > 0` =
+    /// last `W` keys inclusive `[max(0, q - (W - 1))..=q]`). E.g. `Some(vec![512, 0])` for
+    /// Loop-0 local -> Loop-1 global! `None` = full causal everywhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_gqa_window_by_loop: Option<Vec<usize>>,
 }
 
 impl ModelSpec {
@@ -230,7 +243,44 @@ impl ModelSpec {
             tie_word_embeddings: true,
             moe: None,
             gqa_output_gate: false,
+            core_gqa_layers: None,
+            core_gqa_window_by_loop: None,
         }
+    }
+
+    /// Crowd-v1.8 candidate: v1.7 1B backbone + identity-init per-head GQA output gate (`+0.34M` params).
+    pub fn crowd_v1_8_gated() -> Self {
+        let mut s = Self::crowd_v1_7();
+        s.name = "crowd-v1.8-gated".into();
+        s.gqa_output_gate = true;
+        s
+    }
+
+    /// Crowd-v1.8 candidate: `{2, 5, 8}` Core GQA placement (`-5.95M` ungated / `-5.58M` gated params vs v1.7).
+    pub fn crowd_v1_8_258(gated: bool) -> Self {
+        let mut s = Self::crowd_v1_7();
+        s.name = if gated {
+            "crowd-v1.8-gated-258".into()
+        } else {
+            "crowd-v1.8-258".into()
+        };
+        s.gqa_output_gate = gated;
+        s.core_gqa_layers = Some(vec![2, 5, 8]);
+        s
+    }
+
+    /// Crowd-v1.8 candidate: Loop-0 sliding window `W=512` -> Loop-1 full global `W=0` on Core GQA
+    /// (`0` extra params when ungated; exact `O(T*W)` Loop-0 attention!).
+    pub fn crowd_v1_8_win512(gated: bool) -> Self {
+        let mut s = Self::crowd_v1_7();
+        s.name = if gated {
+            "crowd-v1.8-gated-win512".into()
+        } else {
+            "crowd-v1.8-win512".into()
+        };
+        s.gqa_output_gate = gated;
+        s.core_gqa_window_by_loop = Some(vec![512, 0]);
+        s
     }
 
     /// Tiny deterministic model with EVERY v1.7 feature active (Entry/Core/Exit, Looping,
@@ -270,6 +320,8 @@ impl ModelSpec {
             tie_word_embeddings: true,
             moe: None,
             gqa_output_gate: false,
+            core_gqa_layers: None,
+            core_gqa_window_by_loop: None,
         }
     }
 
@@ -309,6 +361,8 @@ impl ModelSpec {
             tie_word_embeddings: true,
             moe: None,
             gqa_output_gate: false,
+            core_gqa_layers: None,
+            core_gqa_window_by_loop: None,
         }
     }
 
@@ -419,6 +473,8 @@ impl ModelSpec {
                 target_sections: MoeTargetSections::AllBlocks,
             }),
             gqa_output_gate: false,
+            core_gqa_layers: None,
+            core_gqa_window_by_loop: None,
         }
     }
 
@@ -523,8 +579,28 @@ impl ModelSpec {
         if !self.use_deltanet || section != BlockSection::Core {
             return false;
         }
+        let layer_1based = layer_idx + 1;
+        if let Some(gqa_layers) = &self.core_gqa_layers {
+            return !gqa_layers.contains(&layer_1based);
+        }
         let every = self.deltanet_full_every.max(1);
-        (layer_idx + 1) % every != 0
+        layer_1based % every != 0
+    }
+
+    /// Sliding attention window `W` (`0` = full causal, `W > 0` = attend to `[max(0, q-(W-1))..=q]`)
+    /// for a GQA block in `section` at `loop_idx`. Applies strictly to `BlockSection::Core`.
+    pub fn core_gqa_window(&self, section: BlockSection, loop_idx: Option<usize>) -> usize {
+        if section != BlockSection::Core {
+            return 0;
+        }
+        let Some(wins) = &self.core_gqa_window_by_loop else {
+            return 0;
+        };
+        if wins.is_empty() {
+            return 0;
+        }
+        let idx = loop_idx.unwrap_or(0).min(wins.len() - 1);
+        wins[idx]
     }
 
     pub fn effective_layers(&self) -> usize {
@@ -664,5 +740,59 @@ mod tests {
         let engram = spec.engram_table_param_count();
         assert!(core > 650_000_000 && core < 670_000_000, "core={core}");
         assert_eq!(engram, 683_593 * 512);
+    }
+
+    #[test]
+    fn crowd_v17_json_and_sha256_omit_default_v18_fields() {
+        let v17 = ModelSpec::crowd_v1_7();
+        let json_str = serde_json::to_string(&v17).expect("serialize v17");
+        assert!(
+            !json_str.contains("gqa_output_gate"),
+            "legacy v17 JSON must omit default gqa_output_gate"
+        );
+        assert!(
+            !json_str.contains("core_gqa_layers"),
+            "legacy v17 JSON must omit None core_gqa_layers"
+        );
+        assert!(
+            !json_str.contains("core_gqa_window_by_loop"),
+            "legacy v17 JSON must omit None core_gqa_window_by_loop"
+        );
+        let roundtrip: ModelSpec = serde_json::from_str(&json_str).expect("deserialize legacy v17");
+        assert_eq!(roundtrip, v17);
+        assert_eq!(roundtrip.spec_sha256(), v17.spec_sha256());
+    }
+
+    #[test]
+    fn crowd_v18_258_and_win512_param_counts_and_routing() {
+        let v17 = ModelSpec::crowd_v1_7();
+        let v18_258 = ModelSpec::crowd_v1_8_258(false);
+        let v18_258_g = ModelSpec::crowd_v1_8_258(true);
+        let v18_win = ModelSpec::crowd_v1_8_win512(false);
+        let v18_win_g = ModelSpec::crowd_v1_8_win512(true);
+
+        // {2, 5, 8} 1-indexed -> 0-indexed Core blocks 1, 4, 7 are GQA; 0, 2, 3, 5, 6 are DeltaNet
+        for idx in 0..8 {
+            let expected_dn = !matches!(idx, 1 | 4 | 7);
+            assert_eq!(
+                v18_258.block_uses_deltanet(BlockSection::Core, idx),
+                expected_dn,
+                "core idx={idx}"
+            );
+        }
+        // Exact param deltas vs v1.7 (Astra #007 exact accounting: -5,947,327 ungated / -5,578,687 gated!)
+        let base_p = v17.core_param_count() as isize;
+        assert_eq!(v18_258.core_param_count() as isize - base_p, -5_947_327);
+        assert_eq!(v18_258_g.core_param_count() as isize - base_p, -5_578_687);
+        assert_eq!(v18_win.core_param_count() as isize - base_p, 0);
+        // 14 GQA blocks in v1.7 (6 Entry + 2 Core + 6 Exit) * 16 heads * 1536 hidden = +344,064
+        assert_eq!(v18_win_g.core_param_count() as isize - base_p, 14 * 16 * 1536);
+
+        // Loop window routing: Core loop 0 -> 512, Core loop 1 -> 0 (global), Entry/Exit -> 0
+        assert_eq!(v18_win.core_gqa_window(BlockSection::Core, Some(0)), 512);
+        assert_eq!(v18_win.core_gqa_window(BlockSection::Core, Some(1)), 0);
+        assert_eq!(v18_win.core_gqa_window(BlockSection::Entry, None), 0);
+        assert_eq!(v18_win.core_gqa_window(BlockSection::Exit, None), 0);
+        assert_eq!(v17.core_gqa_window(BlockSection::Core, Some(0)), 0);
     }
 }

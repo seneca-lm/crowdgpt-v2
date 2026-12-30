@@ -7,7 +7,7 @@ use crate::deltanet::gated_deltanet_forward;
 use crate::engram::HostEngramTable;
 use crate::kernels::act_compress::SavedTensor;
 use crate::kernels::fused_attn::{
-    FlashAttnSaved, fused_flash_attn_bwd_dt, fused_flash_attn_fwd_dt,
+    FlashAttnSaved, fused_flash_attn_bwd_dt, fused_flash_attn_fwd_dt_windowed,
 };
 use crate::kernels::fused_block_ops::{
     cast_to, empty_uninit_1d_like, fused_add_rmsnorm_film_fwd, fused_dn_ab_gates_bwd,
@@ -32,7 +32,9 @@ use crate::kernels::native_blas::{
     fast_linear_bwd_2d_accum, fast_linear_bwd_pair_shared_x_accum, fast_matmul_2d_mixed_f32_out,
 };
 use crate::moe::{ExecMode, MoeSaved, moe_ffn_bwd, moe_ffn_fwd};
-use crate::ops::{apply_rope_cached, causal_attention_cached, proj_mixed, rms_norm, swiglu_ffn};
+use crate::ops::{
+    apply_rope_cached, causal_attention_cached_windowed, proj_mixed, rms_norm, swiglu_ffn,
+};
 use crate::safetensors_io::{
     SaveDType, load_hf_checkpoint, load_v17_flat_blobs, save_hf_checkpoint,
 };
@@ -2283,8 +2285,18 @@ impl BurnComputeEngine {
             v_raw_c
         };
 
-        let (a_out_c, attn_saved) =
-            fused_flash_attn_fwd_dt(q_rope, k_rope, v_in, nh, nk, cache.attn_tile, dt, save);
+        let window_size = spec.core_gqa_window(section, loop_idx);
+        let (a_out_c, attn_saved) = fused_flash_attn_fwd_dt_windowed(
+            q_rope,
+            k_rope,
+            v_in,
+            nh,
+            nk,
+            cache.attn_tile,
+            dt,
+            save,
+            window_size,
+        );
         let a_flat_c = fused_heads_to_packed_col(a_out_c, b, t, nh, hd);
         let (o_in_c, saved_g_sig) = if spec.gqa_output_gate {
             // Fused v1.8 identity-init per-head output gate: BF16 WMMA -> FP32 logits (0 z1 cast!) + 1-launch gate
@@ -3130,13 +3142,15 @@ impl BurnComputeEngine {
                                 .reshape([b * nh, t, hd])
                         }
                     };
-                    let a = causal_attention_cached(
+                    let window_size = spec.core_gqa_window(*section, *loop_idx);
+                    let a = causal_attention_cached_windowed(
                         q,
                         repeat_kv(k),
                         repeat_kv(v),
                         cache,
                         compute_dtype,
                         true,
+                        window_size,
                     );
 
                     let mut a_heads = a

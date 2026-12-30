@@ -111,6 +111,10 @@ enum Command {
         /// Optimizer family (`adamw`, `muon`, `normuon`).
         #[arg(long, default_value = "adamw")]
         optim: String,
+        /// Optional repeated full training cycles (`accum` micro-steps + `optimizer_step`) after
+        /// warmup to measure TRUE unamortized wall-clock tok/s (0 = skip, default).
+        #[arg(long, default_value_t = 0)]
+        optim_cycles: usize,
     },
     /// Import a HuggingFace safetensors checkpoint or Crowd-v1.7 flat blobs, optionally run
     /// a forward+backward verification step on GPU, export standard HF safetensors, and verify reload.
@@ -180,12 +184,11 @@ struct GoldenFixture {
 fn preset_spec(name: &str) -> Result<ModelSpec> {
     match name.to_ascii_lowercase().as_str() {
         "v17" | "crowd-v1.7" => Ok(ModelSpec::crowd_v1_7()),
-        "v18-gated" => {
-            let mut s = ModelSpec::crowd_v1_7();
-            s.gqa_output_gate = true;
-            s.name = "crowd-v1.8-gated".into();
-            Ok(s)
-        }
+        "v18-gated" => Ok(ModelSpec::crowd_v1_8_gated()),
+        "v18-258" => Ok(ModelSpec::crowd_v1_8_258(false)),
+        "v18-gated-258" => Ok(ModelSpec::crowd_v1_8_258(true)),
+        "v18-win512" => Ok(ModelSpec::crowd_v1_8_win512(false)),
+        "v18-gated-win512" => Ok(ModelSpec::crowd_v1_8_win512(true)),
         "tiny" | "oracle" => Ok(ModelSpec::tiny_v1_7_oracle()),
         "tiny-moe-delta" => Ok(ModelSpec::tiny_v2_moe_oracle(MoeMode::FrozenAnchorDelta)),
         "tiny-moe-option-a" => Ok(ModelSpec::tiny_v2_option_a_oracle()),
@@ -194,7 +197,7 @@ fn preset_spec(name: &str) -> Result<ModelSpec> {
         "moe4b" => Ok(ModelSpec::moe_4b_a1b_coarse()),
         "moe4b-option-a" => Ok(ModelSpec::moe_4b_a1b_option_a()),
         other => bail!(
-            "unknown preset '{other}'; expected v17, v18-gated, tiny, tiny-moe-delta, tiny-moe-option-a, tiny-moe-sparse, 2b, moe4b, or moe4b-option-a"
+            "unknown preset '{other}'; expected v17, v18-gated, v18-258, v18-gated-258, v18-win512, v18-gated-win512, tiny, tiny-moe-delta, tiny-moe-option-a, tiny-moe-sparse, 2b, moe4b, or moe4b-option-a"
         ),
     }
 }
@@ -453,6 +456,127 @@ fn main() -> Result<()> {
                 println!("{label:22} | reapply_diff={max_reapply:.2e} max_ds={max_ds:.2e} max_dY={max_do:.2e} max_dA={max_da:.2e} max_dL/tol={max_dg_ratio:.3}");
                 if max_reapply > 0.0 || max_ds > 1e-6 || max_dg_ratio > 1.0 {
                     bail!("Fused gqa_o_gate FAILED Astra #007 gate on {label}");
+                }
+            }
+
+            // 3. Real-GPU Fused NorMuon Row-Variance Post-Kernel Parity vs Exact CPU FP64 Reference!
+            println!("\n=== [3/4] Real-GPU Fused NorMuon Row-Variance Normalization Parity ===");
+            use cg_model_burn::kernels::gpu_adamw::fused_normuon_post_tensor;
+            for (label, rows, cols, is_zero) in [
+                ("2x2_tiny", 2usize, 2usize, false),
+                ("prod_1536x4352_ffn", 1536, 4352, false),
+                ("prod_4352x1536_down", 4352, 1536, false),
+                ("zero_64x128", 64, 128, true),
+            ] {
+                let len = rows * cols;
+                let w0: Vec<f32> = (0..len).map(|i| (((i * 19 + 5) % 197) as f32 - 98.0) * 0.002).collect();
+                let o0: Vec<f32> = if is_zero {
+                    vec![0.0_f32; len]
+                } else {
+                    (0..len).map(|i| (((i * 29 + 11) % 193) as f32 - 96.0) * 0.004).collect()
+                };
+                let rv0: Vec<f32> = (0..rows).map(|r| ((r * 13 + 1) % 53) as f32 * 0.0005).collect();
+                let rms_scale = 0.2_f32 * (rows.max(cols) as f32).sqrt();
+                let b2 = 0.95_f32;
+                let bc2 = 1.0_f32 - b2.powi(3);
+                let eps = 1e-8_f32;
+                let decay_mul = 0.999_f32;
+                let lr = 0.02_f32;
+
+                // Exact CPU FP64 reference
+                let mut rv_ref = vec![0.0_f64; rows];
+                let mut inv_d_ref = vec![0.0_f64; rows];
+                let mut pre_sq = 0.0_f64;
+                let mut post_sq = 0.0_f64;
+                for r in 0..rows {
+                    let mut rsq = 0.0_f64;
+                    for c in 0..cols {
+                        let v = f64::from(o0[r * cols + c]) * f64::from(rms_scale);
+                        rsq += v * v;
+                    }
+                    let rv = f64::from(b2) * f64::from(rv0[r]) + (1.0 - f64::from(b2)) * (rsq / cols as f64);
+                    rv_ref[r] = rv;
+                    let inv_d = 1.0 / ((rv / f64::from(bc2)).sqrt() + f64::from(eps));
+                    inv_d_ref[r] = inv_d;
+                    pre_sq += rsq;
+                    post_sq += rsq * inv_d * inv_d;
+                }
+                let ratio = pre_sq.sqrt().max(f64::from(eps)) / post_sq.sqrt().max(f64::from(eps));
+                let mut w_ref = vec![0.0_f64; len];
+                for r in 0..rows {
+                    let sc = inv_d_ref[r] * ratio * f64::from(rms_scale) * f64::from(lr);
+                    for c in 0..cols {
+                        let idx = r * cols + c;
+                        w_ref[idx] = f64::from(w0[idx]) * f64::from(decay_mul) - sc * f64::from(o0[idx]);
+                    }
+                }
+
+                let w_t = Tensor::<1>::from_data(TensorData::new(w0.clone(), [len]), &dev);
+                let o_t = Tensor::<1>::from_data(TensorData::new(o0, [len]), &dev);
+                let rv_t = Tensor::<1>::from_data(TensorData::new(rv0, [rows]), &dev);
+                let p_t = w_t.clone().cast(DType::BF16);
+                let (w_out, rv_out, p_out) = fused_normuon_post_tensor(
+                    w_t, o_t, rv_t, p_t, rows, cols, rms_scale, b2, bc2, eps, decay_mul, lr,
+                );
+                let w_got: Vec<f32> = w_out.into_data().try_to_vec().unwrap();
+                let rv_got: Vec<f32> = rv_out.into_data().try_to_vec().unwrap();
+                let p_got: Vec<f32> = p_out.cast(DType::F32).into_data().try_to_vec().unwrap();
+                let max_dw = w_got.iter().zip(w_ref.iter()).map(|(&a, &b)| (f64::from(a) - b).abs()).fold(0.0_f64, f64::max);
+                let max_drv = rv_got.iter().zip(rv_ref.iter()).map(|(&a, &b)| (f64::from(a) - b).abs()).fold(0.0_f64, f64::max);
+                let max_dp = w_got.iter().zip(p_got.iter()).map(|(&w, &p)| (half::bf16::from_f32(w).to_f32() - p).abs()).fold(0.0_f32, f32::max);
+                println!("{label:22} | max_dW={max_dw:.2e} max_dRV={max_drv:.2e} max_dBF16={max_dp:.2e}");
+                if max_dw > 5e-5 || max_drv > 5e-5 || max_dp > 0.0 {
+                    bail!("Fused NorMuon post kernel FAILED on {label}: dw={max_dw} drv={max_drv} dp={max_dp}");
+                }
+            }
+
+            // 4. Real-GPU Sliding-Window GQA W=512 Exact Boundary (`d=511` included, `d=512` excluded) on T=2048!
+            println!("\n=== [4/4] Real-GPU Sliding-Window GQA W=512 Boundary Check (T=2048, qt=512) ===");
+            use cg_model_burn::kernels::fused_attn::{
+                fused_flash_attn_bwd_cubecl, fused_flash_attn_fwd_cubecl_windowed,
+            };
+            {
+                let (b, nh, nk, t, hd, w) = (1usize, 16usize, 4usize, 2048usize, 96usize, 512usize);
+                let q_v: Vec<f32> = (0..b * nh * t * hd).map(|i| (((i * 17 + 3) % 101) as f32 - 50.0) * 0.015).collect();
+                let k_v: Vec<f32> = (0..b * nk * t * hd).map(|i| (((i * 23 + 5) % 97) as f32 - 48.0) * 0.015).collect();
+                let v_v: Vec<f32> = (0..b * nk * t * hd).map(|i| (((i * 31 + 7) % 89) as f32 - 44.0) * 0.015).collect();
+                let do_v: Vec<f32> = (0..b * nh * t * hd).map(|i| (((i * 43 + 11) % 83) as f32 - 41.0) * 0.015).collect();
+                let q_t = Tensor::<3>::from_data(TensorData::new(q_v, [b * nh, t, hd]), &dev);
+                let k_t = Tensor::<3>::from_data(TensorData::new(k_v, [b * nk, t, hd]), &dev);
+                let v_t = Tensor::<3>::from_data(TensorData::new(v_v.clone(), [b * nk, t, hd]), &dev);
+                let do_t = Tensor::<3>::from_data(TensorData::new(do_v, [b * nh, t, hd]), &dev);
+                let (o1, s1) = fused_flash_attn_fwd_cubecl_windowed(q_t.clone(), k_t.clone(), v_t, nh, nk, 512, DType::BF16, true, w);
+                let o1_v: Vec<f32> = o1.into_data().try_to_vec().unwrap();
+                let (dq1, dk1, dv1) = fused_flash_attn_bwd_cubecl(do_t, s1.unwrap(), 1.0);
+                let nf_bwd = dq1.into_data().try_to_vec::<f32>().unwrap().iter()
+                    .chain(dk1.into_data().try_to_vec::<f32>().unwrap().iter())
+                    .chain(dv1.into_data().try_to_vec::<f32>().unwrap().iter())
+                    .filter(|x| !x.is_finite()).count();
+                let mut v_pert = v_v;
+                for h in 0..nk {
+                    for d in 0..hd {
+                        v_pert[h * t * hd + d] += 8.0;
+                    }
+                }
+                let vp_t = Tensor::<3>::from_data(TensorData::new(v_pert, [b * nk, t, hd]), &dev);
+                let (op, _) = fused_flash_attn_fwd_cubecl_windowed(q_t, k_t, vp_t, nh, nk, 512, DType::BF16, false, w);
+                let op_v: Vec<f32> = op.into_data().try_to_vec().unwrap();
+                let q_diff = |q_pos: usize| -> f32 {
+                    let mut mx = 0.0_f32;
+                    for h in 0..nh {
+                        for d in 0..hd {
+                            let idx = h * t * hd + q_pos * hd + d;
+                            mx = mx.max((o1_v[idx] - op_v[idx]).abs());
+                        }
+                    }
+                    mx
+                };
+                let d511 = q_diff(511);
+                let d512 = q_diff(512);
+                let d1536 = q_diff(1536);
+                println!("W=512 T=2048 BF16      | diff(d=511)={d511:.3e} diff(d=512)={d512:.3e} diff(d=1536)={d1536:.3e} bwd_non_finite={nf_bwd}");
+                if d511 < 1e-4 || d512 > 0.0 || d1536 > 0.0 || nf_bwd > 0 {
+                    bail!("Sliding-window W=512 GPU gate FAILED: d511={d511} d512={d512} d1536={d1536} nf={nf_bwd}");
                 }
             }
             println!("ALL_DIAG_V18_GATES_PASS");
@@ -874,6 +998,7 @@ fn main() -> Result<()> {
             stream_flush_mb,
             grad_report,
             optim,
+            optim_cycles,
         } => {
             let mut spec = preset_spec(&preset)?;
             if no_deltanet {
@@ -1038,9 +1163,9 @@ fn main() -> Result<()> {
             }
 
             let mut warm_optim_report = None;
-            let optim_report = if include_optim {
+            let optim_report = if include_optim || optim_cycles > 0 {
                 let cold = engine.optimizer_step(1.0 / (steps as f32))?;
-                // Run 1 extra micro-step + 2nd optimizer_step to measure steady-state warm AdamW
+                // Run 1 extra micro-step + 2nd optimizer_step to measure steady-state warm optimizer
                 // latency cleanly without one-time kernel JIT compilation overhead.
                 let _ = engine.forward_backward_microbatch(&tokens, eff_batch, seq_len)?;
                 warm_optim_report = Some(engine.optimizer_step(1.0)?);
@@ -1048,6 +1173,29 @@ fn main() -> Result<()> {
             } else {
                 None
             };
+            let accum_n = accum.max(1);
+            let mut true_cycle_ms: Option<f64> = None;
+            let mut true_cycle_tok_s: Option<f64> = None;
+            if optim_cycles > 0 {
+                engine.zero_grads();
+                let t_cyc = Instant::now();
+                for cyc in 0..optim_cycles {
+                    for _ in 0..accum_n {
+                        let _ = engine.forward_backward_microbatch(&tokens, eff_batch, seq_len)?;
+                    }
+                    let orep = engine.optimizer_step(1.0 / (accum_n as f32))?;
+                    eprintln!(
+                        "[cycle {}/{optim_cycles}] accum={accum_n} opt_ms={:.1} sync_ms={:.1}",
+                        cyc + 1,
+                        orep.host_optim_ms,
+                        orep.weight_sync_ms
+                    );
+                }
+                let cyc_elapsed = t_cyc.elapsed().as_secs_f64();
+                let cyc_toks = (optim_cycles * accum_n * eff_batch * seq_len) as f64;
+                true_cycle_ms = Some((cyc_elapsed / (optim_cycles as f64)) * 1000.0);
+                true_cycle_tok_s = Some(cyc_toks / cyc_elapsed);
+            }
             log_vram("after_optim");
 
             stop_mon.store(true, Ordering::Relaxed);
@@ -1062,7 +1210,6 @@ fn main() -> Result<()> {
             let total_tokens = eff_batch * seq_len * steps;
             let tok_s = total_tokens as f64 / elapsed;
             let ms_per_step = (elapsed / steps as f64) * 1000.0;
-            let accum_n = accum.max(1);
             let warm_optim_total_ms = warm_optim_report
                 .as_ref()
                 .map(|r| r.host_optim_ms + r.weight_sync_ms);
@@ -1095,6 +1242,9 @@ fn main() -> Result<()> {
                     "warm_optim_total_ms": warm_optim_total_ms.map(|v| (v * 100.0).round() / 100.0),
                     "amortized_ms_per_step": amortized_ms_per_step.map(|v| (v * 100.0).round() / 100.0),
                     "amortized_tok_s": amortized_tok_s.map(|v| (v * 10.0).round() / 10.0),
+                    "optim_cycles": optim_cycles,
+                    "true_cycle_ms": true_cycle_ms.map(|v| (v * 100.0).round() / 100.0),
+                    "true_cycle_tok_s": true_cycle_tok_s.map(|v| (v * 10.0).round() / 10.0),
                     "peak_vram_abs_mib": abs_vram_mib.map(|v| (v * 10.0).round() / 10.0),
                     "peak_vram_delta_mib": delta_vram_mib.map(|v| (v * 10.0).round() / 10.0),
                     "last_loss": last_loss,

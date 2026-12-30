@@ -236,6 +236,139 @@ fn fused_muon_post_inplace_kernel<EP: Float>(
     }
 }
 
+/// Fused NorMuon Pass 1: 1 cube per row reduces `row_sum_sq` of `orth`, updates `row_v[row]` EMA
+/// in-place, and writes `[inv_denom, row_sum_sq_scaled, post_row_sum_sq]` into compact `row_meta`
+/// (`rows * 12 B`), avoiding ALL `[rows, cols]` intermediate allocations!
+/// Buffers: 3 (<= 8). SMEM: 1 KB.
+#[cube(launch)]
+fn normuon_row_stats_kernel(
+    orth: &Tensor<f32>,         // [rows * cols] contiguous row-major
+    row_v: &mut Tensor<f32>,    // [rows] updated in-place
+    row_meta: &mut Tensor<f32>, // [rows * 3] -> [inv_denom, pre_row_sq, post_row_sq]
+    rows: u32,
+    cols: u32,
+    rms_scale_sq: f32,
+    b2: f32,
+    one_minus_b2: f32,
+    inv_bc2: f32,
+    eps: f32,
+) {
+    let row = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
+    let rows_u = rows as usize;
+    if row >= rows_u {
+        terminate!();
+    }
+    let cols_u = cols as usize;
+    let tid = UNIT_POS_X as usize;
+    let mut s_sq = Shared::<[f32]>::new_slice(256usize);
+    let mut acc = f32::new(0.0_f32);
+    let row_off = row * cols_u;
+    let mut c = tid;
+    while c < cols_u {
+        let x = orth[row_off + c];
+        acc = acc + x * x;
+        c += 256usize;
+    }
+    s_sq[tid] = acc;
+    sync_cube();
+    let mut stride = 128usize;
+    while stride > 0 {
+        if tid < stride {
+            s_sq[tid] = s_sq[tid] + s_sq[tid + stride];
+        }
+        sync_cube();
+        stride /= 2usize;
+    }
+    if tid == 0 {
+        let row_sum_sq_scaled = s_sq[0] * rms_scale_sq;
+        let row_sq = row_sum_sq_scaled / f32::cast_from(cols);
+        let rv_new = b2 * row_v[row] + one_minus_b2 * row_sq;
+        row_v[row] = rv_new;
+        let denom = (rv_new * inv_bc2).sqrt() + eps;
+        let inv_d = f32::new(1.0_f32) / denom;
+        let m_off = row * 3usize;
+        row_meta[m_off] = inv_d;
+        row_meta[m_off + 1usize] = row_sum_sq_scaled;
+        row_meta[m_off + 2usize] = row_sum_sq_scaled * inv_d * inv_d;
+    }
+}
+
+/// Fused NorMuon Pass 2: 1-cube reduction over `row_meta` -> `ratio_out[0] = max(pre_norm, eps) / max(post_norm, eps)`.
+/// Buffers: 2 (<= 8). SMEM: 2 KB.
+#[cube(launch)]
+fn normuon_global_ratio_kernel(
+    row_meta: &Tensor<f32>,      // [rows * 3]
+    ratio_out: &mut Tensor<f32>, // [1]
+    rows: u32,
+    eps: f32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let rows_u = rows as usize;
+    let mut s_pre = Shared::<[f32]>::new_slice(256usize);
+    let mut s_post = Shared::<[f32]>::new_slice(256usize);
+    let mut acc_pre = f32::new(0.0_f32);
+    let mut acc_post = f32::new(0.0_f32);
+    let mut r = tid;
+    while r < rows_u {
+        let m_off = r * 3usize;
+        acc_pre = acc_pre + row_meta[m_off + 1usize];
+        acc_post = acc_post + row_meta[m_off + 2usize];
+        r += 256usize;
+    }
+    s_pre[tid] = acc_pre;
+    s_post[tid] = acc_post;
+    sync_cube();
+    let mut stride = 128usize;
+    while stride > 0 {
+        if tid < stride {
+            s_pre[tid] = s_pre[tid] + s_pre[tid + stride];
+            s_post[tid] = s_post[tid] + s_post[tid + stride];
+        }
+        sync_cube();
+        stride /= 2usize;
+    }
+    if tid == 0 {
+        let pre_n = s_pre[0].sqrt();
+        let post_n = s_post[0].sqrt();
+        let pre_c = if pre_n > eps { pre_n } else { eps };
+        let post_c = if post_n > eps { post_n } else { eps };
+        ratio_out[0usize] = pre_c / post_c;
+    }
+}
+
+/// Fused NorMuon Pass 3: applies per-row normalization + Frobenius preservation + weight decay +
+/// compute-dtype cast in ONE coalesced in-place pass (zero `[rows, cols]` temporaries!).
+/// Buffers: 5 (<= 8). SMEM: 0 B.
+#[cube(launch)]
+fn fused_normuon_post_inplace_kernel<EP: Float>(
+    master: &mut Tensor<f32>,
+    orth: &Tensor<f32>,
+    row_meta: &Tensor<f32>,
+    ratio_out: &Tensor<f32>,
+    param_out: &mut Tensor<EP>,
+    cols: u32,
+    decay_mul: f32,
+    lr_eff: f32,
+    #[define(EP)] _dtype: ElemType,
+) {
+    let block_id = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
+    let base = (block_id * 256usize + (UNIT_POS_X as usize)) * 4usize;
+    let len = master.shape(0);
+    let cols_u = cols as usize;
+    let lr_ratio = lr_eff * ratio_out[0usize];
+    #[unroll]
+    for k in 0..4usize {
+        let idx = base + k;
+        if idx < len {
+            let row = idx / cols_u;
+            let row_scale = row_meta[row * 3usize];
+            let w = master[idx] * decay_mul - lr_ratio * (orth[idx] * row_scale);
+            master[idx] = w;
+            param_out[idx] = EP::cast_from(w);
+        }
+    }
+}
+
 /// Pass 1 of shared-mode projected `embed_tokens.weight` AdamW (`embShared < 1.0`):
 /// updates `master`, `m`, `v` in-place along coalesced columns and accumulates each 256-row
 /// chunk's exact step delta `dw = w_new - w_old` into `partial_dw[chunk_y, col]` (avoiding
@@ -1271,6 +1404,162 @@ fn fused_muon_post_tensor(
         w_new.clone().cast(p_dt)
     };
     (w_new, p_new)
+}
+
+/// Runs ONE fused GPU NorMuon row-variance normalization + Frobenius norm restore + weight update
+/// in a single Burn CustomOp (3 tiny CubeCL launches, ZERO `[rows, cols]` intermediate allocations!).
+#[allow(clippy::too_many_arguments)]
+pub fn fused_normuon_post_tensor(
+    master: BurnTensor<1>,
+    orth_flat: BurnTensor<1>,
+    row_v: BurnTensor<1>,
+    param_out: BurnTensor<1>,
+    rows: usize,
+    cols: usize,
+    rms_scale: f32,
+    b2: f32,
+    bc2_row: f32,
+    eps: f32,
+    decay_mul: f32,
+    muon_lr: f32,
+) -> (BurnTensor<1>, BurnTensor<1>, BurnTensor<1>) {
+    let len = master.dims()[0];
+    let p_dt = param_out.dtype();
+    if master.clone().try_into_primitive::<Cube>().is_ok()
+        && orth_flat.clone().try_into_primitive::<Cube>().is_ok()
+        && row_v.clone().try_into_primitive::<Cube>().is_ok()
+        && param_out.clone().try_into_primitive::<Cube>().is_ok()
+    {
+        let w_ft = master.try_into_primitive::<Cube>().unwrap();
+        let o_ft = orth_flat.try_into_primitive::<Cube>().unwrap();
+        let rv_ft = row_v.try_into_primitive::<Cube>().unwrap();
+        let p_ft = param_out.try_into_primitive::<Cube>().unwrap();
+        let client = w_ft.client.clone();
+        let stream = StreamId::current();
+        let (w_ir, o_ir, rv_ir, p_ir) = (
+            w_ft.into_ir(),
+            o_ft.into_ir(),
+            rv_ft.into_ir(),
+            p_ft.into_ir(),
+        );
+        let out_w_ir = TensorIr::uninit(client.create_empty_handle(), Shape::new([len]), DType::F32);
+        let out_rv_ir = TensorIr::uninit(client.create_empty_handle(), Shape::new([rows]), DType::F32);
+        let out_p_ir = TensorIr::uninit(client.create_empty_handle(), Shape::new([len]), p_dt);
+        let (ow_id, orv_id, op_id) = (out_w_ir.id, out_rv_ir.id, out_p_ir.id);
+        let op_ir = OperationIr::Custom(CustomOpIr::new(
+            "cg_fused_gpu_normuon_post",
+            &[w_ir.clone(), o_ir.clone(), rv_ir.clone(), p_ir.clone()],
+            &[out_w_ir, out_rv_ir, out_p_ir],
+        ));
+        let rms_scale_sq = rms_scale * rms_scale;
+        let one_minus_b2 = 1.0_f32 - b2;
+        let inv_bc2 = 1.0_f32 / bc2_row;
+        let lr_eff = muon_lr * rms_scale;
+        let mut outs = client.register(
+            stream,
+            op_ir,
+            OperationFn(move |handles: &mut CubeHandleContainer| {
+                let mut w_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&w_ir));
+                let o_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&o_ir));
+                let mut rv_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&rv_ir));
+                let mut p_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&p_ir));
+                let c_client = w_c.client.clone();
+                let c_dev = w_c.device.clone();
+                if !w_c.can_mut() {
+                    w_c = w_c.copy();
+                }
+                if !rv_c.can_mut() {
+                    rv_c = rv_c.copy();
+                }
+                if !p_c.can_mut() {
+                    p_c = empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new([len]), p_dt);
+                }
+                let row_meta = empty_device_dtype(
+                    c_client.clone(),
+                    c_dev.clone(),
+                    Shape::new([rows * 3]),
+                    DType::F32,
+                );
+                let ratio_c =
+                    empty_device_dtype(c_client.clone(), c_dev, Shape::new([1]), DType::F32);
+                normuon_row_stats_kernel::launch(
+                    &c_client,
+                    grid_2d(rows),
+                    CubeDim::new_1d(256),
+                    o_c.clone().into_tensor_arg(),
+                    rv_c.clone().into_tensor_arg(),
+                    row_meta.clone().into_tensor_arg(),
+                    rows as u32,
+                    cols as u32,
+                    rms_scale_sq,
+                    b2,
+                    one_minus_b2,
+                    inv_bc2,
+                    eps,
+                );
+                normuon_global_ratio_kernel::launch(
+                    &c_client,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_1d(256),
+                    row_meta.clone().into_tensor_arg(),
+                    ratio_c.clone().into_tensor_arg(),
+                    rows as u32,
+                    eps,
+                );
+                let blocks = ((len + 3) / 4 + 255) / 256;
+                fused_normuon_post_inplace_kernel::launch(
+                    &c_client,
+                    grid_2d(blocks),
+                    CubeDim::new_1d(256),
+                    w_c.clone().into_tensor_arg(),
+                    o_c.into_tensor_arg(),
+                    row_meta.into_tensor_arg(),
+                    ratio_c.into_tensor_arg(),
+                    p_c.clone().into_tensor_arg(),
+                    cols as u32,
+                    decay_mul,
+                    lr_eff,
+                    dtype_to_storage_type(p_dt),
+                );
+                handles.register_float_tensor::<CubeBackend>(&ow_id, w_c);
+                handles.register_float_tensor::<CubeBackend>(&orv_id, rv_c);
+                handles.register_float_tensor::<CubeBackend>(&op_id, p_c);
+                Ok(())
+            }),
+        );
+        let p_out = BurnTensor::<1>::from_primitive::<Cube>(outs.pop().unwrap());
+        let rv_out = BurnTensor::<1>::from_primitive::<Cube>(outs.pop().unwrap());
+        let w_out = BurnTensor::<1>::from_primitive::<Cube>(outs.pop().unwrap());
+        return (w_out, rv_out, p_out);
+    }
+
+    // Exact Burn fallback (CPU NdArray)
+    let orth = orth_flat.reshape([rows, cols]).mul_scalar(rms_scale);
+    let row_sq = orth.clone().powf_scalar(2.0).mean_dim(1).reshape([rows]);
+    let rv_new = row_v.mul_scalar(b2).add(row_sq.mul_scalar(1.0 - b2));
+    let pre_norm = orth.clone().powf_scalar(2.0).sum().sqrt().clamp_min(eps);
+    let denom = rv_new
+        .clone()
+        .div_scalar(bc2_row)
+        .sqrt()
+        .add_scalar(eps)
+        .reshape([rows, 1]);
+    let orth_n = orth.div(denom);
+    let post_norm = orth_n.clone().powf_scalar(2.0).sum().sqrt().clamp_min(eps);
+    let orth_final = orth_n
+        .mul(pre_norm.div(post_norm).unsqueeze::<2>())
+        .reshape([len]);
+    let w_new = if (decay_mul - 1.0).abs() > 0.0 {
+        master.mul_scalar(decay_mul).sub(orth_final.mul_scalar(muon_lr))
+    } else {
+        master.sub(orth_final.mul_scalar(muon_lr))
+    };
+    let p_new = if p_dt == DType::F32 {
+        w_new.clone()
+    } else {
+        w_new.clone().cast(p_dt)
+    };
+    (w_new, rv_new, p_new)
 }
 
 /// Runs fused GPU AdamW on `embed_tokens.weight` (`[rows, cols]`) with exact shared-mode
@@ -2887,7 +3176,7 @@ impl GpuAdamW {
                             && p.dtype() == DType::BF16
                             && upd_in.clone().try_into_primitive::<Cube>().is_ok()
                             && native_blas_any_loaded();
-                        let mut orth = if use_mixed_bf16_ns5 {
+                        let orth_raw = if use_mixed_bf16_ns5 {
                             gpu_zeropower_ns5_mixed_f32_dest(
                                 upd_in.reshape([rows, cols]),
                                 cfg.muon_ns_steps,
@@ -2899,60 +3188,47 @@ impl GpuAdamW {
                                 cfg.muon_ns_steps,
                                 1e-7,
                             )
-                        }
-                        .mul_scalar(rms_scale);
+                        };
+                        let orth_flat = orth_raw.reshape([slot.numel]);
+                        let decay_mul_m = if cfg.muon_weight_decay > 0.0 {
+                            1.0 - cfg.muon_lr * cfg.muon_weight_decay
+                        } else {
+                            1.0
+                        };
 
-                        if cfg.mode == HostOptimMode::NorMuon {
+                        let (w_new, p_new) = if cfg.mode == HostOptimMode::NorMuon {
                             let row_v = slot
                                 .row_v
                                 .take()
                                 .unwrap_or_else(|| BurnTensor::<1>::zeros([rows], &dev));
                             let b2 = cfg.muon_norm_beta2;
                             let bc2_row = 1.0 - b2.powi(t);
-                            let row_sq = orth
-                                .clone()
-                                .powf_scalar(2.0)
-                                .mean_dim(1)
-                                .reshape([rows]);
-                            let rv_new = row_v
-                                .mul_scalar(b2)
-                                .add(row_sq.mul_scalar(1.0 - b2));
-                            let pre_norm = orth
-                                .clone()
-                                .powf_scalar(2.0)
-                                .sum()
-                                .sqrt()
-                                .clamp_min(cfg.eps);
-                            let denom = rv_new
-                                .clone()
-                                .div_scalar(bc2_row)
-                                .sqrt()
-                                .add_scalar(cfg.eps)
-                                .reshape([rows, 1]);
-                            let orth_n = orth.div(denom);
-                            let post_norm = orth_n
-                                .clone()
-                                .powf_scalar(2.0)
-                                .sum()
-                                .sqrt()
-                                .clamp_min(cfg.eps);
-                            orth = orth_n.mul(pre_norm.div(post_norm).unsqueeze::<2>());
-                            slot.row_v = Some(rv_new);
-                        }
-
-                        let orth_flat = orth.reshape([slot.numel]);
-                        let decay_mul_m = if cfg.muon_weight_decay > 0.0 {
-                            1.0 - cfg.muon_lr * cfg.muon_weight_decay
+                            let (w_n, rv_n, p_n) = fused_normuon_post_tensor(
+                                master,
+                                orth_flat,
+                                row_v,
+                                p,
+                                rows,
+                                cols,
+                                rms_scale,
+                                b2,
+                                bc2_row,
+                                cfg.eps,
+                                decay_mul_m,
+                                cfg.muon_lr,
+                            );
+                            slot.row_v = Some(rv_n);
+                            (w_n, p_n)
                         } else {
-                            1.0
+                            // Plain Muon: fold `rms_scale` directly into `lr` -> saves 8 GiB/step HBM copy!
+                            fused_muon_post_tensor(
+                                master,
+                                orth_flat,
+                                p,
+                                decay_mul_m,
+                                cfg.muon_lr * rms_scale,
+                            )
                         };
-                        let (w_new, p_new) = fused_muon_post_tensor(
-                            master,
-                            orth_flat,
-                            p,
-                            decay_mul_m,
-                            cfg.muon_lr,
-                        );
                         slot.master = Some(w_new);
                         slot.m = Some(m_new);
                         gpu_params.insert(name.clone(), p_new);

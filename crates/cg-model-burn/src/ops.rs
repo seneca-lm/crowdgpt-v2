@@ -85,8 +85,9 @@ pub fn apply_rope_cached(q: Tensor<3>, cache: &StepCache, autodiff: bool) -> Ten
     .reshape([bh, t, h])
 }
 
-/// Tiled causal attention using precomputed GPU causal masks.
+/// Tiled causal (or sliding-window causal) attention using precomputed GPU causal masks.
 /// Performs QK^T and PV matmuls in `compute_dtype` (BF16/F16) with FP32 softmax for stability.
+/// `window_size == 0` = full causal; `window_size > 0` = attend to `[max(0, q-(W-1))..=q]`.
 pub fn causal_attention_cached(
     q: Tensor<3>,
     k: Tensor<3>,
@@ -95,8 +96,21 @@ pub fn causal_attention_cached(
     compute_dtype: DType,
     autodiff: bool,
 ) -> Tensor<3> {
+    causal_attention_cached_windowed(q, k, v, cache, compute_dtype, autodiff, 0)
+}
+
+pub fn causal_attention_cached_windowed(
+    q: Tensor<3>,
+    k: Tensor<3>,
+    v: Tensor<3>,
+    cache: &StepCache,
+    compute_dtype: DType,
+    autodiff: bool,
+    window_size: usize,
+) -> Tensor<3> {
     let [_, _t, h] = q.dims();
     let inv_sqrt_h = 1.0_f32 / (h as f32).sqrt();
+    let dev = q.device();
     let q_c = if q.dtype() == compute_dtype {
         q
     } else {
@@ -122,10 +136,26 @@ pub fn causal_attention_cached(
         if scores.dtype() != DType::F32 {
             scores = scores.cast(DType::F32);
         }
-        let mask = if autodiff {
-            mask_inner.clone().autodiff()
+        let mask = if window_size == 0 {
+            if autodiff {
+                mask_inner.clone().autodiff()
+            } else {
+                mask_inner.clone()
+            }
         } else {
-            mask_inner.clone()
+            let w_mask: Vec<f32> = (0..(*n) * end)
+                .map(|idx| {
+                    let row = *start + idx / end;
+                    let col = idx % end;
+                    if col <= row && (row - col) < window_size {
+                        0.0
+                    } else {
+                        -1.0e9
+                    }
+                })
+                .collect();
+            let t_mask = Tensor::<3>::from_data(burn::tensor::TensorData::new(w_mask, [1, *n, end]), &dev);
+            if autodiff { t_mask.autodiff() } else { t_mask }
         };
         let probs = softmax(scores.mul_scalar(inv_sqrt_h).add(mask), 2);
         let probs_c = if compute_dtype == DType::F32 {

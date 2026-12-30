@@ -990,3 +990,203 @@ fn test_engine_reload_weights_and_mode_switch_normuon_clean_reset() {
         );
     }
 }
+
+#[test]
+fn test_v18_sliding_window_gqa_exact_boundary_and_fp64_gradcheck() {
+    use cg_model_burn::burn::tensor::{DType, Tensor, TensorData};
+    use cg_model_burn::kernels::fused_attn::{
+        fused_flash_attn_bwd_cubecl, fused_flash_attn_fwd_cubecl_windowed,
+    };
+
+    // 1. Direct multi-tile kernel boundary falsifier (`T=160, qt=64, W=65`, tile skipping active!):
+    //    Query q=64 (d=64=W-1) MUST see key 0; query q=65 (d=65=W) MUST be blind to key 0!
+    //    Also compare exact FP64 forward + backward (dQ, dK, dV) reference!
+    let dev = cg_model_burn::burn::tensor::Device::default();
+    let (b, nh, nk, t, hd, w) = (1usize, 4usize, 2usize, 160usize, 16usize, 65usize);
+    let q_v: Vec<f32> = (0..b * nh * t * hd)
+        .map(|i| (((i * 17 + 3) % 97) as f32 - 48.0) * 0.03)
+        .collect();
+    let k_v: Vec<f32> = (0..b * nk * t * hd)
+        .map(|i| (((i * 29 + 5) % 89) as f32 - 44.0) * 0.03)
+        .collect();
+    let v_v: Vec<f32> = (0..b * nk * t * hd)
+        .map(|i| (((i * 41 + 7) % 83) as f32 - 41.0) * 0.03)
+        .collect();
+    let do_v: Vec<f32> = (0..b * nh * t * hd)
+        .map(|i| (((i * 53 + 11) % 79) as f32 - 39.0) * 0.03)
+        .collect();
+
+    let q_t = Tensor::<3>::from_data(TensorData::new(q_v.clone(), [b * nh, t, hd]), &dev);
+    let k_t = Tensor::<3>::from_data(TensorData::new(k_v.clone(), [b * nk, t, hd]), &dev);
+    let v_t = Tensor::<3>::from_data(TensorData::new(v_v.clone(), [b * nk, t, hd]), &dev);
+    let do_t = Tensor::<3>::from_data(TensorData::new(do_v.clone(), [b * nh, t, hd]), &dev);
+
+    let (o1, s1) = fused_flash_attn_fwd_cubecl_windowed(
+        q_t.clone(),
+        k_t.clone(),
+        v_t.clone(),
+        nh,
+        nk,
+        64,
+        DType::F32,
+        true,
+        w,
+    );
+    let o1_v: Vec<f32> = o1.into_data().try_into_vec::<f32>().unwrap();
+    let (dq1, dk1, dv1) = fused_flash_attn_bwd_cubecl(do_t, s1.unwrap(), 1.0);
+    let dq1_v: Vec<f32> = dq1.into_data().try_into_vec::<f32>().unwrap();
+    let dk1_v: Vec<f32> = dk1.into_data().try_into_vec::<f32>().unwrap();
+    let dv1_v: Vec<f32> = dv1.into_data().try_into_vec::<f32>().unwrap();
+
+    // Perturb key/value at position 0 strongly -> query 64 (d=64=W-1) changes, query 65 (d=65=W) is unchanged!
+    let mut v_pert = v_v.clone();
+    for h in 0..nk {
+        for d in 0..hd {
+            v_pert[h * t * hd + 0 * hd + d] += 5.0;
+        }
+    }
+    let vp_t = Tensor::<3>::from_data(TensorData::new(v_pert, [b * nk, t, hd]), &dev);
+    let (op, _) = fused_flash_attn_fwd_cubecl_windowed(q_t, k_t, vp_t, nh, nk, 64, DType::F32, false, w);
+    let op_v: Vec<f32> = op.into_data().try_into_vec::<f32>().unwrap();
+
+    let diff_at_q = |q_pos: usize| -> f32 {
+        let mut mx = 0.0_f32;
+        for h in 0..nh {
+            for d in 0..hd {
+                let idx = h * t * hd + q_pos * hd + d;
+                mx = mx.max((o1_v[idx] - op_v[idx]).abs());
+            }
+        }
+        mx
+    };
+    let d_in = diff_at_q(w - 1); // d = 64 (included!)
+    let d_out = diff_at_q(w); // d = 65 (excluded!)
+    assert!(d_in > 1e-3, "Sliding window W={w} MUST include d=W-1: diff={d_in:.3e}");
+    assert!(d_out < 1e-7, "Sliding window W={w} MUST exclude d=W: diff={d_out:.3e}");
+
+    // Exact FP64 reference forward + backward check over all tokens & heads
+    let group = nh / nk;
+    let scale = 1.0_f64 / (hd as f64).sqrt();
+    let mut o_ref = vec![0.0_f64; b * nh * t * hd];
+    let mut dq_ref = vec![0.0_f64; b * nh * t * hd];
+    let mut dk_ref = vec![0.0_f64; b * nk * t * hd];
+    let mut dv_ref = vec![0.0_f64; b * nk * t * hd];
+    for h in 0..nh {
+        let kh = h / group;
+        for qi in 0..t {
+            let lo = (qi + 1).saturating_sub(w);
+            let mut logits = vec![0.0_f64; qi + 1 - lo];
+            let mut mx = f64::NEG_INFINITY;
+            for ki in lo..=qi {
+                let mut dot = 0.0_f64;
+                for d in 0..hd {
+                    dot += f64::from(q_v[h * t * hd + qi * hd + d])
+                        * f64::from(k_v[kh * t * hd + ki * hd + d]);
+                }
+                let s = dot * scale;
+                logits[ki - lo] = s;
+                mx = mx.max(s);
+            }
+            let mut sum_e = 0.0_f64;
+            let mut probs = vec![0.0_f64; logits.len()];
+            for (idx, &s) in logits.iter().enumerate() {
+                let e = (s - mx).exp();
+                probs[idx] = e;
+                sum_e += e;
+            }
+            for p in &mut probs {
+                *p /= sum_e;
+            }
+            for d in 0..hd {
+                let mut acc = 0.0_f64;
+                for ki in lo..=qi {
+                    acc += probs[ki - lo] * f64::from(v_v[kh * t * hd + ki * hd + d]);
+                }
+                o_ref[h * t * hd + qi * hd + d] = acc;
+            }
+            let mut d_dot = 0.0_f64;
+            for d in 0..hd {
+                d_dot += f64::from(do_v[h * t * hd + qi * hd + d]) * o_ref[h * t * hd + qi * hd + d];
+            }
+            for ki in lo..=qi {
+                let p = probs[ki - lo];
+                let mut dp = 0.0_f64;
+                for d in 0..hd {
+                    let dov = f64::from(do_v[h * t * hd + qi * hd + d]);
+                    dp += dov * f64::from(v_v[kh * t * hd + ki * hd + d]);
+                    dv_ref[kh * t * hd + ki * hd + d] += p * dov;
+                }
+                let ds = p * (dp - d_dot) * scale;
+                for d in 0..hd {
+                    dq_ref[h * t * hd + qi * hd + d] += ds * f64::from(k_v[kh * t * hd + ki * hd + d]);
+                    dk_ref[kh * t * hd + ki * hd + d] += ds * f64::from(q_v[h * t * hd + qi * hd + d]);
+                }
+            }
+        }
+    }
+    let max_err = |got: &[f32], want: &[f64]| -> f64 {
+        got.iter()
+            .zip(want.iter())
+            .map(|(&a, &b)| (f64::from(a) - b).abs())
+            .fold(0.0_f64, f64::max)
+    };
+    assert!(max_err(&o1_v, &o_ref) < 1e-5, "Windowed attn O err={:.3e}", max_err(&o1_v, &o_ref));
+    assert!(max_err(&dq1_v, &dq_ref) < 1e-5, "Windowed attn dQ err={:.3e}", max_err(&dq1_v, &dq_ref));
+    assert!(max_err(&dk1_v, &dk_ref) < 1e-5, "Windowed attn dK err={:.3e}", max_err(&dk1_v, &dk_ref));
+    assert!(max_err(&dv1_v, &dv_ref) < 1e-5, "Windowed attn dV err={:.3e}", max_err(&dv1_v, &dv_ref));
+
+    // 2. End-to-end model FP64 FD gradcheck + live-suffix parity with BOTH `core_gqa_layers` AND `core_gqa_window_by_loop`!
+    let mut win_spec = ModelSpec::tiny_v1_7_oracle();
+    win_spec.gqa_output_gate = true;
+    win_spec.core_gqa_layers = Some(vec![2, 4]); // 1-indexed Core blocks 2 & 4 -> 0-indexed 1 & 3
+    win_spec.core_gqa_window_by_loop = Some(vec![4, 0]); // Loop 0 W=4, Loop 1 full causal
+
+    let (mb, sl) = (1, 16);
+    let tokens = make_tokens(win_spec.vocab_size, mb, sl);
+    let (mut core_w, engram_w) = init_deterministic(&win_spec, 985);
+    activate_control_gates(&mut core_w);
+    for (k, v) in core_w.iter_mut() {
+        if k.ends_with(".o_gate_proj.weight") {
+            for (i, x) in v.iter_mut().enumerate() {
+                *x = 0.06 * (((i as f32) * 0.37).cos());
+            }
+        }
+    }
+    let mut eng_full = build_cpu_engine(&win_spec, core_w.clone(), engram_w.clone(), mb, sl);
+    let rep_full = eng_full.forward_backward_microbatch(&tokens, mb, sl).unwrap();
+    let g_full = eng_full.download_gpu_grads_f32();
+    let argmax_abs = |v: &[f32]| -> usize {
+        v.iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).map(|(i, _)| i).unwrap_or(0)
+    };
+    let probes: Vec<(&str, usize)> = vec![
+        ("core_blocks.1.q_proj.weight", argmax_abs(&g_full["core_blocks.1.q_proj.weight"])),
+        ("core_blocks.1.k_proj.weight", argmax_abs(&g_full["core_blocks.1.k_proj.weight"])),
+        ("core_blocks.1.o_gate_proj.weight", argmax_abs(&g_full["core_blocks.1.o_gate_proj.weight"])),
+        ("core_blocks.3.v_proj.weight", argmax_abs(&g_full["core_blocks.3.v_proj.weight"])),
+    ];
+    assert_fd_gradcheck(&win_spec, core_w.clone(), engram_w.clone(), &tokens, mb, sl, &probes, 2e-3, 1.5e-3, 2.5e-2);
+
+    // Live-suffix autodiff parity (ckpt_stages = 4 places Core Loop 0 block 1 + Loop 1 into live autodiff suffix!)
+    let mut eng_suf = build_cpu_engine(&win_spec, core_w, engram_w, mb, sl);
+    eng_suf.set_ckpt_stages(4);
+    let rep_suf = eng_suf.forward_backward_microbatch(&tokens, mb, sl).unwrap();
+    assert!(
+        (rep_suf.total_loss - rep_full.total_loss).abs() < 1e-5,
+        "Windowed live-suffix loss diverged: suf={} full={}",
+        rep_suf.total_loss,
+        rep_full.total_loss
+    );
+    let g_suf = eng_suf.download_gpu_grads_f32();
+    for check_k in [
+        "core_blocks.1.q_proj.weight",
+        "core_blocks.1.k_proj.weight",
+        "core_blocks.3.v_proj.weight",
+    ] {
+        let md = g_full[check_k]
+            .iter()
+            .zip(g_suf[check_k].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(md < 1e-5, "Windowed live-suffix grad mismatch on {check_k}: {md:.3e}");
+    }
+}
