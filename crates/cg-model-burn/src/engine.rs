@@ -1004,10 +1004,12 @@ impl BurnComputeEngine {
             self.host_optim.config.muon_weight_decay = mwd;
         }
         if let Some(g_opt) = self.gpu_optim.as_mut() {
-            if g_opt.config.mode != mode {
+            let gpu_mode_changed = g_opt.config.mode != mode;
+            // Assign destination mode BEFORE reset_all_states so lazy `v` allocation matches the new mode!
+            g_opt.config.mode = mode;
+            if gpu_mode_changed {
                 g_opt.reset_all_states(&self.device);
             }
-            g_opt.config.mode = mode;
             if let Some(mlr) = muon_lr.filter(|x| x.is_finite() && *x > 0.0) {
                 g_opt.config.muon_lr = mlr;
             }
@@ -1153,8 +1155,11 @@ impl BurnComputeEngine {
                 slot.mv_packed = None;
                 slot.mv_scales = None;
                 slot.step_count = 0;
+                let skip_v = g_opt.mode == GpuAdamWMode::Fp32
+                    && g_opt.config.mode != HostOptimMode::AdamW
+                    && HostAdamW::is_muon_eligible(name, slot.shape_2d);
                 let (m, v, mv_packed, mv_scales) =
-                    GpuAdamW::alloc_zero_moments(g_opt.mode, slot.numel, &self.device);
+                    GpuAdamW::alloc_zero_moments_for_slot(g_opt.mode, slot.numel, skip_v, &self.device);
                 if g_opt.mode == GpuAdamWMode::Bf16Residual8Bit && target_dtype == DType::BF16 {
                     let param_t = upload_f32_1d(src, &self.device, DType::BF16);
                     let master_res = upload_bf16_residual_u32(src, &self.device);
@@ -3148,8 +3153,8 @@ impl BurnComputeEngine {
                         .reshape([b, nh, t, hd])
                         .swap_dims(1, 2);
                     if spec.gqa_output_gate {
-                        // Exact match to zero-AD fused GQA path (`2 * sigmoid(z1 @ Wg^T)` per head, Astra idea_007!).
-                        let gate_logits = proj_mixed(z1, p("o_gate_proj.weight"), None, compute_dtype);
+                        // Exact match to zero-AD fused GQA path (`2 * sigmoid(z1 @ Wg^T)` in FP32, Astra idea_007 & #006!).
+                        let gate_logits = proj_mixed(z1, p("o_gate_proj.weight"), None, DType::F32);
                         let gate = sigmoid(gate_logits).mul_scalar(2.0).reshape([b, t, nh, 1]);
                         a_heads = a_heads.mul(gate);
                     }

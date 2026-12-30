@@ -828,15 +828,21 @@ fn test_v18_gqa_output_gate_step0_identity_and_fp64_gradcheck() {
         loss_full
     );
     let g_suf = eng_suf_active.download_gpu_grads_f32();
-    let max_gate_gdiff = g_map[exit1_key]
-        .iter()
-        .zip(g_suf[exit1_key].iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f32, f32::max);
-    assert!(
-        max_gate_gdiff < 1e-5,
-        "Live-suffix exit_blocks.1 o_gate_proj grad diverged from full fused path: max_diff={max_gate_gdiff:.3e}"
-    );
+    for check_key in [
+        exit1_key,
+        "exit_blocks.1.o_proj.weight",
+        "exit_blocks.1.q_proj.weight",
+    ] {
+        let max_gdiff = g_map[check_key]
+            .iter()
+            .zip(g_suf[check_key].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_gdiff < 1e-5,
+            "Live-suffix {check_key} grad diverged from full fused path: max_diff={max_gdiff:.3e}"
+        );
+    }
     // Also verify nonzero gate grad at Wg == 0 inside live suffix!
     let mut zero_gate_core = gate_core;
     zero_gate_core.get_mut(exit1_key).unwrap().fill(0.0);
@@ -930,4 +936,54 @@ fn test_two_stage_dense_to_moe_and_python_specialist_transpose_parity() {
         assert!((rs_core["core_blocks.0.moe.alpha"][2 * 4 + 2] - 1.1).abs() < 1e-6);
     }
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_engine_reload_weights_and_mode_switch_normuon_clean_reset() {
+    // End-to-end BurnComputeEngine falsifier for Astra idea_005 & idea_008:
+    // 1. Run 2 NorMuon steps -> reload_weights -> run 1 step MUST match a fresh NorMuon engine bit-for-bit!
+    // 2. Switching optimizer mode AdamW -> NorMuon -> AdamW cleanly reallocates/frees `v` without panicking.
+    let spec = ModelSpec::tiny_v1_7_oracle();
+    let (batch, seq_len) = (2, 16);
+    let tokens = make_tokens(spec.vocab_size, batch, seq_len);
+    let (init_core, init_engram) = init_deterministic(&spec, 980);
+
+    let mut eng_fresh = build_cpu_engine(&spec, init_core.clone(), init_engram.clone(), batch, seq_len);
+    eng_fresh.set_optimizer_mode(cg_engine::HostOptimMode::NorMuon, Some(0.02), Some(0.01));
+    eng_fresh.forward_backward_microbatch(&tokens, batch, seq_len).unwrap();
+    eng_fresh.optimizer_step(1.0).unwrap();
+    let w_fresh = eng_fresh.export_master_weights();
+
+    let mut eng_reloaded = build_cpu_engine(&spec, init_core.clone(), init_engram, batch, seq_len);
+    // Start in AdamW, step once, switch to NorMuon (frees `v` on GPU / resets state), step twice,
+    // switch back to AdamW (reallocates `v`), switch back to NorMuon, reload_weights, then step once!
+    eng_reloaded.forward_backward_microbatch(&tokens, batch, seq_len).unwrap();
+    eng_reloaded.optimizer_step(1.0).unwrap();
+    eng_reloaded.set_optimizer_mode(cg_engine::HostOptimMode::NorMuon, Some(0.02), Some(0.01));
+    for _ in 0..2 {
+        eng_reloaded.forward_backward_microbatch(&tokens, batch, seq_len).unwrap();
+        eng_reloaded.optimizer_step(1.0).unwrap();
+    }
+    eng_reloaded.set_optimizer_mode(cg_engine::HostOptimMode::AdamW, None, None);
+    eng_reloaded.forward_backward_microbatch(&tokens, batch, seq_len).unwrap();
+    eng_reloaded.optimizer_step(1.0).unwrap();
+    eng_reloaded.set_optimizer_mode(cg_engine::HostOptimMode::NorMuon, Some(0.02), Some(0.01));
+
+    eng_reloaded.reload_weights(&init_core).unwrap();
+    eng_reloaded.forward_backward_microbatch(&tokens, batch, seq_len).unwrap();
+    eng_reloaded.optimizer_step(1.0).unwrap();
+    let w_reloaded = eng_reloaded.export_master_weights();
+
+    for (name, vf) in &w_fresh {
+        let vr = &w_reloaded[name];
+        let max_diff = vf
+            .iter()
+            .zip(vr.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff < 1e-6,
+            "reload_weights leaked optimizer state on '{name}': max_diff={max_diff:.3e}"
+        );
+    }
 }

@@ -20,7 +20,7 @@ use burn_fusion::{
     stream::StreamId,
 };
 use burn_ir::{CustomOpIr, OperationIr, TensorIr};
-use cg_engine::{HostAdamW, HostAdamWConfig, HostOptimMode};
+use cg_engine::{HostAdamW, HostAdamWConfig, HostOptimMode, NS5_MIN_NORM_SQ};
 use cubecl::prelude::*;
 use half::bf16;
 use std::collections::BTreeMap;
@@ -2266,8 +2266,8 @@ pub fn gpu_zeropower_ns5_f32(upd_2d: BurnTensor<2>, steps: usize, eps: f32) -> B
         return upd_2d;
     }
     let norm_sq = upd_2d.clone().powf_scalar(2.0).sum(); // [1]
-    // Zero/tiny-norm guard (Astra #004 Sec 3): prevents quintic 485x gain from turning <1e-12 noise into a finite step!
-    let is_nz = norm_sq.clone().greater_elem(1e-24_f32).float(); // [1]
+    // Shared zero/tiny-norm guard (Astra `idea_008`: identical `NS5_MIN_NORM_SQ = 1e-24` on Host & GPU!)
+    let is_nz = norm_sq.clone().greater_elem(NS5_MIN_NORM_SQ as f32).float(); // [1]
     let inv_norm = is_nz.div(norm_sq.sqrt().add_scalar(eps)); // [1]
     let mut x = upd_2d.mul(inv_norm.unsqueeze::<2>());
 
@@ -2324,9 +2324,12 @@ impl GpuAdamW {
     }
 
     pub fn reset_all_states(&mut self, device: &burn::tensor::Device) {
-        for slot in self.slots.values_mut() {
+        for (name, slot) in self.slots.iter_mut() {
+            let skip_v = self.mode == GpuAdamWMode::Fp32
+                && self.config.mode != HostOptimMode::AdamW
+                && HostAdamW::is_muon_eligible(name, slot.shape_2d);
             let (m, v, mv_packed, mv_scales) =
-                Self::alloc_zero_moments(self.mode, slot.numel, device);
+                Self::alloc_zero_moments_for_slot(self.mode, slot.numel, skip_v, device);
             slot.m = m;
             slot.v = v;
             slot.row_v = None;
@@ -2335,6 +2338,32 @@ impl GpuAdamW {
             slot.step_count = 0;
         }
         self.step_count = 0;
+    }
+
+    pub fn alloc_zero_moments_for_slot(
+        mode: GpuAdamWMode,
+        numel: usize,
+        skip_v: bool,
+        device: &burn::tensor::Device,
+    ) -> (
+        Option<BurnTensor<1>>,
+        Option<BurnTensor<1>>,
+        Option<BurnTensor<1, Int>>,
+        Option<BurnTensor<1>>,
+    ) {
+        match mode {
+            GpuAdamWMode::Fp32 => (
+                Some(BurnTensor::<1>::zeros([numel], device)),
+                if skip_v {
+                    None
+                } else {
+                    Some(BurnTensor::<1>::zeros([numel], device))
+                },
+                None,
+                None,
+            ),
+            _ => Self::alloc_zero_moments(mode, numel, device),
+        }
     }
 
     pub fn mode(&self) -> GpuAdamWMode {
@@ -2387,7 +2416,11 @@ impl GpuAdamW {
         let numel = master.dims()[0];
         let weight_decay = HostAdamW::should_decay(&name);
         let valid_shape = shape_2d.filter(|&(r, c)| r.saturating_mul(c) == numel);
-        let (m, v, mv_packed, mv_scales) = Self::alloc_zero_moments(self.mode, numel, device);
+        let skip_v = self.mode == GpuAdamWMode::Fp32
+            && self.config.mode != HostOptimMode::AdamW
+            && HostAdamW::is_muon_eligible(&name, valid_shape);
+        let (m, v, mv_packed, mv_scales) =
+            Self::alloc_zero_moments_for_slot(self.mode, numel, skip_v, device);
         self.slots.insert(
             name,
             GpuParamSlot {
@@ -3292,11 +3325,13 @@ mod tests {
                 init_map.insert((*name).to_owned(), init);
             }
 
-            // Run 2 steps (skipping expert 1 on BOTH steps to verify inactive skip!)
-            for step_i in 1..=2usize {
+            // Run 3 steps: step 1 BOTH experts active, step 2 expert 1 INACTIVE, step 3 expert 1 REACTIVATES!
+            let mut e1_after_s1_host = Vec::new();
+            let mut e1_after_s1_gpu = Vec::new();
+            for step_i in 1..=3usize {
                 let mut gpu_grads = BTreeMap::new();
                 for (name, _, g_base) in &cases {
-                    if *name == "core_blocks.0.moe.experts.1.gate_proj.weight" {
+                    if *name == "core_blocks.0.moe.experts.1.gate_proj.weight" && step_i == 2 {
                         continue;
                     }
                     let g: Vec<f32> = g_base
@@ -3311,17 +3346,22 @@ mod tests {
                 let (g_norm, nf) = gpu.grad_norm_and_finite(&gpu_grads, 1.0);
                 assert!(!nf);
                 gpu.step(&mut gpu_grads, &mut gpu_params, 1.0, g_norm, None);
+                if step_i == 1 {
+                    e1_after_s1_host = host.slots["core_blocks.0.moe.experts.1.gate_proj.weight"].master.clone();
+                    e1_after_s1_gpu = gpu.export_master_weights(&gpu_params)["core_blocks.0.moe.experts.1.gate_proj.weight"].clone();
+                } else if step_i == 2 {
+                    // Inactive expert 1 MUST stay bitwise identical during step 2!
+                    assert_eq!(host.slots["core_blocks.0.moe.experts.1.gate_proj.weight"].master, e1_after_s1_host);
+                    assert_eq!(gpu.export_master_weights(&gpu_params)["core_blocks.0.moe.experts.1.gate_proj.weight"], e1_after_s1_gpu);
+                }
             }
 
+            // Verify lazy v allocation: Muon-eligible slots must NOT hold unused FP32 Adam v!
+            assert!(gpu.slots["core_blocks.0.q_proj.weight"].v.is_none());
+            assert!(gpu.slots["engram.proj.weight"].v.is_some());
             assert_eq!(gpu.ns_calls(), host.ns_calls());
             assert!(gpu.ns_calls() > 0);
             let g_exp = gpu.export_master_weights(&gpu_params);
-
-            // Inactive expert 1 MUST stay bitwise identical!
-            assert_eq!(
-                g_exp["core_blocks.0.moe.experts.1.gate_proj.weight"],
-                init_map["core_blocks.0.moe.experts.1.gate_proj.weight"]
-            );
 
             for (name, _, _) in &cases {
                 let hw = &host.slots[*name].master;

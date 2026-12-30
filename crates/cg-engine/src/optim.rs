@@ -82,6 +82,11 @@ impl Default for HostAdamWConfig {
     }
 }
 
+/// Shared squared-Frobenius-norm floor below which Rust Host & GPU Newton-Schulz-5 return exact zero
+/// (prevents quintic 485x small-signal gain from amplifying sub-1e-12 noise into a finite update;
+/// Post-Astra `idea_008` — note Python `crowd_moe/muon.py` uses `eps=1e-7` without a hard cutoff).
+pub const NS5_MIN_NORM_SQ: f64 = 1e-24;
+
 /// Computes approximate polar factor `U V^T` of a row-major `[rows, cols]` matrix `g` via quintic
 /// Newton-Schulz iterations (`a=3.4445, b=-4.7750, c=2.0315`), matching `crowd_moe/muon.py`!
 /// Always transposes internally when `rows > cols` so `NS5(G^T) == NS5(G)^T` (transpose equivariance)
@@ -98,7 +103,7 @@ pub fn zeropower_via_newtonschulz5_f32(
         return Vec::new();
     }
     let norm_sq: f64 = g.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
-    if !norm_sq.is_finite() || norm_sq <= 1e-30 {
+    if !norm_sq.is_finite() || norm_sq <= NS5_MIN_NORM_SQ {
         return vec![0.0_f32; g.len()];
     }
     let inv_norm = (1.0 / (norm_sq.sqrt() + f64::from(eps))) as f32;
@@ -1008,9 +1013,13 @@ mod tests {
             t
         };
 
-        // 1. Zero matrix -> exact zero output (no NaN/Inf!)
+        // 1. Zero & sub-threshold (`<= 1e-12` norm) -> exact zero; above threshold (`2e-12` norm) -> nonzero finite!
         let z = zeropower_via_newtonschulz5_f32(&vec![0.0_f32; 24], 4, 6, 5, 1e-7);
         assert!(z.iter().all(|&x| x == 0.0));
+        let sub_thresh = zeropower_via_newtonschulz5_f32(&[0.5e-12_f32, 0.0, 0.0, 0.0], 2, 2, 5, 1e-7);
+        assert!(sub_thresh.iter().all(|&x| x == 0.0), "Sub-threshold 0.5e-12 must zero cleanly!");
+        let above_thresh = zeropower_via_newtonschulz5_f32(&[2.0e-12_f32, 0.0, 0.0, 0.0], 2, 2, 5, 1e-7);
+        assert!(above_thresh[0].is_finite() && above_thresh[0] > 0.0, "Above-threshold 2e-12 must stay nonzero!");
 
         // 2. Rectangular (4x10 & 10x4) + Nonsymmetric Square (8x8) transpose equivariance!
         for (rows, cols, seed) in [(4usize, 10usize, 11u64), (10, 4, 22), (8, 8, 33)] {
