@@ -382,6 +382,17 @@ pub fn decode_hf_safetensors_bytes(
     let mut entries: Vec<(String, TensorHeaderEntry)> = Vec::new();
     for (k, v) in root {
         if k == "__metadata__" {
+            // Validate declared distributed spec identity when present (Astra `idea_013`);
+            // external/generic HF checkpoints without `crowdgpt_v2_spec_sha256` remain supported.
+            if let Some(declared_sha) = v.get("crowdgpt_v2_spec_sha256").and_then(|s| s.as_str()) {
+                let expected_sha = spec.spec_sha256();
+                if declared_sha != expected_sha {
+                    bail!(
+                        "checkpoint spec_sha256 mismatch: file declares '{declared_sha}', expected '{expected_sha}' for model '{}'",
+                        spec.name
+                    );
+                }
+            }
             continue;
         }
         let clean = k.strip_prefix("model.").unwrap_or(&k).to_owned();

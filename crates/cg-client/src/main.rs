@@ -242,11 +242,18 @@ fn resolve_device_choice(device: BackendChoice, device_index: Option<usize>) -> 
 fn preset_spec(name: &str) -> Result<ModelSpec> {
     match name.to_ascii_lowercase().as_str() {
         "v17" => Ok(ModelSpec::crowd_v1_7()),
+        "v18-gated" => Ok(ModelSpec::crowd_v1_8_gated()),
+        "v18-258" => Ok(ModelSpec::crowd_v1_8_258(false)),
+        "v18-gated-258" => Ok(ModelSpec::crowd_v1_8_258(true)),
+        "v18-win512" => Ok(ModelSpec::crowd_v1_8_win512(false)),
+        "v18-gated-win512" => Ok(ModelSpec::crowd_v1_8_win512(true)),
         "tiny" => Ok(ModelSpec::tiny_v1_7_oracle()),
         "tiny-moe-delta" => Ok(ModelSpec::tiny_v2_moe_oracle(MoeMode::FrozenAnchorDelta)),
+        "tiny-moe-option-a" => Ok(ModelSpec::tiny_v2_option_a_oracle()),
         "tiny-moe-sparse" => Ok(ModelSpec::tiny_v2_moe_oracle(MoeMode::TopKSparse)),
         "moe100m" => Ok(ModelSpec::moe_100m_smoke()),
         "2b" => Ok(ModelSpec::dense_2b_v2_candidate()),
+        "moe4b-option-a" => Ok(ModelSpec::moe_4b_a1b_option_a()),
         other => bail!("unknown preset '{other}'"),
     }
 }

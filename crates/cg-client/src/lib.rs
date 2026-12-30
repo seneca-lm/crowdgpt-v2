@@ -57,11 +57,13 @@ pub struct VolunteerWorker {
     pub engine: BurnComputeEngine,
     pub calibrated_tok_s: f64,
     pub sparse_keep_ratio: Option<f32>,
+    pub cached_spec_hash: Option<String>,
     pub cached_step: Option<u64>,
     pub cached_weights: Option<BTreeMap<String, Vec<f32>>>,
     pub control: Option<Arc<ClientControl>>,
     pub pause_cfg: ActivityPauseConfig,
     pub round_counter: usize,
+    pub train_microbatches_executed: u64,
 }
 
 impl VolunteerWorker {
@@ -97,6 +99,7 @@ impl VolunteerWorker {
             engine,
             calibrated_tok_s: calibrated_tok_s.max(1.0),
             sparse_keep_ratio: None,
+            cached_spec_hash: None,
             cached_step: None,
             cached_weights: None,
             control: None,
@@ -105,6 +108,7 @@ impl VolunteerWorker {
                 ..Default::default()
             },
             round_counter: 0,
+            train_microbatches_executed: 0,
         })
     }
 
@@ -214,10 +218,16 @@ impl VolunteerWorker {
     /// Requests a lease from `cg-coord` (separated so multi-worker E2E tests can simulate
     /// concurrent leases / controlled staleness lag cleanly).
     pub async fn request_lease(&self) -> Result<LeaseResponse> {
+        let engine_spec_hash = self.engine.spec.spec_sha256();
+        let advertised_cached_step = if self.cached_spec_hash.as_deref() == Some(engine_spec_hash.as_str()) {
+            self.cached_step
+        } else {
+            None
+        };
         let req = LeaseRequest {
             volunteer_id: self.volunteer_id.clone(),
             hardware: self.hardware_profile(),
-            cached_step: self.cached_step,
+            cached_step: advertised_cached_step,
         };
         let resp = self
             .http
@@ -244,7 +254,28 @@ impl VolunteerWorker {
     ) -> Result<ClientRoundReport> {
         let t_round = Instant::now();
         let ticket = &lease.signed_ticket.ticket;
-        let spec_hash = lease.model_spec.spec_sha256();
+        let lease_spec_hash = lease.model_spec.spec_sha256();
+        let engine_spec_hash = self.engine.spec.spec_sha256();
+
+        // Astra `idea_013` invariant: bind signed ticket, parsed lease spec, AND actual worker engine
+        // spec BEFORE touching cache, downloading objects, or running any training microbatch!
+        if ticket.model_spec_sha256 != lease_spec_hash {
+            bail!(
+                "incompatible lease: signed ticket model_spec_sha256 ({}) != lease.model_spec ({})",
+                ticket.model_spec_sha256,
+                lease_spec_hash
+            );
+        }
+        if engine_spec_hash != lease_spec_hash {
+            bail!(
+                "incompatible model spec: worker engine '{}' ({}) != leased model '{}' ({}); refusing to train",
+                self.engine.spec.name,
+                engine_spec_hash,
+                lease.model_spec.name,
+                lease_spec_hash
+            );
+        }
+        let spec_hash = engine_spec_hash;
         self.round_counter += 1;
 
         if let Some(ctrl) = &self.control {
@@ -258,12 +289,15 @@ impl VolunteerWorker {
             ));
         }
 
-        // 1. Sync weights to `ticket.base_step` (full checkpoint OR incremental CGPT2 Diff chain!)
+        // 1. Sync weights to `(spec_hash, ticket.base_step)` (full checkpoint OR incremental Diff chain!)
         let mut used_diff = false;
         let mut downloaded_bytes = 0usize;
         if lease.weight_downloads.is_empty() {
-            if self.cached_step != Some(ticket.base_step) || self.cached_weights.is_none() {
-                bail!("coordinator returned empty weight_downloads but local cache does not match base_step");
+            if self.cached_spec_hash.as_deref() != Some(spec_hash.as_str())
+                || self.cached_step != Some(ticket.base_step)
+                || self.cached_weights.is_none()
+            {
+                bail!("coordinator returned empty weight_downloads but local cache does not match (spec_hash, base_step)");
             }
             used_diff = true;
         } else {
@@ -272,6 +306,13 @@ impl VolunteerWorker {
                 downloaded_bytes += bytes.len();
                 if dl.is_diff {
                     used_diff = true;
+                    if self.cached_spec_hash.as_deref() != Some(spec_hash.as_str()) {
+                        bail!(
+                            "cannot apply diff: cached spec {:?} != lease spec {}",
+                            self.cached_spec_hash,
+                            spec_hash
+                        );
+                    }
                     let from_step = dl.from_step.context("diff download missing from_step")?;
                     let w_map = self
                         .cached_weights
@@ -280,11 +321,23 @@ impl VolunteerWorker {
                     let new_step = apply_checkpoint_diff(w_map, &bytes, from_step, &spec_hash)?;
                     self.cached_step = Some(new_step);
                 } else {
-                    let w_map = decode_hf_safetensors_bytes(&bytes, &lease.model_spec)?;
+                    let w_map = decode_hf_safetensors_bytes(&bytes, &self.engine.spec)?;
                     self.cached_weights = Some(w_map);
+                    self.cached_spec_hash = Some(spec_hash.clone());
                     self.cached_step = Some(dl.to_step);
                 }
             }
+        }
+        if self.cached_spec_hash.as_deref() != Some(spec_hash.as_str())
+            || self.cached_step != Some(ticket.base_step)
+        {
+            bail!(
+                "weight sync ended at ({:?}, {:?}), expected ({}, {})",
+                self.cached_spec_hash,
+                self.cached_step,
+                spec_hash,
+                ticket.base_step
+            );
         }
 
         let start_weights = self
@@ -324,6 +377,7 @@ impl VolunteerWorker {
                 let batch_toks = shard.sample_microbatch(offset, mb, sl);
                 offset = offset.wrapping_add(tokens_per_micro as u64);
                 let rep = self.engine.forward_backward_microbatch(&batch_toks, mb, sl)?;
+                self.train_microbatches_executed += 1;
                 loss_sum += f64::from(rep.total_loss);
                 step_loss_sum += f64::from(rep.total_loss);
                 loss_cnt += 1;
@@ -499,5 +553,245 @@ fn apply_attack_mutation(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod spec_identity_tests {
+    use super::*;
+    use axum::{Json, Router, body::Bytes, extract::State, routing::{get, post, put}};
+    use cg_model_burn::{SaveDType, encode_hf_safetensors_bytes, weights::init_deterministic};
+    use cg_proto::{JobTicket, PresignedDownload, TicketSigner, unix_now_secs};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone)]
+    struct MockCoord {
+        ckpt_bytes: Arc<Vec<u8>>,
+        shard_bytes: Arc<Vec<u8>>,
+        download_hits: Arc<AtomicUsize>,
+        upload_hits: Arc<AtomicUsize>,
+        submit_hits: Arc<AtomicUsize>,
+    }
+
+    async fn serve_ckpt(State(st): State<MockCoord>) -> Vec<u8> {
+        st.download_hits.fetch_add(1, Ordering::SeqCst);
+        (*st.ckpt_bytes).clone()
+    }
+    async fn serve_shard(State(st): State<MockCoord>) -> Vec<u8> {
+        st.download_hits.fetch_add(1, Ordering::SeqCst);
+        (*st.shard_bytes).clone()
+    }
+    async fn recv_put(State(st): State<MockCoord>, _body: Bytes) -> &'static str {
+        st.upload_hits.fetch_add(1, Ordering::SeqCst);
+        "ok"
+    }
+    async fn recv_submit(
+        State(st): State<MockCoord>,
+        Json(_req): Json<SubmitDeltaRequest>,
+    ) -> Json<SubmitDeltaResponse> {
+        st.submit_hits.fetch_add(1, Ordering::SeqCst);
+        Json(SubmitDeltaResponse {
+            submission_id: "sub-test-0001".into(),
+            accepted_for_verification: true,
+            current_global_step: 1,
+        })
+    }
+
+    fn make_lease(
+        signer: &TicketSigner,
+        base_url: &str,
+        ticket_spec: &ModelSpec,
+        lease_spec: &ModelSpec,
+        include_download: bool,
+    ) -> LeaseResponse {
+        let now = unix_now_secs();
+        let ticket = JobTicket {
+            ticket_id: "tkt-spec-id-0001".into(),
+            volunteer_id: "vol-test".into(),
+            base_step: 0,
+            model_spec_sha256: ticket_spec.spec_sha256(),
+            shard_key: "shards/train.cgs1".into(),
+            shard_offset_tokens: 0,
+            local_steps: 1,
+            tokens_per_step: 16,
+            micro_batch: 1,
+            seq_len: 16,
+            seed: 7,
+            upload_key: "deltas/0001.cgpt2".into(),
+            issued_at_unix: now,
+            expires_at_unix: now + 600,
+        };
+        let signed_ticket = signer.sign(ticket).expect("sign ticket");
+        let weight_downloads = if include_download {
+            vec![PresignedDownload {
+                key: "checkpoints/step_0/model.safetensors".into(),
+                url: format!("{base_url}/ckpt"),
+                sha256: None,
+                is_diff: false,
+                from_step: None,
+                to_step: 0,
+            }]
+        } else {
+            vec![]
+        };
+        LeaseResponse {
+            signed_ticket,
+            model_spec: lease_spec.clone(),
+            weight_downloads,
+            shard_download_url: format!("{base_url}/shard"),
+            delta_upload_url: format!("{base_url}/upload"),
+            coord_public_key_hex: signer.public_key_hex(),
+        }
+    }
+
+    /// Astra `idea_013` complete falsifier:
+    /// Tiny oracle, SAME name, SAME deterministic weights, SAME step=0, 2 loops, T=16.
+    /// Compares global (`None`) vs `[4, 0]` and `[4, 0]` vs `[0, 4]`:
+    /// 1. Mismatched engine/lease fails BEFORE first microbatch (cold load AND same-step cache hit),
+    ///    with ZERO downloads, ZERO training calls, and ZERO submissions!
+    /// 2. Mutated lease body with unchanged signed ticket fails with ZERO training/submissions!
+    /// 3. Distributed checkpoint decode rejects `[4, 0]` bytes against `[0, 4]` spec!
+    /// 4. Matched `[4, 0]` and `[0, 4]` pairs BOTH succeed and yield distinct train losses!
+    #[tokio::test]
+    async fn worker_spec_identity_blocks_window_policy_mismatch_and_diverges_on_matched_pairs() {
+        let spec_global = ModelSpec::tiny_v1_7_oracle();
+        let mut spec_4_0 = spec_global.clone();
+        spec_4_0.core_gqa_window_by_loop = Some(vec![4, 0]);
+        let mut spec_0_4 = spec_global.clone();
+        spec_0_4.core_gqa_window_by_loop = Some(vec![0, 4]);
+        // Same model name, identical tensor shapes, DISTINCT spec_sha256!
+        assert_eq!(spec_global.name, spec_4_0.name);
+        assert_eq!(spec_4_0.name, spec_0_4.name);
+        assert_ne!(spec_global.spec_sha256(), spec_4_0.spec_sha256());
+        assert_ne!(spec_4_0.spec_sha256(), spec_0_4.spec_sha256());
+
+        let (mut weights, engram) = init_deterministic(&spec_global, 123);
+        if let Some(eg) = engram {
+            weights.insert("engram.table.weight".into(), eg);
+        }
+        let ckpt_4_0 = encode_hf_safetensors_bytes(&spec_4_0, &weights, SaveDType::F32, true).unwrap();
+        let ckpt_0_4 = encode_hf_safetensors_bytes(&spec_0_4, &weights, SaveDType::F32, true).unwrap();
+
+        // Check #3: checkpoint boundary validates declared crowdgpt_v2_spec_sha256!
+        assert!(decode_hf_safetensors_bytes(&ckpt_4_0, &spec_0_4).is_err());
+        assert!(decode_hf_safetensors_bytes(&ckpt_4_0, &spec_global).is_err());
+        assert!(decode_hf_safetensors_bytes(&ckpt_4_0, &spec_4_0).is_ok());
+
+        let shard = TokenShard::synthetic_structured(spec_global.vocab_size as u32, 256, 77, "idea013-test").unwrap();
+        let shard_bytes = Arc::new(shard.encode_bytes().unwrap());
+        let signer = TicketSigner::generate();
+
+        let spawn_mock = |ckpt: Vec<u8>| {
+            let st = MockCoord {
+                ckpt_bytes: Arc::new(ckpt),
+                shard_bytes: shard_bytes.clone(),
+                download_hits: Arc::new(AtomicUsize::new(0)),
+                upload_hits: Arc::new(AtomicUsize::new(0)),
+                submit_hits: Arc::new(AtomicUsize::new(0)),
+            };
+            let st_c = st.clone();
+            async move {
+                let app = Router::new()
+                    .route("/ckpt", get(serve_ckpt))
+                    .route("/shard", get(serve_shard))
+                    .route("/upload", put(recv_put))
+                    .route("/v2/submit", post(recv_submit))
+                    .with_state(st_c);
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let handle = tokio::spawn(async move {
+                    let _ = axum::serve(listener, app).await;
+                });
+                (format!("http://{addr}"), st, handle)
+            }
+        };
+
+        let (url_4_0, st_4_0, h1) = spawn_mock(ckpt_4_0).await;
+        let (url_0_4, st_0_4, h2) = spawn_mock(ckpt_0_4).await;
+
+        // Check #1a & #1b: global worker vs [4,0] lease (cold load AND same-step cache hit) + [4,0] vs [0,4]!
+        let mut w_global = VolunteerWorker::new(
+            "vol-global",
+            &url_4_0,
+            spec_global.clone(),
+            BackendChoice::Cpu,
+            PrecisionMode::F32,
+            2 * 1024 * 1024 * 1024,
+            1,
+            16,
+            100.0,
+            true,
+        )
+        .unwrap();
+        // Cold load mismatch
+        let lease_cold = make_lease(&signer, &url_4_0, &spec_4_0, &spec_4_0, true);
+        assert!(w_global.execute_lease(lease_cold, None).await.is_err());
+        // Pre-populate same-step cache with global spec -> same-step cache hit mismatch MUST still fail!
+        w_global.cached_step = Some(0);
+        w_global.cached_spec_hash = Some(spec_global.spec_sha256());
+        w_global.cached_weights = Some(weights.clone());
+        let lease_cached = make_lease(&signer, &url_4_0, &spec_4_0, &spec_4_0, false);
+        assert!(w_global.execute_lease(lease_cached, None).await.is_err());
+        // Check #2: mutate lease body alone with unchanged ticket!
+        let lease_tampered = make_lease(&signer, &url_4_0, &spec_global, &spec_4_0, false);
+        assert!(w_global.execute_lease(lease_tampered, None).await.is_err());
+        assert_eq!(w_global.train_microbatches_executed, 0);
+        assert_eq!(st_4_0.download_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(st_4_0.upload_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(st_4_0.submit_hits.load(Ordering::SeqCst), 0);
+
+        // [4,0] worker vs [0,4] lease MUST also fail with 0 downloads/train/submissions!
+        let mut w_4_0 = VolunteerWorker::new(
+            "vol-4-0",
+            &url_4_0,
+            spec_4_0.clone(),
+            BackendChoice::Cpu,
+            PrecisionMode::F32,
+            2 * 1024 * 1024 * 1024,
+            1,
+            16,
+            100.0,
+            true,
+        )
+        .unwrap();
+        let lease_wrong_win = make_lease(&signer, &url_0_4, &spec_0_4, &spec_0_4, true);
+        assert!(w_4_0.execute_lease(lease_wrong_win, None).await.is_err());
+        assert_eq!(w_4_0.train_microbatches_executed, 0);
+        assert_eq!(st_0_4.download_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(st_0_4.submit_hits.load(Ordering::SeqCst), 0);
+
+        // Check #4: matched [4,0] and [0,4] BOTH succeed and yield distinct activations/losses!
+        let lease_ok_4_0 = make_lease(&signer, &url_4_0, &spec_4_0, &spec_4_0, true);
+        let rep_4_0 = w_4_0.execute_lease(lease_ok_4_0, None).await.unwrap();
+        assert_eq!(w_4_0.train_microbatches_executed, 1);
+        assert_eq!(st_4_0.submit_hits.load(Ordering::SeqCst), 1);
+
+        let mut w_0_4 = VolunteerWorker::new(
+            "vol-0-4",
+            &url_0_4,
+            spec_0_4.clone(),
+            BackendChoice::Cpu,
+            PrecisionMode::F32,
+            2 * 1024 * 1024 * 1024,
+            1,
+            16,
+            100.0,
+            true,
+        )
+        .unwrap();
+        let lease_ok_0_4 = make_lease(&signer, &url_0_4, &spec_0_4, &spec_0_4, true);
+        let rep_0_4 = w_0_4.execute_lease(lease_ok_0_4, None).await.unwrap();
+        assert_eq!(w_0_4.train_microbatches_executed, 1);
+        assert_eq!(st_0_4.submit_hits.load(Ordering::SeqCst), 1);
+
+        assert!(
+            (rep_4_0.mean_train_loss - rep_0_4.mean_train_loss).abs() > 1e-5,
+            "Matched [4,0] vs [0,4] policies should produce distinct losses on T=16: {} vs {}",
+            rep_4_0.mean_train_loss,
+            rep_0_4.mean_train_loss
+        );
+
+        h1.abort();
+        h2.abort();
     }
 }
