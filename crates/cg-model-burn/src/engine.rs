@@ -1156,7 +1156,7 @@ impl BurnComputeEngine {
                 slot.mv_scales = None;
                 slot.step_count = 0;
                 let skip_v = g_opt.mode == GpuAdamWMode::Fp32
-                    && g_opt.config.mode != HostOptimMode::AdamW
+                    && g_opt.config.mode != cg_engine::HostOptimMode::AdamW
                     && HostAdamW::is_muon_eligible(name, slot.shape_2d);
                 let (m, v, mv_packed, mv_scales) =
                     GpuAdamW::alloc_zero_moments_for_slot(g_opt.mode, slot.numel, skip_v, &self.device);
