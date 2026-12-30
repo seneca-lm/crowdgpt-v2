@@ -33,8 +33,9 @@ use cg_data::TokenShard;
 use cg_engine::{BackendChoice, PrecisionMode};
 use cg_model_burn::{SaveDType, encode_hf_safetensors_bytes, weights::init_deterministic};
 use cg_proto::{
-    ClusterStatusResponse, ModelSpec, PROFILE_ADAMW_V1, PROFILE_NORMUON_NS5_FRESH_V1,
-    TicketSigner, VerificationLayer, WallClockSchedulerConfig, resolve_inner_optim_profile,
+    ClusterStatusResponse, CommitVerdictRequest, ModelSpec, PROFILE_ADAMW_V1,
+    PROFILE_NORMUON_NS5_FRESH_V1, TicketSigner, VerificationLayer, WallClockSchedulerConfig,
+    resolve_inner_optim_profile,
 };
 use cg_storage::{DataPlaneStore, LocalObjectStore};
 use cg_verify::{VerifyConfig, should_spot_audit};
@@ -969,8 +970,24 @@ async fn real_three_process_os_integration_coord_agg_client_v18_normuon_and_mism
 
 #[tokio::test]
 async fn astra012_partial_overlap_commit_conflict_and_altered_hparam_profile_fail_closed() {
-    let mut c = TestCluster::launch("astra012_guard", Some("normuon_ns5_fresh_v1".into()), 8, 4).await;
-    c.agg.verify_cfg.force_spot_audit = true;
+    let sched = WallClockSchedulerConfig {
+        target_job_secs: 5.0,
+        tokens_per_step: 64,
+        h_min: 2,
+        h_max: 2,
+        staleness_half_life: 3.0,
+        max_lag: 4,
+        ref_tokens: 128,
+    };
+    let mut c = setup_cluster(
+        "astra012_guard",
+        ModelSpec::tiny_v2_option_a_oracle(),
+        sched,
+        8,
+        Some("normuon_ns5_fresh_v1"),
+        true,
+    )
+    .await;
 
     // 1. Altered `muon_lr` must drop `active_optim_profile_id()` to `"custom_unregistered"` (fail-closed!)
     assert_eq!(c.agg.engine.active_optim_profile_id(), "normuon_ns5_fresh_v1");
@@ -986,14 +1003,44 @@ async fn astra012_partial_overlap_commit_conflict_and_altered_hparam_profile_fai
 
     // 2. Partial-overlap `[already_rejected, pending]` commit batch MUST return 409 CONFLICT
     //    with ZERO mutations to `global_step`, `total_tokens_trained`, or the still-pending row!
-    let mut w1 = c.make_worker("vol-1", true);
-    let mut w2 = c.make_worker("vol-2", true);
+    let mut w1 = VolunteerWorker::new(
+        "vol-1",
+        &c.coord_url,
+        c.spec.clone(),
+        BackendChoice::Cpu,
+        PrecisionMode::F32,
+        4 * 1024 * 1024 * 1024,
+        1,
+        32,
+        1000.0,
+        false,
+    )
+    .unwrap();
+    w1.engine
+        .apply_inner_optim_profile(&PROFILE_NORMUON_NS5_FRESH_V1)
+        .unwrap();
+    let mut w2 = VolunteerWorker::new(
+        "vol-2",
+        &c.coord_url,
+        c.spec.clone(),
+        BackendChoice::Cpu,
+        PrecisionMode::F32,
+        4 * 1024 * 1024 * 1024,
+        1,
+        32,
+        1000.0,
+        false,
+    )
+    .unwrap();
+    w2.engine
+        .apply_inner_optim_profile(&PROFILE_NORMUON_NS5_FRESH_V1)
+        .unwrap();
     let r1 = w1.run_one_round(None).await.unwrap();
     let r2 = w2.run_one_round(None).await.unwrap();
 
-    // Mark r1 as already rejected via SQLite
+    let db_path = c.workdir.join("coord.db");
     {
-        let conn = rusqlite::Connection::open(&c.db_path).unwrap();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute(
             "UPDATE submissions SET status = 'rejected' WHERE submission_id = ?1",
             rusqlite::params![r1.submission_id],
@@ -1006,7 +1053,7 @@ async fn astra012_partial_overlap_commit_conflict_and_altered_hparam_profile_fai
         volunteer_id: vid.to_owned(),
         accepted: true,
         severe_attack: false,
-        stage: cg_proto::VerificationLayer::Accepted,
+        stage: VerificationLayer::Accepted,
         reason: "synthetic mixed batch".into(),
         lag: 0,
         effective_weight: 1.0,
@@ -1034,7 +1081,7 @@ async fn astra012_partial_overlap_commit_conflict_and_altered_hparam_profile_fai
     };
     let resp = reqwest::Client::new()
         .post(format!("{}/v2/internal/commit", c.coord_url))
-        .header("x-internal-token", "sprint2-secret")
+        .header("x-internal-token", "s2-secret")
         .json(&req)
         .send()
         .await
@@ -1042,11 +1089,18 @@ async fn astra012_partial_overlap_commit_conflict_and_altered_hparam_profile_fai
     assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
 
     // Verify ZERO mutations: step=0, tokens=0, and r2 is STILL 'pending'!
-    let st = c.status().await;
+    let st: ClusterStatusResponse = reqwest::Client::new()
+        .get(format!("{}/v2/status", c.coord_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(st.global_step, 0);
     assert_eq!(st.total_tokens_trained, 0);
     {
-        let conn = rusqlite::Connection::open(&c.db_path).unwrap();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
         let s2: String = conn
             .query_row(
                 "SELECT status FROM submissions WHERE submission_id = ?1",
