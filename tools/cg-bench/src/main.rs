@@ -367,7 +367,7 @@ fn main() -> Result<()> {
                 (diff2.sqrt() / nb, dot / (na * nb), na / nb)
             };
             println!("=== [1/2] Astra idea_012 GPU NS5 Mixed-Precision Falsifier on {} ===", caps.backend);
-            println!("{:20s} | {:>10s} {:>10s} {:>10s} | {:>10s} {:>10s} {:>8s}", "Case", "allBF16_err", "idea12_err", "fp32_err", "idea12_cos", "idea12_nr", "ms_i12");
+            println!("{:20} | {:>11} {:>11} {:>10} | {:>10} {:>10} {:>8}", "Case", "allBF16_err", "idea12_err", "fp32_err", "idea12_cos", "idea12_nr", "ms_i12");
             for (label, rows, cols, g) in cases {
                 let ref_host = zeropower_via_newtonschulz5_f32(&g, rows, cols, 5, 1e-7);
                 let g_gpu = Tensor::<2>::from_data(TensorData::new(g, [rows, cols]), &dev);
@@ -381,7 +381,7 @@ fn main() -> Result<()> {
                 let (e_fp32, _, _) = rel_err_cos_norm(&o_fp32, &ref_host);
                 let (e_bf, _, _) = rel_err_cos_norm(&o_allbf16, &ref_host);
                 let (e_i12, c_i12, nr_i12) = rel_err_cos_norm(&o_i12, &ref_host);
-                println!("{label:20s} | {e_bf:10.5} {e_i12:10.5} {e_fp32:10.5} | {c_i12:10.6} {nr_i12:10.6} {ms_i12:8.2}");
+                println!("{label:20} | {e_bf:11.5} {e_i12:11.5} {e_fp32:10.5} | {c_i12:10.6} {nr_i12:10.6} {ms_i12:8.2}");
                 if e_i12 > 0.05 || c_i12 < 0.999 || (nr_i12 - 1.0).abs() > 0.02 {
                     bail!("Astra idea_012 acceptance gate FAILED on {label}: err={e_i12} cos={c_i12} nr={nr_i12}");
                 }
@@ -450,7 +450,7 @@ fn main() -> Result<()> {
                     let tol_dg = 1e-6 + 5e-6 * abs_dot;
                     max_dg_ratio = max_dg_ratio.max((f64::from(dg_got[p]) - edg).abs() / tol_dg);
                 }
-                println!("{label:22s} | reapply_diff={max_reapply:.2e} max_ds={max_ds:.2e} max_dY={max_do:.2e} max_dA={max_da:.2e} max_dL/tol={max_dg_ratio:.3}");
+                println!("{label:22} | reapply_diff={max_reapply:.2e} max_ds={max_ds:.2e} max_dY={max_do:.2e} max_dA={max_da:.2e} max_dL/tol={max_dg_ratio:.3}");
                 if max_reapply > 0.0 || max_ds > 1e-6 || max_dg_ratio > 1.0 {
                     bail!("Fused gqa_o_gate FAILED Astra #007 gate on {label}");
                 }
