@@ -5221,7 +5221,12 @@ mod tests {
                 }
                 if ref_sq > 1e-12 {
                     let cos = dot / (ref_sq.sqrt() * got_sq.sqrt()).max(1e-18);
-                    let min_cos = if *name == "core_blocks.0.moe.experts.2.up_proj.weight" {
+                    // Both `experts.2.up_proj` (rank-2 16x32) and `q_proj` (exact rank-1 2x2:
+                    // `256*289 == 272*272`) amplify INT8/GPU rounding ~485x through NS5; Astra #011
+                    // specifies `cos >= 0.985` for low-rank stress vs `>= 0.995` for full-rank!
+                    let min_cos = if *name == "core_blocks.0.moe.experts.2.up_proj.weight"
+                        || *name == "core_blocks.0.q_proj.weight"
+                    {
                         0.985
                     } else {
                         0.995
