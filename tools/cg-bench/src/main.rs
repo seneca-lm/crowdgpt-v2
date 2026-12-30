@@ -41,6 +41,11 @@ enum Command {
         #[arg(long, default_value = "bf16")]
         dtype: PrecisionMode,
     },
+    /// Verify Astra `idea_012` mixed-BF16/FP32-dest NS5 precision & `#007` fused v1.8 GQA gate kernels on real GPU.
+    DiagV18 {
+        #[arg(long, default_value = "auto")]
+        device: BackendChoice,
+    },
     /// Verify exact mathematical parity against a PyTorch golden fixture JSON.
     Parity {
         #[arg(long)]
@@ -281,6 +286,176 @@ fn main() -> Result<()> {
                     "capabilities": engine.capabilities(),
                 }))?
             );
+        }
+        Command::DiagV18 { device } => {
+            use cg_engine::zeropower_via_newtonschulz5_f32;
+            use cg_model_burn::burn::tensor::{DType, Tensor, TensorData};
+            use cg_model_burn::kernels::{
+                fused_block_ops::{
+                    fused_gqa_o_gate_apply, fused_gqa_o_gate_bwd, fused_gqa_o_gate_fwd,
+                },
+                gpu_adamw::{
+                    gpu_zeropower_ns5_all_bf16_diag, gpu_zeropower_ns5_f32,
+                    gpu_zeropower_ns5_mixed_f32_dest,
+                },
+                native_blas::native_blas_diag_summary,
+            };
+            let (dev, caps) = cg_model_burn::open_device(device, PrecisionMode::Bf16, Some(28 * 1024 * 1024 * 1024))?;
+            eprintln!("[diag-v18] device={:?} blas={}", caps.backend, native_blas_diag_summary(&caps.backend));
+
+            // 1. Astra `idea_012` EXACT 6-matrix rank-1/low-rank falsifier + production 1536x4352 / 1536x1536!
+            let build_low_rank = |n: usize, r: usize| -> Vec<f32> {
+                let mut g = vec![0.0_f32; n * n];
+                for i in 0..n {
+                    for j in 0..n {
+                        let mut acc = 0.0_f64;
+                        for k in 0..r {
+                            let u = (((73 * i + 19 * k + 31 * i * k + 13) % 101) as f64) - 50.0;
+                            let v = (((13 * j + 31 * k + 17 * j * k + 7) % 103) as f64) - 51.0;
+                            acc += u * v;
+                        }
+                        g[i * n + j] = (acc / 16384.0) as f32;
+                    }
+                }
+                g
+            };
+            let build_prod = |rows: usize, cols: usize, rank: usize| -> Vec<f32> {
+                let mut g = vec![0.0_f32; rows * cols];
+                let mut u = vec![0.0_f32; rows * rank];
+                let mut v = vec![0.0_f32; rank * cols];
+                for (i, x) in u.iter_mut().enumerate() {
+                    *x = (((i * 37 + 11) % 101) as f32 - 50.0) * 0.01;
+                }
+                for (i, x) in v.iter_mut().enumerate() {
+                    *x = (((i * 29 + 7) % 103) as f32 - 51.0) * 0.01;
+                }
+                for i in 0..rows {
+                    for k in 0..rank {
+                        let uik = u[i * rank + k];
+                        for j in 0..cols {
+                            g[i * cols + j] += uik * v[k * cols + j];
+                        }
+                    }
+                }
+                g
+            };
+            let cases: Vec<(&str, usize, usize, Vec<f32>)> = vec![
+                ("2x2_rank1_#004", 2, 2, vec![256.0/1024.0, 272.0/1024.0, 272.0/1024.0, 289.0/1024.0]),
+                ("N16_r1", 16, 16, build_low_rank(16, 1)),
+                ("N32_r4", 32, 32, build_low_rank(32, 4)),
+                ("N32_r16", 32, 32, build_low_rank(32, 16)),
+                ("N32_r32", 32, 32, build_low_rank(32, 32)),
+                ("N64_r27", 64, 64, build_low_rank(64, 27)),
+                ("prod_1536x1536_r32", 1536, 1536, build_prod(1536, 1536, 32)),
+                ("prod_1536x4352_r32", 1536, 4352, build_prod(1536, 4352, 32)),
+            ];
+            let rel_err_cos_norm = |a: &[f32], b: &[f32]| -> (f64, f64, f64) {
+                let mut diff2 = 0.0_f64;
+                let mut na2 = 0.0_f64;
+                let mut nb2 = 0.0_f64;
+                let mut dot = 0.0_f64;
+                for (&x, &y) in a.iter().zip(b.iter()) {
+                    let xf = f64::from(x);
+                    let yf = f64::from(y);
+                    diff2 += (xf - yf) * (xf - yf);
+                    na2 += xf * xf;
+                    nb2 += yf * yf;
+                    dot += xf * yf;
+                }
+                let na = na2.sqrt().max(1e-30);
+                let nb = nb2.sqrt().max(1e-30);
+                (diff2.sqrt() / nb, dot / (na * nb), na / nb)
+            };
+            println!("=== [1/2] Astra idea_012 GPU NS5 Mixed-Precision Falsifier on {} ===", caps.backend);
+            println!("{:20s} | {:>10s} {:>10s} {:>10s} | {:>10s} {:>10s} {:>8s}", "Case", "allBF16_err", "idea12_err", "fp32_err", "idea12_cos", "idea12_nr", "ms_i12");
+            for (label, rows, cols, g) in cases {
+                let ref_host = zeropower_via_newtonschulz5_f32(&g, rows, cols, 5, 1e-7);
+                let g_gpu = Tensor::<2>::from_data(TensorData::new(g, [rows, cols]), &dev);
+                let o_fp32: Vec<f32> = gpu_zeropower_ns5_f32(g_gpu.clone(), 5, 1e-7).into_data().try_to_vec().unwrap();
+                let o_allbf16: Vec<f32> = gpu_zeropower_ns5_all_bf16_diag(g_gpu.clone(), 5, 1e-7).into_data().try_to_vec().unwrap();
+                // Warmup + time idea_012
+                let _ = gpu_zeropower_ns5_mixed_f32_dest(g_gpu.clone(), 5, 1e-7).into_data();
+                let t0 = Instant::now();
+                let o_i12: Vec<f32> = gpu_zeropower_ns5_mixed_f32_dest(g_gpu, 5, 1e-7).into_data().try_to_vec().unwrap();
+                let ms_i12 = t0.elapsed().as_secs_f64() * 1000.0;
+                let (e_fp32, _, _) = rel_err_cos_norm(&o_fp32, &ref_host);
+                let (e_bf, _, _) = rel_err_cos_norm(&o_allbf16, &ref_host);
+                let (e_i12, c_i12, nr_i12) = rel_err_cos_norm(&o_i12, &ref_host);
+                println!("{label:20s} | {e_bf:10.5} {e_i12:10.5} {e_fp32:10.5} | {c_i12:10.6} {nr_i12:10.6} {ms_i12:8.2}");
+                if e_i12 > 0.05 || c_i12 < 0.999 || (nr_i12 - 1.0).abs() > 0.02 {
+                    bail!("Astra idea_012 acceptance gate FAILED on {label}: err={e_i12} cos={c_i12} nr={nr_i12}");
+                }
+            }
+
+            // 2. Astra #007 Sec 3: Real ROCm CubeCL verification of fused `gqa_o_gate_fwd/apply/bwd`!
+            println!("\n=== [2/2] Astra #007 Sec 3 Real-GPU Fused v1.8 GQA Gate Kernel Verification ===");
+            for (label, n, nh, hd, use_bf16) in [
+                ("prod_BF16_4096x16x96", 4096usize, 16usize, 96usize, true),
+                ("prod_FP32_4096x16x96", 4096, 16, 96, false),
+                ("odd_BF16_37x5x160", 37, 5, 160, true),
+                ("odd_FP32_37x5x160", 37, 5, 160, false),
+            ] {
+                let a_raw: Vec<f32> = (0..n * nh * hd).map(|i| (((i * 17 + 3) % 251) as f32 - 125.0) * 0.015).collect();
+                let do_raw: Vec<f32> = (0..n * nh * hd).map(|i| (((i * 23 + 7) % 241) as f32 - 120.0) * 0.015).collect();
+                let g_raw: Vec<f32> = (0..n * nh).map(|i| {
+                    match i % 7 {
+                        0 => 0.0,
+                        1 => 20.0,
+                        2 => -20.0,
+                        _ => (((i * 31) % 199) as f32 - 99.0) * 0.05,
+                    }
+                }).collect();
+                let a_in: Vec<f32> = if use_bf16 { a_raw.iter().map(|&x| half::bf16::from_f32(x).to_f32()).collect() } else { a_raw };
+                let do_in: Vec<f32> = if use_bf16 { do_raw.iter().map(|&x| half::bf16::from_f32(x).to_f32()).collect() } else { do_raw };
+
+                let a_t = Tensor::<2>::from_data(TensorData::new(a_in.clone(), [n, nh * hd]), &dev);
+                let do_t = Tensor::<2>::from_data(TensorData::new(do_in.clone(), [n, nh * hd]), &dev);
+                let g_t = Tensor::<2>::from_data(TensorData::new(g_raw.clone(), [n, nh]), &dev);
+                let a_dt = if use_bf16 { a_t.cast(DType::BF16) } else { a_t };
+                let do_dt = if use_bf16 { do_t.cast(DType::BF16) } else { do_t };
+
+                let (o_t, sig_t) = fused_gqa_o_gate_fwd(a_dt.clone(), g_t, nh, hd);
+                let o_app_t = fused_gqa_o_gate_apply(a_dt.clone(), sig_t.clone(), nh, hd);
+                let (da_t, dg_t) = fused_gqa_o_gate_bwd(do_dt, a_dt, sig_t.clone(), nh, hd);
+
+                let o_got: Vec<f32> = o_t.cast(DType::F32).into_data().try_to_vec().unwrap();
+                let oa_got: Vec<f32> = o_app_t.cast(DType::F32).into_data().try_to_vec().unwrap();
+                let sig_got: Vec<f32> = sig_t.into_data().try_to_vec().unwrap();
+                let da_got: Vec<f32> = da_t.cast(DType::F32).into_data().try_to_vec().unwrap();
+                let dg_got: Vec<f32> = dg_t.into_data().try_to_vec().unwrap();
+
+                let mut max_reapply = 0.0_f32;
+                let mut max_ds = 0.0_f64;
+                let mut max_do = 0.0_f64;
+                let mut max_da = 0.0_f64;
+                let mut max_dg_ratio = 0.0_f64;
+                for p in 0..n * nh {
+                    let s_ref = 1.0_f64 / (1.0 + (-f64::from(g_raw[p])).exp());
+                    max_ds = max_ds.max((f64::from(sig_got[p]) - s_ref).abs());
+                    let mut dot = 0.0_f64;
+                    let mut abs_dot = 0.0_f64;
+                    for d in 0..hd {
+                        let idx = p * hd + d;
+                        max_reapply = max_reapply.max((o_got[idx] - oa_got[idx]).abs());
+                        let eo = f64::from(a_in[idx]) * 2.0 * s_ref;
+                        let eda = f64::from(do_in[idx]) * 2.0 * s_ref;
+                        let eo_q = if use_bf16 { f64::from(half::bf16::from_f32(eo as f32).to_f32()) } else { eo };
+                        let eda_q = if use_bf16 { f64::from(half::bf16::from_f32(eda as f32).to_f32()) } else { eda };
+                        max_do = max_do.max((f64::from(o_got[idx]) - eo_q).abs());
+                        max_da = max_da.max((f64::from(da_got[idx]) - eda_q).abs());
+                        dot += f64::from(do_in[idx]) * f64::from(a_in[idx]);
+                        abs_dot += (f64::from(do_in[idx]) * f64::from(a_in[idx])).abs();
+                    }
+                    let edg = dot * 2.0 * s_ref * (1.0 - s_ref);
+                    let tol_dg = 1e-6 + 5e-6 * abs_dot;
+                    max_dg_ratio = max_dg_ratio.max((f64::from(dg_got[p]) - edg).abs() / tol_dg);
+                }
+                println!("{label:22s} | reapply_diff={max_reapply:.2e} max_ds={max_ds:.2e} max_dY={max_do:.2e} max_dA={max_da:.2e} max_dL/tol={max_dg_ratio:.3}");
+                if max_reapply > 0.0 || max_ds > 1e-6 || max_dg_ratio > 1.0 {
+                    bail!("Fused gqa_o_gate FAILED Astra #007 gate on {label}");
+                }
+            }
+            println!("ALL_DIAG_V18_GATES_PASS");
         }
         Command::Diag { device, dtype } => {
             use cg_model_burn::burn::tensor::{DType, Int, Tensor, TensorData};

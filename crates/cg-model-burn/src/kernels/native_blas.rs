@@ -621,6 +621,88 @@ mod hip_blas {
         })
     }
 
+    /// Mixed-precision 2D GEMM into FP32 destination: `C_f32 = alpha * (A @ B) + beta * C_f32`
+    /// where `A, B` share `in_dt` (`BF16`/`F16`/`F32`) and `out_f32` is strictly `DType::F32`
+    /// (`HIP_R_32F`) with `HIPBLAS_COMPUTE_32F`. Enables Astra `idea_012` BF16-WMMA NS5 with
+    /// FP32 `X` update (`beta = 3.4445`, zero 20.8 GiB FP32 temp!) and FP32-dest gate projections.
+    #[allow(clippy::too_many_arguments)]
+    pub fn exec_gemm_mixed_f32(
+        dev_idx: usize,
+        a: CubeTensor,
+        b: CubeTensor,
+        out_f32: CubeTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<(), String> {
+        let api = get_api().ok_or_else(|| "hipBLAS unavailable".to_string())?;
+        let in_dt_code =
+            hip_dtype(a.dtype).ok_or_else(|| format!("unsupported in dtype {:?}", a.dtype))?;
+        let (a_t, a_trans, lda) = prepare_blas_operand(a, m, k);
+        let (b_t, b_trans, ldb) = prepare_blas_operand(b, k, n);
+        let c_strides = out_f32.meta.strides();
+        let ldc = c_strides[c_strides.len() - 2].max(n).max(1);
+
+        let client = a_t.client.clone();
+        let handles = vec![a_t.handle.clone(), b_t.handle.clone(), out_f32.handle.clone()];
+        let trans1 = if b_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N };
+        let trans2 = if a_trans { HIPBLAS_OP_T } else { HIPBLAS_OP_N };
+
+        run_hip_res!(client, handles, "gemm_mixed_f32", move |res: Vec<_>, async_mode: bool| {
+            let [a_res, b_res, c_res]: [_; 3] = res
+                .try_into()
+                .map_err(|_| "hip gemm_mixed_f32 res len".to_string())?;
+            let a_ptr = a_res.resource().ptr as *const c_void;
+            let b_ptr = b_res.resource().ptr as *const c_void;
+            let c_ptr = c_res.resource().ptr as *mut c_void;
+            let cubecl_stream = c_res.resource().stream;
+            let use_zero_sync = !native_blas_force_sync() && !cubecl_stream.is_null();
+
+            let mut guard = api.devices.lock().unwrap();
+            unsafe {
+                let (ctx, target_stream) =
+                    get_or_init_ctx(api, &mut guard, dev_idx, cubecl_stream, use_zero_sync)?;
+                let status = (api.gemm_ex)(
+                    ctx.handle,
+                    trans1,
+                    trans2,
+                    n as c_int,
+                    m as c_int,
+                    k as c_int,
+                    (&alpha as *const f32).cast(),
+                    b_ptr,
+                    in_dt_code,
+                    ldb as c_int,
+                    a_ptr,
+                    in_dt_code,
+                    lda as c_int,
+                    (&beta as *const f32).cast(),
+                    c_ptr,
+                    HIP_R_32F,
+                    ldc as c_int,
+                    HIPBLAS_COMPUTE_32F,
+                    HIPBLAS_GEMM_DEFAULT,
+                );
+                if status != 0 {
+                    return Err(format!("hipblasGemmEx(mixed_f32) failed: {status}"));
+                }
+                if !use_zero_sync {
+                    let st_sync = (api.hip_stream_sync)(target_stream);
+                    if st_sync != 0 && !async_mode {
+                        return Err(format!("hipStreamSynchronize failed: {st_sync}"));
+                    }
+                }
+            }
+            drop(guard);
+            drop(c_res);
+            drop(b_res);
+            drop(a_res);
+            Ok(())
+        })
+    }
+
     /// Batched linear backward: computes `dx = dy @ w` and `dw = dw_alpha * (dy^T @ x) + dw_beta * dw`
     /// back-to-back on CubeCL's active HIP stream with ZERO blocking actor roundtrips (supports
     /// mixed-precision direct FP32 `dw` accumulation when `dw_out.dtype == DType::F32`!).
@@ -2465,6 +2547,90 @@ mod cuda_blas {
         })
     }
 
+    /// Mixed-precision 2D GEMM into FP32 destination: `C_f32 = alpha * (A @ B) + beta * C_f32`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn exec_gemm_mixed_f32(
+        dev_idx: usize,
+        a: CubeTensor,
+        b: CubeTensor,
+        out_f32: CubeTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<(), String> {
+        let api = get_api().ok_or_else(|| "cuBLAS unavailable".to_string())?;
+        let in_dt_code =
+            cuda_dtype(a.dtype).ok_or_else(|| format!("unsupported in dtype {:?}", a.dtype))?;
+        let (a_t, a_trans, lda) = prepare_blas_operand(a, m, k);
+        let (b_t, b_trans, ldb) = prepare_blas_operand(b, k, n);
+        let c_strides = out_f32.meta.strides();
+        let ldc = c_strides[c_strides.len() - 2].max(n).max(1);
+
+        let client = a_t.client.clone();
+        let handles = vec![a_t.handle.clone(), b_t.handle.clone(), out_f32.handle.clone()];
+        let trans1 = if b_trans { CUBLAS_OP_T } else { CUBLAS_OP_N };
+        let trans2 = if a_trans { CUBLAS_OP_T } else { CUBLAS_OP_N };
+
+        run_cuda_res!(client, handles, "gemm_mixed_f32", move |res: Vec<_>, async_mode: bool| {
+            let [a_res, b_res, c_res]: [_; 3] = res
+                .try_into()
+                .map_err(|_| "cuda gemm_mixed_f32 res len".to_string())?;
+            let a_ptr = a_res.resource().ptr as usize as *const c_void;
+            let b_ptr = b_res.resource().ptr as usize as *const c_void;
+            let c_ptr = c_res.resource().ptr as usize as *mut c_void;
+            let cubecl_stream = c_res.resource().stream;
+            let use_zero_sync = !native_blas_force_sync() && !cubecl_stream.is_null();
+
+            let mut guard = api.devices.lock().unwrap();
+            unsafe {
+                let (ctx, target_stream) =
+                    get_or_init_ctx(api, &mut guard, dev_idx, cubecl_stream, use_zero_sync)?;
+                let status = dispatch_gemm(
+                    api,
+                    ctx,
+                    target_stream,
+                    trans1,
+                    trans2,
+                    n,
+                    m,
+                    k,
+                    alpha,
+                    b_ptr,
+                    in_dt_code,
+                    ldb,
+                    0,
+                    a_ptr,
+                    in_dt_code,
+                    lda,
+                    0,
+                    beta,
+                    c_ptr,
+                    CUDA_R_32F,
+                    ldc,
+                    0,
+                    None,
+                    CUBLAS_COMPUTE_32F,
+                );
+                if status != 0 {
+                    return Err(format!("cublasGemmEx(mixed_f32) failed with status {status}"));
+                }
+                if !use_zero_sync {
+                    let st_sync = (api.cu_stream_sync)(target_stream);
+                    if st_sync != 0 && !async_mode {
+                        return Err(format!("cuStreamSynchronize failed: {st_sync}"));
+                    }
+                }
+            }
+            drop(guard);
+            drop(c_res);
+            drop(b_res);
+            drop(a_res);
+            Ok(())
+        })
+    }
+
     /// Batched CUDA linear backward: computes `dx = dy @ w` and `dw = dw_alpha * (dy^T @ x) + dw_beta * dw`
     /// with ZERO blocking actor roundtrips, cached `cuBLASLt` heuristics, and direct FP32 `dw` accumulation.
     #[allow(clippy::too_many_arguments)]
@@ -3399,6 +3565,184 @@ pub fn fast_matmul_2d(a: BurnTensor<2>, b: BurnTensor<2>) -> BurnTensor<2> {
         }
     }
     a.matmul(b)
+}
+
+/// Mixed-precision 2D GEMM with FP32 destination: `out_f32 = a @ b` (`a, b` in `BF16`/`F16`/`F32`).
+/// Runs on BF16/F16 Tensor Cores (`hipblasGemmEx` / `cublasGemmEx`) while writing exact FP32 output.
+pub fn fast_matmul_2d_mixed_f32_out(a: BurnTensor<2>, b: BurnTensor<2>) -> BurnTensor<2> {
+    let [m, k] = a.dims();
+    let [bk, n] = b.dims();
+    debug_assert_eq!(k, bk);
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
+    if native_blas_mode() == NativeBlasMode::All
+        && any_native_blas_loaded()
+        && a.dtype() == b.dtype()
+        && matches!(a.dtype(), DType::BF16 | DType::F16 | DType::F32)
+        && m > 0
+        && k > 0
+        && n > 0
+    {
+        if let (Ok(a_ft), Ok(b_ft)) = (
+            a.clone().try_into_primitive::<Cube>(),
+            b.clone().try_into_primitive::<Cube>(),
+        ) {
+            let client = a_ft.client.clone();
+            let stream = StreamId::current();
+            let (a_ir, b_ir) = (a_ft.into_ir(), b_ft.into_ir());
+            let out_shape = Shape::new([m, n]);
+            let out_ir =
+                TensorIr::uninit(client.create_empty_handle(), out_shape.clone(), DType::F32);
+            let out_id = out_ir.id;
+            let op_ir = OperationIr::Custom(CustomOpIr::new(
+                "cg_native_gemm_2d_mixed_f32_out",
+                &[a_ir.clone(), b_ir.clone()],
+                &[out_ir],
+            ));
+            let mut outs = client.register(
+                stream,
+                op_ir,
+                OperationFn(move |handles: &mut CubeHandleContainer| {
+                    let a_c = handles.get_float_tensor::<CubeBackend>(&a_ir);
+                    let b_c = handles.get_float_tensor::<CubeBackend>(&b_ir);
+                    let c_client = a_c.client.clone();
+                    let c_dev = a_c.device.clone();
+                    let flat = empty_device_dtype(c_client, c_dev.clone(), Shape::new([m * n]), DType::F32);
+                    let out_c = CubeBackend::float_reshape(flat, out_shape.clone());
+                    let res = match &c_dev {
+                        #[cfg(feature = "rocm")]
+                        cubecl::Device::Hip(amd) => hip_blas::exec_gemm_mixed_f32(
+                            amd.index, a_c.clone(), b_c.clone(), out_c.clone(), m, k, n, 1.0, 0.0,
+                        ),
+                        #[cfg(feature = "cuda")]
+                        cubecl::Device::Cuda(cu) => cuda_blas::exec_gemm_mixed_f32(
+                            cu.index, a_c.clone(), b_c.clone(), out_c.clone(), m, k, n, 1.0, 0.0,
+                        ),
+                        _ => Err("not native blas".to_string()),
+                    };
+                    match res {
+                        Ok(()) => handles.register_float_tensor::<CubeBackend>(&out_id, out_c),
+                        Err(_) => {
+                            let a32 = CubeBackend::float_cast(a_c, DType::F32);
+                            let b32 = CubeBackend::float_cast(b_c, DType::F32);
+                            let fb = burn_cubecl::kernel::matmul::matmul(
+                                a32, b32, Some(out_c),
+                                burn_cubecl::kernel::matmul::MatmulStrategy::default(),
+                                DType::F32,
+                            ).expect("mixed_f32_out fallback");
+                            handles.register_float_tensor::<CubeBackend>(&out_id, fb);
+                        }
+                    }
+                    Ok(())
+                }),
+            );
+            return BurnTensor::<2>::from_primitive::<Cube>(outs.pop().unwrap());
+        }
+    }
+    let a32 = if a.dtype() == DType::F32 { a } else { a.cast(DType::F32) };
+    let b32 = if b.dtype() == DType::F32 { b } else { b.cast(DType::F32) };
+    a32.matmul(b32)
+}
+
+/// Mixed-precision 2D GEMM epilogue into FP32 `c_f32`:
+/// `c_out_f32 = alpha * (a @ b) + beta * c_f32` (`a, b` in `BF16`/`F16`/`F32`, `c_f32` in `F32`).
+/// Mutates `c_f32` in-place when `can_mut()` (copies otherwise — zero aliasing!), avoiding
+/// 20.83 GiB of temporary FP32 `Y` materialization per dense Muon step (Astra `idea_012`!).
+pub fn fast_matmul_2d_mixed_f32_axpby(
+    a: BurnTensor<2>,
+    b: BurnTensor<2>,
+    c_f32: BurnTensor<2>,
+    alpha: f32,
+    beta: f32,
+) -> BurnTensor<2> {
+    let [m, k] = a.dims();
+    let [bk, n] = b.dims();
+    debug_assert_eq!(k, bk);
+    debug_assert_eq!(c_f32.dims(), [m, n]);
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
+    if native_blas_mode() == NativeBlasMode::All
+        && any_native_blas_loaded()
+        && a.dtype() == b.dtype()
+        && c_f32.dtype() == DType::F32
+        && matches!(a.dtype(), DType::BF16 | DType::F16 | DType::F32)
+        && m > 0
+        && k > 0
+        && n > 0
+    {
+        if let (Ok(a_ft), Ok(b_ft), Ok(c_ft)) = (
+            a.clone().try_into_primitive::<Cube>(),
+            b.clone().try_into_primitive::<Cube>(),
+            c_f32.clone().try_into_primitive::<Cube>(),
+        ) {
+            let client = a_ft.client.clone();
+            let stream = StreamId::current();
+            let (a_ir, b_ir, c_ir) = (a_ft.into_ir(), b_ft.into_ir(), c_ft.into_ir());
+            let out_shape = Shape::new([m, n]);
+            let out_ir =
+                TensorIr::uninit(client.create_empty_handle(), out_shape.clone(), DType::F32);
+            let out_id = out_ir.id;
+            let op_ir = OperationIr::Custom(CustomOpIr::new(
+                "cg_native_gemm_2d_mixed_f32_axpby",
+                &[a_ir.clone(), b_ir.clone(), c_ir.clone()],
+                &[out_ir],
+            ));
+            let mut outs = client.register(
+                stream,
+                op_ir,
+                OperationFn(move |handles: &mut CubeHandleContainer| {
+                    let a_c = handles.get_float_tensor::<CubeBackend>(&a_ir);
+                    let b_c = handles.get_float_tensor::<CubeBackend>(&b_ir);
+                    let mut c_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&c_ir));
+                    if !c_c.can_mut() {
+                        c_c = c_c.copy();
+                    }
+                    let c_dev = c_c.device.clone();
+                    let res = match &c_dev {
+                        #[cfg(feature = "rocm")]
+                        cubecl::Device::Hip(amd) => hip_blas::exec_gemm_mixed_f32(
+                            amd.index, a_c.clone(), b_c.clone(), c_c.clone(), m, k, n, alpha, beta,
+                        ),
+                        #[cfg(feature = "cuda")]
+                        cubecl::Device::Cuda(cu) => cuda_blas::exec_gemm_mixed_f32(
+                            cu.index, a_c.clone(), b_c.clone(), c_c.clone(), m, k, n, alpha, beta,
+                        ),
+                        _ => Err("not native blas".to_string()),
+                    };
+                    match res {
+                        Ok(()) => handles.register_float_tensor::<CubeBackend>(&out_id, c_c),
+                        Err(err) => {
+                            static WARNED: std::sync::atomic::AtomicBool =
+                                std::sync::atomic::AtomicBool::new(false);
+                            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                                eprintln!("[native_blas] mixed_f32_axpby fallback: {err}");
+                            }
+                            let a32 = CubeBackend::float_cast(a_c, DType::F32);
+                            let b32 = CubeBackend::float_cast(b_c, DType::F32);
+                            let y = burn_cubecl::kernel::matmul::matmul(
+                                a32, b32, None,
+                                burn_cubecl::kernel::matmul::MatmulStrategy::default(),
+                                DType::F32,
+                            ).expect("mixed_f32_axpby fallback");
+                            let scaled_c = CubeBackend::float_mul_scalar(c_c, beta.into());
+                            let scaled_y = if (alpha - 1.0).abs() > 0.0 {
+                                CubeBackend::float_mul_scalar(y, alpha.into())
+                            } else {
+                                y
+                            };
+                            let out = CubeBackend::float_add(scaled_c, scaled_y);
+                            handles.register_float_tensor::<CubeBackend>(&out_id, out);
+                        }
+                    }
+                    Ok(())
+                }),
+            );
+            return BurnTensor::<2>::from_primitive::<Cube>(outs.pop().unwrap());
+        }
+    }
+    let a32 = if a.dtype() == DType::F32 { a } else { a.cast(DType::F32) };
+    let b32 = if b.dtype() == DType::F32 { b } else { b.cast(DType::F32) };
+    let y = a32.matmul(b32);
+    let sy = if (alpha - 1.0).abs() > 0.0 { y.mul_scalar(alpha) } else { y };
+    c_f32.mul_scalar(beta).add(sy)
 }
 
 /// Fast 3D Strided-Batched GEMM `[B, M, K] @ [B, K, N] -> [B, M, N]`.

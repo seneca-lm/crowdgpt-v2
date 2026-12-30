@@ -9,7 +9,9 @@
 //! - **Exact parity** with `HostAdamW` (global L2 grad clipping, dynamic FP16 GradScaler NaN/Inf
 //!   guard, decoupled weight decay matching `HostAdamW::should_decay`).
 
-use crate::kernels::native_blas::fast_matmul_2d;
+use crate::kernels::native_blas::{
+    fast_matmul_2d, fast_matmul_2d_mixed_f32_axpby, native_blas_available_for_device,
+};
 use burn::tensor::{DType, Int, Shape, Tensor as BurnTensor, TensorData, Transaction};
 use burn_backend::cubecl::dtype_to_storage_type;
 use burn_cubecl::{
@@ -2464,6 +2466,7 @@ pub struct GpuParamSlot {
 
 /// Strictly FP32 GPU Newton-Schulz-5 polar orthogonalization (`a=3.4445, b=-4.7750, c=2.0315`),
 /// matching `HostAdamW` & Python `crowd_moe/muon.py` with zero host syncs and exact zero/tiny-norm guard.
+/// Uses CubeCL FP32 matmul (3.4x faster than non-WMMA hipBLAS FP32 on AMD RDNA4!).
 pub fn gpu_zeropower_ns5_f32(upd_2d: BurnTensor<2>, steps: usize, eps: f32) -> BurnTensor<2> {
     let [rows, cols] = upd_2d.dims();
     if rows == 0 || cols == 0 {
@@ -2480,10 +2483,88 @@ pub fn gpu_zeropower_ns5_f32(upd_2d: BurnTensor<2>, steps: usize, eps: f32) -> B
         x = x.transpose();
     }
     for _ in 0..steps {
-        let a = fast_matmul_2d(x.clone(), x.clone().transpose());
-        let aa = fast_matmul_2d(a.clone(), a.clone());
+        let a = x.clone().matmul(x.clone().transpose());
+        let aa = a.clone().matmul(a.clone());
         let b = a.mul_scalar(-4.7750_f32).add(aa.mul_scalar(2.0315_f32));
-        x = x.clone().mul_scalar(3.4445_f32).add(fast_matmul_2d(b, x));
+        x = x.clone().mul_scalar(3.4445_f32).add(b.matmul(x));
+    }
+    if transposed {
+        x = x.transpose();
+    }
+    x
+}
+
+/// Astra `idea_012` Mixed-Precision BF16-Compute / FP32-Destination NS5:
+/// Keeps `X` in FP32 throughout all 5 iterations, runs all 3 GEMMs (`A = H@H^T`, `D = Q(A)@Q(A)`,
+/// `X <- Q(B)@H + 3.4445*X`) on BF16 WMMA Tensor Cores via `hipBLAS`/`cuBLAS`, and writes the
+/// third GEMM directly into FP32 `X` with `beta = 3.4445` (eliminating first-order double-null
+/// quantization noise by 71x vs all-BF16 AND saving 20.83 GiB temporary HBM traffic per dense step!).
+pub fn gpu_zeropower_ns5_mixed_f32_dest(
+    upd_2d: BurnTensor<2>,
+    steps: usize,
+    eps: f32,
+) -> BurnTensor<2> {
+    let [rows, cols] = upd_2d.dims();
+    if rows == 0 || cols == 0 {
+        return upd_2d;
+    }
+    let norm_sq = upd_2d.clone().powf_scalar(2.0).sum();
+    let is_nz = norm_sq.clone().greater_elem(NS5_MIN_NORM_SQ as f32).float();
+    let inv_norm = is_nz.div(norm_sq.sqrt().add_scalar(eps));
+    let mut x = upd_2d.mul(inv_norm.unsqueeze::<2>());
+
+    let transposed = rows > cols;
+    if transposed {
+        x = x.transpose();
+    }
+    for _ in 0..steps {
+        let h = x.clone().cast(DType::BF16); // Independent BF16 buffer — zero alias with FP32 `x`!
+        let a = fast_matmul_2d(h.clone(), h.clone().transpose()); // [m, m] BF16 WMMA
+        let d = fast_matmul_2d(a.clone(), a.clone()); // [m, m] BF16 WMMA
+        let b_bf16 = a
+            .cast(DType::F32)
+            .mul_scalar(-4.7750_f32)
+            .add(d.cast(DType::F32).mul_scalar(2.0315_f32))
+            .cast(DType::BF16);
+        x = fast_matmul_2d_mixed_f32_axpby(b_bf16, h, x, 1.0_f32, 3.4445_f32);
+    }
+    if transposed {
+        x = x.transpose();
+    }
+    x
+}
+
+/// Diagnostic-only naive all-BF16 NS5 (quantizes `Y` to BF16 before adding to `X`), used solely
+/// by `cg-bench diag-v18` to prove Astra `idea_012`'s rank-1 falsifier on real hardware!
+pub fn gpu_zeropower_ns5_all_bf16_diag(
+    upd_2d: BurnTensor<2>,
+    steps: usize,
+    eps: f32,
+) -> BurnTensor<2> {
+    let [rows, cols] = upd_2d.dims();
+    if rows == 0 || cols == 0 {
+        return upd_2d;
+    }
+    let norm_sq = upd_2d.clone().powf_scalar(2.0).sum();
+    let is_nz = norm_sq.clone().greater_elem(NS5_MIN_NORM_SQ as f32).float();
+    let inv_norm = is_nz.div(norm_sq.sqrt().add_scalar(eps));
+    let mut x = upd_2d.mul(inv_norm.unsqueeze::<2>());
+
+    let transposed = rows > cols;
+    if transposed {
+        x = x.transpose();
+    }
+    for _ in 0..steps {
+        let h = x.clone().cast(DType::BF16);
+        let a = fast_matmul_2d(h.clone(), h.clone().transpose());
+        let d = fast_matmul_2d(a.clone(), a.clone());
+        let b_bf16 = a
+            .cast(DType::F32)
+            .mul_scalar(-4.7750_f32)
+            .add(d.cast(DType::F32).mul_scalar(2.0315_f32))
+            .cast(DType::BF16);
+        let y_bf16 = fast_matmul_2d(b_bf16, h);
+        x = x.mul_scalar(3.4445_f32).add(y_bf16.cast(DType::F32));
     }
     if transposed {
         x = x.transpose();
@@ -2798,11 +2879,30 @@ impl GpuAdamW {
 
                         self.ns_call_count.fetch_add(1, Ordering::Relaxed);
                         let rms_scale = 0.2_f32 * (rows.max(cols) as f32).sqrt();
-                        let mut orth = gpu_zeropower_ns5_f32(
-                            upd_in.reshape([rows, cols]),
-                            cfg.muon_ns_steps,
-                            1e-7,
-                        )
+                        let force_fp32_ns5 = matches!(
+                            std::env::var("CG_MUON_NS5_FP32").ok().as_deref().map(str::trim),
+                            Some("1" | "true" | "TRUE" | "yes" | "on")
+                        );
+                        let use_mixed_bf16_ns5 = !force_fp32_ns5
+                            && p.dtype() == DType::BF16
+                            && upd_in
+                                .clone()
+                                .try_into_primitive::<Cube>()
+                                .map(|c| native_blas_available_for_device(&c.device))
+                                .unwrap_or(false);
+                        let mut orth = if use_mixed_bf16_ns5 {
+                            gpu_zeropower_ns5_mixed_f32_dest(
+                                upd_in.reshape([rows, cols]),
+                                cfg.muon_ns_steps,
+                                1e-7,
+                            )
+                        } else {
+                            gpu_zeropower_ns5_f32(
+                                upd_in.reshape([rows, cols]),
+                                cfg.muon_ns_steps,
+                                1e-7,
+                            )
+                        }
                         .mul_scalar(rms_scale);
 
                         if cfg.mode == HostOptimMode::NorMuon {

@@ -29,7 +29,7 @@ use crate::kernels::fused_deltanet::{
 };
 use crate::kernels::gpu_adamw::{GpuAdamW, GpuAdamWMode, upload_bf16_residual_u32};
 use crate::kernels::native_blas::{
-    fast_linear_bwd_2d_accum, fast_linear_bwd_pair_shared_x_accum,
+    fast_linear_bwd_2d_accum, fast_linear_bwd_pair_shared_x_accum, fast_matmul_2d_mixed_f32_out,
 };
 use crate::moe::{ExecMode, MoeSaved, moe_ffn_bwd, moe_ffn_fwd};
 use crate::ops::{apply_rope_cached, causal_attention_cached, proj_mixed, rms_norm, swiglu_ffn};
@@ -2287,8 +2287,9 @@ impl BurnComputeEngine {
             fused_flash_attn_fwd_dt(q_rope, k_rope, v_in, nh, nk, cache.attn_tile, dt, save);
         let a_flat_c = fused_heads_to_packed_col(a_out_c, b, t, nh, hd);
         let (o_in_c, saved_g_sig) = if spec.gqa_output_gate {
-            // Fused v1.8 identity-init per-head output gate (`2 * sigmoid(z1 @ Wg)` in 1 launch!)
-            let g_pre = linear_2d_fwd(z1_c.clone(), p("o_gate_proj.weight"), DType::F32); // [N, nh]
+            // Fused v1.8 identity-init per-head output gate: BF16 WMMA -> FP32 logits (0 z1 cast!) + 1-launch gate
+            let w_og_c = cast_to(p("o_gate_proj.weight"), dt).reshape([nh, d]).transpose();
+            let g_pre = fast_matmul_2d_mixed_f32_out(z1_c.clone(), w_og_c); // [N, nh] f32
             let (o_gated, g_sig) = fused_gqa_o_gate_fwd(a_flat_c.clone(), g_pre, nh, hd);
             (o_gated, if save { Some(g_sig) } else { None })
         } else {
@@ -2413,12 +2414,12 @@ impl BurnComputeEngine {
             let w_og = self.gpu_params[&format!("{prefix}.o_gate_proj.weight")].clone();
             let dz1_g = self.linear_2d_bwd_accum(
                 &format!("{prefix}.o_gate_proj.weight"),
-                d_g_pre,
-                cast_to(z1_saved_c.clone(), DType::F32),
-                w_og,
-                DType::F32,
+                cast_to(d_g_pre, dt),
+                z1_saved_c.clone(),
+                cast_to(w_og, dt),
+                dt,
             );
-            (d_a_pre_c, Some(dz1_g))
+            (d_a_pre_c, Some(cast_to(dz1_g, DType::F32)))
         } else {
             let d_a_c = self.linear_2d_bwd_accum(
                 &format!("{prefix}.o_proj.weight"),
@@ -3142,8 +3143,8 @@ impl BurnComputeEngine {
                         .reshape([b, nh, t, hd])
                         .swap_dims(1, 2);
                     if spec.gqa_output_gate {
-                        // Exact match to zero-AD fused GQA path (`2 * sigmoid(z1 @ Wg^T)` in FP32, Astra idea_007 & #006!).
-                        let gate_logits = proj_mixed(z1, p("o_gate_proj.weight"), None, DType::F32);
+                        // Exact match to zero-AD fused GQA path (`proj_mixed` computes in `compute_dtype` -> returns FP32!).
+                        let gate_logits = proj_mixed(z1, p("o_gate_proj.weight"), None, compute_dtype);
                         let gate = sigmoid(gate_logits).mul_scalar(2.0).reshape([b, t, nh, 1]);
                         a_heads = a_heads.mul(gate);
                     }

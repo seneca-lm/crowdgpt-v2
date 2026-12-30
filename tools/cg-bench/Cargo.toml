@@ -21,6 +21,7 @@ cg-engine = { path = "../../crates/cg-engine" }
 cg-model-burn = { path = "../../crates/cg-model-burn", default-features = false }
 cg-proto = { path = "../../crates/cg-proto" }
 clap.workspace = true
+half.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
