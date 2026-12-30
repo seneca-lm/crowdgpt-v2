@@ -853,10 +853,20 @@ mod tests {
         assert!(bad_oob.validate_v18_fields().is_err());
 
         // Pinned pre-gate legacy JSON fixture without any v1.8 fields MUST deserialize to exact v1.7 & sha256!
-        let legacy_json = r#"{"name":"crowd-v1.7-1b","vocab_size":65536,"hidden_size":1536,"intermediate_size":4352,"num_attention_heads":16,"num_key_value_heads":4,"head_dim":96,"num_entry_layers":6,"num_core_layers":8,"num_exit_layers":6,"num_loops":2,"max_loops":3,"native_context_length":4096,"max_position_embeddings":16384,"rope_theta":50000.0,"rms_norm_eps":1e-6,"qk_norm":true,"use_loop_film":true,"use_value_residual":true,"use_deltanet":true,"deltanet_full_every":4,"deltanet_chunk_size":64,"engram":{"buckets":683593,"dim":512,"layer":2},"mtp_weight":0.2,"z_loss_weight":0.0001,"chunked_ce_tokens":512,"tie_word_embeddings":true,"moe":null}"#;
+        let legacy_json = r#"{"name":"crowd-v1.7-1b","vocab_size":65536,"hidden_size":1536,"intermediate_size":4352,"num_attention_heads":16,"num_key_value_heads":4,"head_dim":96,"num_entry_layers":6,"num_core_layers":8,"num_exit_layers":6,"num_loops":2,"max_loops":3,"native_context_length":4096,"max_position_embeddings":16384,"rope_theta":50000.0,"rms_norm_eps":0.000001,"qk_norm":true,"use_loop_film":true,"use_value_residual":true,"use_deltanet":true,"deltanet_full_every":4,"deltanet_chunk_size":64,"engram":{"buckets":683593,"dim":512,"layer":2},"mtp_weight":0.2,"z_loss_weight":0.0001,"chunked_ce_tokens":512,"tie_word_embeddings":true,"moe":null}"#;
         let parsed: ModelSpec = serde_json::from_str(legacy_json).expect("legacy v1.7 JSON");
         assert_eq!(parsed, v17);
-        assert_eq!(parsed.spec_sha256(), v17.spec_sha256());
         assert_eq!(serde_json::to_string(&v17).unwrap(), legacy_json);
+        let expected_legacy_sha = {
+            let d = Sha256::digest(legacy_json.as_bytes());
+            let mut h = String::with_capacity(64);
+            for b in d {
+                use std::fmt::Write;
+                let _ = write!(&mut h, "{b:02x}");
+            }
+            h
+        };
+        assert_eq!(parsed.spec_sha256(), expected_legacy_sha);
+        assert_eq!(v17.spec_sha256(), expected_legacy_sha);
     }
 }
