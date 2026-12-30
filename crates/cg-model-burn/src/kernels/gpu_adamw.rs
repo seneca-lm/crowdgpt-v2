@@ -369,6 +369,223 @@ fn fused_normuon_post_inplace_kernel<EP: Float>(
     }
 }
 
+/// Consumer-GPU `< 12 GiB` VRAM Fused 8-bit Muon/NorMuon Momentum Pre-Pass (`BLOCK = 256`,
+/// `64` threads × `4` elements/thread = EXACT `1.0 B/param` packed `m`, ZERO `v` buffer!).
+/// Decodes 4 signed-sqrt dynamic-exponent `u8` momentum entries per `u32` word, updates `m`
+/// in FP32, writes Nesterov lookahead `upd_out = (1 - mom)*g + mom*m_new` directly in FP32,
+/// reduces per-256-block absmax in 256 B SMEM, and re-packs `m` in-place.
+/// Buffers: 4 (<= 8). SMEM: 256 B (<= 32 KB). Atomics: 0.
+#[cube(launch)]
+fn fused_muon_8bit_pre_inplace_kernel<EG: Float>(
+    m_packed: &mut Tensor<u32>,
+    scales: &mut Tensor<f32>,
+    grad: &Tensor<EG>,
+    upd_out: &mut Tensor<f32>,
+    eff_scale: f32,
+    mom: f32,
+    one_minus_m: f32,
+    #[define(EG)] _dtype: ElemType,
+) {
+    let block_id = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
+    let n_blocks = scales.shape(0);
+    if block_id >= n_blocks {
+        terminate!();
+    }
+    let tid = UNIT_POS_X as usize; // 0..64
+    let len = grad.shape(0);
+    let word_idx = block_id * 64usize + tid;
+    let i0 = word_idx * 4usize;
+    let i1 = i0 + 1usize;
+    let i2 = i0 + 2usize;
+    let i3 = i0 + 3usize;
+
+    let mut s_abs_m = Shared::<[f32]>::new_slice(64usize);
+
+    let zero = f32::new(0.0_f32);
+    let one = f32::new(1.0_f32);
+    let neg_one = f32::new(-1.0_f32);
+    let half = f32::new(0.5_f32);
+    let c127 = f32::new(127.0_f32);
+    let c254 = f32::new(254.0_f32);
+    let inv127 = f32::new(1.0_f32 / 127.0_f32);
+
+    let old_sm = scales[block_id];
+    let mut m0 = zero;
+    let mut m1 = zero;
+    let mut m2 = zero;
+    let mut m3 = zero;
+
+    if i0 < len {
+        let packed = m_packed[word_idx];
+        let q0 = f32::cast_from(packed & 255u32);
+        let q1 = f32::cast_from((packed >> 8u32) & 255u32);
+        let q2 = f32::cast_from((packed >> 16u32) & 255u32);
+        let q3 = f32::cast_from((packed >> 24u32) & 255u32);
+
+        let m0_old = old_sm * ((q0 - c127) * inv127);
+        let g0 = f32::cast_from(grad[i0]) * eff_scale;
+        m0 = mom * m0_old + one_minus_m * g0;
+        upd_out[i0] = one_minus_m * g0 + mom * m0;
+
+        if i1 < len {
+            let m1_old = old_sm * ((q1 - c127) * inv127);
+            let g1 = f32::cast_from(grad[i1]) * eff_scale;
+            m1 = mom * m1_old + one_minus_m * g1;
+            upd_out[i1] = one_minus_m * g1 + mom * m1;
+        }
+        if i2 < len {
+            let m2_old = old_sm * ((q2 - c127) * inv127);
+            let g2 = f32::cast_from(grad[i2]) * eff_scale;
+            m2 = mom * m2_old + one_minus_m * g2;
+            upd_out[i2] = one_minus_m * g2 + mom * m2;
+        }
+        if i3 < len {
+            let m3_old = old_sm * ((q3 - c127) * inv127);
+            let g3 = f32::cast_from(grad[i3]) * eff_scale;
+            m3 = mom * m3_old + one_minus_m * g3;
+            upd_out[i3] = one_minus_m * g3 + mom * m3;
+        }
+    }
+
+    let a01 = if m0.abs() > m1.abs() { m0.abs() } else { m1.abs() };
+    let a23 = if m2.abs() > m3.abs() { m2.abs() } else { m3.abs() };
+    s_abs_m[tid] = if a01 > a23 { a01 } else { a23 };
+    sync_cube();
+
+    let mut stride = 32usize;
+    while stride > 0 {
+        if tid < stride {
+            let om = s_abs_m[tid + stride];
+            if om > s_abs_m[tid] {
+                s_abs_m[tid] = om;
+            }
+        }
+        sync_cube();
+        stride /= 2usize;
+    }
+
+    let new_sm = s_abs_m[0];
+    if tid == 0 {
+        scales[block_id] = new_sm;
+    }
+
+    if i0 < len {
+        let inv_sm = if new_sm > zero { one / new_sm } else { zero };
+
+        // Symmetric uniform INT8 (`[-127..+127]`, exact `0` at `127`) cuts L2 quantization
+        // noise in 2D Muon/NorMuon momentum matrices ~2x vs sqrt dynamic-exponent, sharply
+        // reducing NS5 nullspace noise amplification with zero `.sqrt()` cost on GPU.
+        let u0 = (m0 * inv_sm).clamp(neg_one, one);
+        let q0_u = u32::cast_from((u0 * c127 + c127 + half).clamp(zero, c254));
+
+        let mut q1_u = 127u32;
+        let mut q2_u = 127u32;
+        let mut q3_u = 127u32;
+        if i1 < len {
+            let u1 = (m1 * inv_sm).clamp(neg_one, one);
+            q1_u = u32::cast_from((u1 * c127 + c127 + half).clamp(zero, c254));
+        }
+        if i2 < len {
+            let u2 = (m2 * inv_sm).clamp(neg_one, one);
+            q2_u = u32::cast_from((u2 * c127 + c127 + half).clamp(zero, c254));
+        }
+        if i3 < len {
+            let u3 = (m3 * inv_sm).clamp(neg_one, one);
+            q3_u = u32::cast_from((u3 * c127 + c127 + half).clamp(zero, c254));
+        }
+        m_packed[word_idx] = q0_u | (q1_u << 8u32) | (q2_u << 16u32) | (q3_u << 24u32);
+    }
+}
+
+/// Zero-duplication BF16+residual plain Muon post-update (`2.0 B/param` master_res, `<= 1 FP32 ULP`,
+/// zero separate FP32 master buffer!). Buffers: 3 (<= 8). SMEM: 0 B.
+#[cube(launch)]
+fn fused_muon_post_bf16res_inplace_kernel<EP: Float>(
+    master_res: &mut Tensor<u32>,
+    orth: &Tensor<f32>,
+    param: &mut Tensor<EP>,
+    decay_mul: f32,
+    lr: f32,
+    #[define(EP)] _dtype: ElemType,
+) {
+    let block_id = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
+    let pair_idx = block_id * 128usize + (UNIT_POS_X as usize);
+    let len = param.shape(0);
+    let i0 = pair_idx * 2usize;
+    let i1 = i0 + 1usize;
+    if i0 < len {
+        let res_word = master_res[pair_idx];
+        let r0_old = res_word & 0xFFFFu32;
+        let r1_old = (res_word >> 16u32) & 0xFFFFu32;
+
+        let w0_old = decode_bf16_res(f32::cast_from(param[i0]), r0_old);
+        let w0_new = w0_old * decay_mul - lr * orth[i0];
+        let p0_new = EP::cast_from(w0_new);
+        param[i0] = p0_new;
+        let r0_new = encode_bf16_res_u16(w0_new, f32::cast_from(p0_new));
+
+        let mut r1_new = 0u32;
+        if i1 < len {
+            let w1_old = decode_bf16_res(f32::cast_from(param[i1]), r1_old);
+            let w1_new = w1_old * decay_mul - lr * orth[i1];
+            let p1_new = EP::cast_from(w1_new);
+            param[i1] = p1_new;
+            r1_new = encode_bf16_res_u16(w1_new, f32::cast_from(p1_new));
+        }
+        master_res[pair_idx] = r0_new | (r1_new << 16u32);
+    }
+}
+
+/// Zero-duplication BF16+residual NorMuon Pass 3: applies per-row normalization + Frobenius
+/// preservation + weight decay directly on `(param_bf16, master_res)` with ZERO FP32 master!
+/// Reuses exact Pass 1 (`normuon_row_stats_kernel`) & Pass 2 (`normuon_global_ratio_kernel`).
+/// Buffers: 5 (<= 8). SMEM: 0 B.
+#[cube(launch)]
+fn fused_normuon_post_bf16res_inplace_kernel<EP: Float>(
+    master_res: &mut Tensor<u32>,
+    orth: &Tensor<f32>,
+    row_meta: &Tensor<f32>,
+    ratio_out: &Tensor<f32>,
+    param: &mut Tensor<EP>,
+    cols: u32,
+    decay_mul: f32,
+    lr_eff: f32,
+    #[define(EP)] _dtype: ElemType,
+) {
+    let block_id = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
+    let pair_idx = block_id * 128usize + (UNIT_POS_X as usize);
+    let len = param.shape(0);
+    let i0 = pair_idx * 2usize;
+    let i1 = i0 + 1usize;
+    let cols_u = cols as usize;
+    let lr_ratio = lr_eff * ratio_out[0usize];
+    if i0 < len {
+        let res_word = master_res[pair_idx];
+        let r0_old = res_word & 0xFFFFu32;
+        let r1_old = (res_word >> 16u32) & 0xFFFFu32;
+
+        let row0 = i0 / cols_u;
+        let rs0 = row_meta[row0 * 3usize];
+        let w0_old = decode_bf16_res(f32::cast_from(param[i0]), r0_old);
+        let w0_new = w0_old * decay_mul - lr_ratio * (orth[i0] * rs0);
+        let p0_new = EP::cast_from(w0_new);
+        param[i0] = p0_new;
+        let r0_new = encode_bf16_res_u16(w0_new, f32::cast_from(p0_new));
+
+        let mut r1_new = 0u32;
+        if i1 < len {
+            let row1 = i1 / cols_u;
+            let rs1 = row_meta[row1 * 3usize];
+            let w1_old = decode_bf16_res(f32::cast_from(param[i1]), r1_old);
+            let w1_new = w1_old * decay_mul - lr_ratio * (orth[i1] * rs1);
+            let p1_new = EP::cast_from(w1_new);
+            param[i1] = p1_new;
+            r1_new = encode_bf16_res_u16(w1_new, f32::cast_from(p1_new));
+        }
+        master_res[pair_idx] = r0_new | (r1_new << 16u32);
+    }
+}
+
 /// Pass 1 of shared-mode projected `embed_tokens.weight` AdamW (`embShared < 1.0`):
 /// updates `master`, `m`, `v` in-place along coalesced columns and accumulates each 256-row
 /// chunk's exact step delta `dw = w_new - w_old` into `partial_dw[chunk_y, col]` (avoiding
@@ -990,7 +1207,7 @@ fn tensor_data_to_u32_vec(data: TensorData) -> Vec<u32> {
     }
 }
 
-fn decode_bf16_residual_data(param_data: &TensorData, res_data: TensorData, len: usize) -> Vec<f32> {
+pub fn decode_bf16_residual_data(param_data: &TensorData, res_data: TensorData, len: usize) -> Vec<f32> {
     let res_words = tensor_data_to_u32_vec(res_data);
     let mut out = Vec::with_capacity(len);
     match param_data.dtype() {
@@ -1560,6 +1777,450 @@ pub fn fused_normuon_post_tensor(
         w_new.clone().cast(p_dt)
     };
     (w_new, rv_new, p_new)
+}
+
+/// Runs ONE fused 8-bit Muon/NorMuon momentum pre-pass (`1.0156 B/param`, ZERO `v` buffer!)
+/// updating `m_packed` + `scales` in-place and returning FP32 Nesterov lookahead `upd_out`.
+fn fused_muon_8bit_pre_tensor(
+    m_packed: BurnTensor<1, Int>,
+    scales: BurnTensor<1>,
+    grad: BurnTensor<1>,
+    eff_scale: f32,
+    mom: f32,
+    one_minus_m: f32,
+) -> (BurnTensor<1, Int>, BurnTensor<1>, BurnTensor<1>) {
+    let len = grad.dims()[0];
+    let packed_len = m_packed.dims()[0];
+    let n_blocks = scales.dims()[0];
+    let g_dt = grad.dtype();
+
+    if m_packed.clone().try_into_primitive::<Cube>().is_ok()
+        && scales.clone().try_into_primitive::<Cube>().is_ok()
+        && grad.clone().try_into_primitive::<Cube>().is_ok()
+    {
+        let mp_ft = m_packed.try_into_primitive::<Cube>().unwrap();
+        let sc_ft = scales.try_into_primitive::<Cube>().unwrap();
+        let g_ft = grad.try_into_primitive::<Cube>().unwrap();
+        let client = mp_ft.client.clone();
+        let stream = StreamId::current();
+        let (mp_ir, sc_ir, g_ir) = (mp_ft.into_ir(), sc_ft.into_ir(), g_ft.into_ir());
+        let out_mp_ir = TensorIr::uninit(
+            client.create_empty_handle(),
+            Shape::new([packed_len]),
+            DType::U32,
+        );
+        let out_sc_ir = TensorIr::uninit(
+            client.create_empty_handle(),
+            Shape::new([n_blocks]),
+            DType::F32,
+        );
+        let out_u_ir =
+            TensorIr::uninit(client.create_empty_handle(), Shape::new([len]), DType::F32);
+        let (omp_id, osc_id, ou_id) = (out_mp_ir.id, out_sc_ir.id, out_u_ir.id);
+        let op_ir = OperationIr::Custom(CustomOpIr::new(
+            "cg_fused_gpu_muon_8bit_pre",
+            &[mp_ir.clone(), sc_ir.clone(), g_ir.clone()],
+            &[out_mp_ir, out_sc_ir, out_u_ir],
+        ));
+        let mut outs = client.register(
+            stream,
+            op_ir,
+            OperationFn(move |handles: &mut CubeHandleContainer| {
+                let mut mp_c = into_contiguous(handles.get_int_tensor::<CubeBackend>(&mp_ir));
+                let mut sc_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&sc_ir));
+                let g_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&g_ir));
+                let c_client = sc_c.client.clone();
+                let c_dev = sc_c.device.clone();
+                if !mp_c.can_mut() {
+                    mp_c = mp_c.copy();
+                }
+                if !sc_c.can_mut() {
+                    sc_c = sc_c.copy();
+                }
+                let u_c = empty_device_dtype(c_client.clone(), c_dev, Shape::new([len]), DType::F32);
+                fused_muon_8bit_pre_inplace_kernel::launch(
+                    &c_client,
+                    grid_2d(n_blocks),
+                    CubeDim::new_1d(64),
+                    mp_c.clone().into_tensor_arg(),
+                    sc_c.clone().into_tensor_arg(),
+                    g_c.into_tensor_arg(),
+                    u_c.clone().into_tensor_arg(),
+                    eff_scale,
+                    mom,
+                    one_minus_m,
+                    dtype_to_storage_type(g_dt),
+                );
+                handles.register_int_tensor::<CubeBackend>(&omp_id, mp_c);
+                handles.register_float_tensor::<CubeBackend>(&osc_id, sc_c);
+                handles.register_float_tensor::<CubeBackend>(&ou_id, u_c);
+                Ok(())
+            }),
+        );
+        let u_out = BurnTensor::<1>::from_primitive::<Cube>(outs.pop().unwrap());
+        let sc_out = BurnTensor::<1>::from_primitive::<Cube>(outs.pop().unwrap());
+        let mp_out = BurnTensor::<1, Int>::from_primitive::<Cube>(outs.pop().unwrap());
+        return (mp_out, sc_out, u_out);
+    }
+
+    // Exact CPU reference fallback
+    let dev = grad.device();
+    let mp_orig_dtype = m_packed.dtype();
+    let mut mp_vec = tensor_data_to_u32_vec(m_packed.into_data());
+    let mut sc_vec = scales.into_data().try_into_vec::<f32>().expect("scales f32");
+    let g_vec = if g_dt == DType::F32 {
+        grad.into_data().try_into_vec::<f32>().expect("g f32")
+    } else {
+        grad.cast(DType::F32)
+            .into_data()
+            .try_into_vec::<f32>()
+            .expect("g cast f32")
+    };
+    let mut upd_vec = vec![0.0_f32; len];
+
+    for b in 0..n_blocks {
+        let old_sm = sc_vec[b];
+        let b_start = b * 256;
+        let b_end = (b_start + 256).min(len);
+        let mut bm = [0.0_f32; 256];
+        let mut new_sm = 0.0_f32;
+        for local in 0..(b_end - b_start) {
+            let idx = b_start + local;
+            let w = mp_vec[idx / 4];
+            let shift = (idx & 3) * 8;
+            let q = ((w >> shift) & 255) as f32;
+            let m_old = old_sm * ((q - 127.0) / 127.0);
+            let g = g_vec[idx] * eff_scale;
+            let m_new = mom * m_old + one_minus_m * g;
+            bm[local] = m_new;
+            upd_vec[idx] = one_minus_m * g + mom * m_new;
+            new_sm = new_sm.max(m_new.abs());
+        }
+        sc_vec[b] = new_sm;
+        let inv_sm = if new_sm > 0.0 { 1.0 / new_sm } else { 0.0 };
+        let w_start = b * 64;
+        let w_end = (w_start + 64).min(packed_len);
+        for wi in w_start..w_end {
+            let mut word = 0u32;
+            for k in 0..4usize {
+                let idx = wi * 4 + k;
+                let q_u = if idx < b_end {
+                    let u = (bm[idx - b_start] * inv_sm).clamp(-1.0, 1.0);
+                    ((u * 127.0 + 127.0 + 0.5).clamp(0.0, 254.0)) as u32
+                } else {
+                    127u32
+                };
+                word |= q_u << (k * 8);
+            }
+            mp_vec[wi] = word;
+        }
+    }
+
+    let mp_out = if mp_orig_dtype == DType::U32 {
+        BurnTensor::<1, Int>::from_data(TensorData::new(mp_vec, [packed_len]), (&dev, DType::U32))
+    } else {
+        let i32_vec: Vec<i32> = mp_vec.into_iter().map(|x| x as i32).collect();
+        BurnTensor::<1, Int>::from_data(TensorData::new(i32_vec, [packed_len]), (&dev, DType::I32))
+    };
+    let sc_out = BurnTensor::<1>::from_data(sc_vec.as_slice(), &dev);
+    let u_out = BurnTensor::<1>::from_data(upd_vec.as_slice(), &dev);
+    (mp_out, sc_out, u_out)
+}
+
+/// Runs ONE fused zero-duplication BF16+residual plain Muon post-update on GPU.
+fn fused_muon_post_bf16res_tensor(
+    master_res: BurnTensor<1, Int>,
+    orth: BurnTensor<1>,
+    param: BurnTensor<1>,
+    decay_mul: f32,
+    lr: f32,
+) -> (BurnTensor<1, Int>, BurnTensor<1>) {
+    let len = param.dims()[0];
+    let packed_len = master_res.dims()[0];
+    let p_dt = param.dtype();
+
+    if master_res.clone().try_into_primitive::<Cube>().is_ok()
+        && orth.clone().try_into_primitive::<Cube>().is_ok()
+        && param.clone().try_into_primitive::<Cube>().is_ok()
+    {
+        let res_ft = master_res.try_into_primitive::<Cube>().unwrap();
+        let o_ft = orth.try_into_primitive::<Cube>().unwrap();
+        let p_ft = param.try_into_primitive::<Cube>().unwrap();
+        let client = p_ft.client.clone();
+        let stream = StreamId::current();
+        let (res_ir, o_ir, p_ir) = (res_ft.into_ir(), o_ft.into_ir(), p_ft.into_ir());
+        let out_res_ir = TensorIr::uninit(
+            client.create_empty_handle(),
+            Shape::new([packed_len]),
+            DType::U32,
+        );
+        let out_p_ir = TensorIr::uninit(client.create_empty_handle(), Shape::new([len]), p_dt);
+        let (ores_id, op_id) = (out_res_ir.id, out_p_ir.id);
+        let op_ir = OperationIr::Custom(CustomOpIr::new(
+            "cg_fused_gpu_muon_post_bf16res",
+            &[res_ir.clone(), o_ir.clone(), p_ir.clone()],
+            &[out_res_ir, out_p_ir],
+        ));
+        let mut outs = client.register(
+            stream,
+            op_ir,
+            OperationFn(move |handles: &mut CubeHandleContainer| {
+                let mut res_c = into_contiguous(handles.get_int_tensor::<CubeBackend>(&res_ir));
+                let o_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&o_ir));
+                let mut p_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&p_ir));
+                let c_client = p_c.client.clone();
+                if !res_c.can_mut() {
+                    res_c = res_c.copy();
+                }
+                // `param` is READ-WRITE (top 16 bits of master): MUST copy, never empty!
+                if !p_c.can_mut() {
+                    p_c = p_c.copy();
+                }
+                let blocks = ((len + 1) / 2 + 127) / 128;
+                fused_muon_post_bf16res_inplace_kernel::launch(
+                    &c_client,
+                    grid_2d(blocks),
+                    CubeDim::new_1d(128),
+                    res_c.clone().into_tensor_arg(),
+                    o_c.into_tensor_arg(),
+                    p_c.clone().into_tensor_arg(),
+                    decay_mul,
+                    lr,
+                    dtype_to_storage_type(p_dt),
+                );
+                handles.register_int_tensor::<CubeBackend>(&ores_id, res_c);
+                handles.register_float_tensor::<CubeBackend>(&op_id, p_c);
+                Ok(())
+            }),
+        );
+        let p_out = BurnTensor::<1>::from_primitive::<Cube>(outs.pop().unwrap());
+        let res_out = BurnTensor::<1, Int>::from_primitive::<Cube>(outs.pop().unwrap());
+        return (res_out, p_out);
+    }
+
+    // Exact CPU reference fallback
+    let dev = param.device();
+    let res_orig_dtype = master_res.dtype();
+    let p_data = param.into_data();
+    let res_data = master_res.into_data();
+    let mut w_vec = decode_bf16_residual_data(&p_data, res_data, len);
+    let o_vec = orth.into_data().try_into_vec::<f32>().expect("orth f32");
+    for (w, &o) in w_vec.iter_mut().zip(o_vec.iter()) {
+        *w = *w * decay_mul - lr * o;
+    }
+    let (p_new, res_words) = if p_dt == DType::BF16 {
+        let bf_vals: Vec<bf16> = w_vec.iter().map(|&w| bf16::from_f32(w)).collect();
+        let res_w = encode_bf16_residual_words(&w_vec);
+        let p_t = BurnTensor::<1>::from_data(TensorData::new(bf_vals, [len]), (&dev, DType::BF16));
+        (p_t, res_w)
+    } else {
+        let p_t = BurnTensor::<1>::from_data(w_vec.as_slice(), &dev);
+        let p_cast = if p_dt == DType::F32 { p_t } else { p_t.cast(p_dt) };
+        (p_cast, vec![0u32; packed_len])
+    };
+    let res_new = if res_orig_dtype == DType::U32 {
+        BurnTensor::<1, Int>::from_data(TensorData::new(res_words, [packed_len]), (&dev, DType::U32))
+    } else {
+        let res_i32: Vec<i32> = res_words.into_iter().map(|x| x as i32).collect();
+        BurnTensor::<1, Int>::from_data(TensorData::new(res_i32, [packed_len]), (&dev, DType::I32))
+    };
+    (res_new, p_new)
+}
+
+/// Runs ONE fused zero-duplication BF16+residual GPU NorMuon row-variance normalization +
+/// Frobenius norm restore + weight update in a single Burn CustomOp (3 tiny CubeCL launches,
+/// ZERO FP32 master buffer, ZERO `[rows, cols]` intermediate allocations!).
+#[allow(clippy::too_many_arguments)]
+pub fn fused_normuon_post_bf16res_tensor(
+    master_res: BurnTensor<1, Int>,
+    orth_flat: BurnTensor<1>,
+    row_v: BurnTensor<1>,
+    param: BurnTensor<1>,
+    rows: usize,
+    cols: usize,
+    rms_scale: f32,
+    b2: f32,
+    bc2_row: f32,
+    eps: f32,
+    decay_mul: f32,
+    muon_lr: f32,
+) -> (BurnTensor<1, Int>, BurnTensor<1>, BurnTensor<1>) {
+    let len = param.dims()[0];
+    let packed_len = master_res.dims()[0];
+    let p_dt = param.dtype();
+
+    if master_res.clone().try_into_primitive::<Cube>().is_ok()
+        && orth_flat.clone().try_into_primitive::<Cube>().is_ok()
+        && row_v.clone().try_into_primitive::<Cube>().is_ok()
+        && param.clone().try_into_primitive::<Cube>().is_ok()
+    {
+        let res_ft = master_res.try_into_primitive::<Cube>().unwrap();
+        let o_ft = orth_flat.try_into_primitive::<Cube>().unwrap();
+        let rv_ft = row_v.try_into_primitive::<Cube>().unwrap();
+        let p_ft = param.try_into_primitive::<Cube>().unwrap();
+        let client = p_ft.client.clone();
+        let stream = StreamId::current();
+        let (res_ir, o_ir, rv_ir, p_ir) = (
+            res_ft.into_ir(),
+            o_ft.into_ir(),
+            rv_ft.into_ir(),
+            p_ft.into_ir(),
+        );
+        let out_res_ir = TensorIr::uninit(
+            client.create_empty_handle(),
+            Shape::new([packed_len]),
+            DType::U32,
+        );
+        let out_rv_ir =
+            TensorIr::uninit(client.create_empty_handle(), Shape::new([rows]), DType::F32);
+        let out_p_ir = TensorIr::uninit(client.create_empty_handle(), Shape::new([len]), p_dt);
+        let (ores_id, orv_id, op_id) = (out_res_ir.id, out_rv_ir.id, out_p_ir.id);
+        let op_ir = OperationIr::Custom(CustomOpIr::new(
+            "cg_fused_gpu_normuon_post_bf16res",
+            &[res_ir.clone(), o_ir.clone(), rv_ir.clone(), p_ir.clone()],
+            &[out_res_ir, out_rv_ir, out_p_ir],
+        ));
+        let rms_scale_sq = rms_scale * rms_scale;
+        let one_minus_b2 = 1.0_f32 - b2;
+        let inv_bc2 = 1.0_f32 / bc2_row;
+        let lr_eff = muon_lr * rms_scale;
+        let mut outs = client.register(
+            stream,
+            op_ir,
+            OperationFn(move |handles: &mut CubeHandleContainer| {
+                let mut res_c = into_contiguous(handles.get_int_tensor::<CubeBackend>(&res_ir));
+                let o_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&o_ir));
+                let mut rv_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&rv_ir));
+                let mut p_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&p_ir));
+                let c_client = p_c.client.clone();
+                let c_dev = p_c.device.clone();
+                if !res_c.can_mut() {
+                    res_c = res_c.copy();
+                }
+                if !rv_c.can_mut() {
+                    rv_c = rv_c.copy();
+                }
+                // `param` is READ-WRITE (top 16 bits of master): MUST copy, never empty!
+                if !p_c.can_mut() {
+                    p_c = p_c.copy();
+                }
+                let row_meta = empty_device_dtype(
+                    c_client.clone(),
+                    c_dev.clone(),
+                    Shape::new([rows * 3]),
+                    DType::F32,
+                );
+                let ratio_c =
+                    empty_device_dtype(c_client.clone(), c_dev, Shape::new([1]), DType::F32);
+                normuon_row_stats_kernel::launch(
+                    &c_client,
+                    grid_2d(rows),
+                    CubeDim::new_1d(256),
+                    o_c.clone().into_tensor_arg(),
+                    rv_c.clone().into_tensor_arg(),
+                    row_meta.clone().into_tensor_arg(),
+                    rows as u32,
+                    cols as u32,
+                    rms_scale_sq,
+                    b2,
+                    one_minus_b2,
+                    inv_bc2,
+                    eps,
+                );
+                normuon_global_ratio_kernel::launch(
+                    &c_client,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_1d(256),
+                    row_meta.clone().into_tensor_arg(),
+                    ratio_c.clone().into_tensor_arg(),
+                    rows as u32,
+                    eps,
+                );
+                let blocks = ((len + 1) / 2 + 127) / 128;
+                fused_normuon_post_bf16res_inplace_kernel::launch(
+                    &c_client,
+                    grid_2d(blocks),
+                    CubeDim::new_1d(128),
+                    res_c.clone().into_tensor_arg(),
+                    o_c.into_tensor_arg(),
+                    row_meta.into_tensor_arg(),
+                    ratio_c.into_tensor_arg(),
+                    p_c.clone().into_tensor_arg(),
+                    cols as u32,
+                    decay_mul,
+                    lr_eff,
+                    dtype_to_storage_type(p_dt),
+                );
+                handles.register_int_tensor::<CubeBackend>(&ores_id, res_c);
+                handles.register_float_tensor::<CubeBackend>(&orv_id, rv_c);
+                handles.register_float_tensor::<CubeBackend>(&op_id, p_c);
+                Ok(())
+            }),
+        );
+        let p_out = BurnTensor::<1>::from_primitive::<Cube>(outs.pop().unwrap());
+        let rv_out = BurnTensor::<1>::from_primitive::<Cube>(outs.pop().unwrap());
+        let res_out = BurnTensor::<1, Int>::from_primitive::<Cube>(outs.pop().unwrap());
+        return (res_out, rv_out, p_out);
+    }
+
+    // Exact CPU reference fallback
+    let dev = param.device();
+    let res_orig_dtype = master_res.dtype();
+    let p_data = param.into_data();
+    let res_data = master_res.into_data();
+    let mut w_vec = decode_bf16_residual_data(&p_data, res_data, len);
+    let o_vec = orth_flat.into_data().try_into_vec::<f32>().expect("orth f32");
+    let mut rv_vec = row_v.into_data().try_into_vec::<f32>().expect("row_v f32");
+
+    let mut inv_d = vec![0.0_f32; rows];
+    let mut pre_sq = 0.0_f64;
+    let mut post_sq = 0.0_f64;
+    let rms_sq = rms_scale * rms_scale;
+    for r in 0..rows {
+        let mut r_sum_sq = 0.0_f64;
+        let off = r * cols;
+        for c in 0..cols {
+            let x = f64::from(o_vec[off + c]);
+            r_sum_sq += x * x;
+        }
+        let r_scaled = (r_sum_sq as f32) * rms_sq;
+        let r_sq = r_scaled / (cols as f32);
+        let rv_n = b2 * rv_vec[r] + (1.0 - b2) * r_sq;
+        rv_vec[r] = rv_n;
+        let id = 1.0_f32 / ((rv_n / bc2_row).sqrt() + eps);
+        inv_d[r] = id;
+        pre_sq += f64::from(r_scaled);
+        post_sq += f64::from(r_scaled) * f64::from(id) * f64::from(id);
+    }
+    let ratio = (pre_sq.sqrt().max(f64::from(eps)) / post_sq.sqrt().max(f64::from(eps))) as f32;
+    let lr_ratio = muon_lr * rms_scale * ratio;
+    for r in 0..rows {
+        let rs = inv_d[r];
+        let off = r * cols;
+        for c in 0..cols {
+            let idx = off + c;
+            w_vec[idx] = w_vec[idx] * decay_mul - lr_ratio * (o_vec[idx] * rs);
+        }
+    }
+
+    let (p_new, res_words) = if p_dt == DType::BF16 {
+        let bf_vals: Vec<bf16> = w_vec.iter().map(|&w| bf16::from_f32(w)).collect();
+        let res_w = encode_bf16_residual_words(&w_vec);
+        let p_t = BurnTensor::<1>::from_data(TensorData::new(bf_vals, [len]), (&dev, DType::BF16));
+        (p_t, res_w)
+    } else {
+        let p_t = BurnTensor::<1>::from_data(w_vec.as_slice(), &dev);
+        let p_cast = if p_dt == DType::F32 { p_t } else { p_t.cast(p_dt) };
+        (p_cast, vec![0u32; packed_len])
+    };
+    let res_new = if res_orig_dtype == DType::U32 {
+        BurnTensor::<1, Int>::from_data(TensorData::new(res_words, [packed_len]), (&dev, DType::U32))
+    } else {
+        let res_i32: Vec<i32> = res_words.into_iter().map(|x| x as i32).collect();
+        BurnTensor::<1, Int>::from_data(TensorData::new(res_i32, [packed_len]), (&dev, DType::I32))
+    };
+    let rv_out = BurnTensor::<1>::from_data(rv_vec.as_slice(), &dev);
+    (res_new, rv_out, p_new)
 }
 
 /// Runs fused GPU AdamW on `embed_tokens.weight` (`[rows, cols]`) with exact shared-mode
@@ -2893,22 +3554,24 @@ impl GpuAdamW {
         match (self.mode, self.config.mode) {
             (GpuAdamWMode::Fp32, HostOptimMode::Muon) => "gpu-muon-fp32",
             (GpuAdamWMode::Fp32, HostOptimMode::NorMuon) => "gpu-normuon-fp32",
+            (GpuAdamWMode::Blockwise8Bit, HostOptimMode::Muon) => "gpu-muon-8bit",
+            (GpuAdamWMode::Blockwise8Bit, HostOptimMode::NorMuon) => "gpu-normuon-8bit",
+            (GpuAdamWMode::Bf16Residual8Bit, HostOptimMode::Muon) => "gpu-muon-8bit-bf16res",
+            (GpuAdamWMode::Bf16Residual8Bit, HostOptimMode::NorMuon) => "gpu-normuon-8bit-bf16res",
             _ => self.mode.label(),
         }
     }
 
-    pub fn reset_all_states(&mut self, device: &burn::tensor::Device) {
-        for (name, slot) in self.slots.iter_mut() {
-            let skip_v = self.mode == GpuAdamWMode::Fp32
-                && self.config.mode != HostOptimMode::AdamW
-                && HostAdamW::is_muon_eligible(name, slot.shape_2d);
-            let (m, v, mv_packed, mv_scales) =
-                Self::alloc_zero_moments_for_slot(self.mode, slot.numel, skip_v, device);
-            slot.m = m;
-            slot.v = v;
+    pub fn reset_all_states(&mut self, _device: &burn::tensor::Device) {
+        // Lazy-reset: drop all moment buffers immediately so switching optimizer families
+        // (e.g. AdamW -> NorMuon) or leaving Option-A anchor params frozen allocates ZERO
+        // unneeded slabs in CubeCL's PoolArena. Moments allocate on first `step()`!
+        for slot in self.slots.values_mut() {
+            slot.m = None;
+            slot.v = None;
             slot.row_v = None;
-            slot.mv_packed = mv_packed;
-            slot.mv_scales = mv_scales;
+            slot.mv_packed = None;
+            slot.mv_scales = None;
             slot.step_count = 0;
         }
         self.step_count = 0;
@@ -2936,6 +3599,15 @@ impl GpuAdamW {
                 None,
                 None,
             ),
+            GpuAdamWMode::Blockwise8Bit | GpuAdamWMode::Bf16Residual8Bit if skip_v => {
+                // Muon/NorMuon 8-bit `m`-only storage: 4x u8 per u32 (`1.0 B/param`, ZERO `v`!)
+                // + 1 f32 absmax scale per 256 elements (`0.0156 B/param`)!
+                let packed_len = numel.div_ceil(4).max(1);
+                let n_blocks = numel.div_ceil(256).max(1);
+                let m_packed = BurnTensor::<1, Int>::zeros([packed_len], device).cast(DType::U32);
+                let m_scales = BurnTensor::<1>::zeros([n_blocks], device);
+                (None, None, Some(m_packed), Some(m_scales))
+            }
             _ => Self::alloc_zero_moments(mode, numel, device),
         }
     }
@@ -2985,26 +3657,23 @@ impl GpuAdamW {
         name: String,
         master: BurnTensor<1>,
         shape_2d: Option<(usize, usize)>,
-        device: &burn::tensor::Device,
+        _device: &burn::tensor::Device,
     ) {
         let numel = master.dims()[0];
         let weight_decay = HostAdamW::should_decay(&name);
         let valid_shape = shape_2d.filter(|&(r, c)| r.saturating_mul(c) == numel);
-        let skip_v = self.mode == GpuAdamWMode::Fp32
-            && self.config.mode != HostOptimMode::AdamW
-            && HostAdamW::is_muon_eligible(&name, valid_shape);
-        let (m, v, mv_packed, mv_scales) =
-            Self::alloc_zero_moments_for_slot(self.mode, numel, skip_v, device);
+        // Lazy moment allocation on first `step()` saves up to 1.35 GB of PoolArena slabs
+        // when switching AdamW -> NorMuon and 0 B for frozen Option-A anchor parameters!
         self.slots.insert(
             name,
             GpuParamSlot {
                 master: Some(master),
                 master_res: None,
-                m,
-                v,
+                m: None,
+                v: None,
                 row_v: None,
-                mv_packed,
-                mv_scales,
+                mv_packed: None,
+                mv_scales: None,
                 shape_2d: valid_shape,
                 weight_decay,
                 frozen: false,
@@ -3032,21 +3701,20 @@ impl GpuAdamW {
         numel: usize,
         master_res: BurnTensor<1, Int>,
         shape_2d: Option<(usize, usize)>,
-        device: &burn::tensor::Device,
+        _device: &burn::tensor::Device,
     ) {
         let weight_decay = HostAdamW::should_decay(&name);
         let valid_shape = shape_2d.filter(|&(r, c)| r.saturating_mul(c) == numel);
-        let (m, v, mv_packed, mv_scales) = Self::alloc_zero_moments(self.mode, numel, device);
         self.slots.insert(
             name,
             GpuParamSlot {
                 master: None,
                 master_res: Some(master_res),
-                m,
-                v,
+                m: None,
+                v: None,
                 row_v: None,
-                mv_packed,
-                mv_scales,
+                mv_packed: None,
+                mv_scales: None,
                 shape_2d: valid_shape,
                 weight_decay,
                 frozen: false,
@@ -3158,8 +3826,11 @@ impl GpuAdamW {
                     {
                         let (rows, cols) = slot.shape_2d.unwrap();
                         let master = slot.master.take().expect("gpu master");
-                        let m = slot.m.take().expect("gpu m");
                         let dev = master.device();
+                        let m = slot
+                            .m
+                            .take()
+                            .unwrap_or_else(|| BurnTensor::<1>::zeros([slot.numel], &dev));
 
                         let mom = cfg.muon_momentum;
                         let one_minus_m = 1.0 - mom;
@@ -3236,8 +3907,15 @@ impl GpuAdamW {
                     }
 
                     let master = slot.master.take().expect("gpu master");
-                    let m = slot.m.take().expect("gpu m");
-                    let v = slot.v.take().expect("gpu v");
+                    let dev = master.device();
+                    let m = slot
+                        .m
+                        .take()
+                        .unwrap_or_else(|| BurnTensor::<1>::zeros([slot.numel], &dev));
+                    let v = slot
+                        .v
+                        .take()
+                        .unwrap_or_else(|| BurnTensor::<1>::zeros([slot.numel], &dev));
                     let (w_new, m_new, v_new, p_new) = match emb_shared {
                         Some((rows, cols, beta))
                             if is_wte && beta < 1.0 && slot.numel == rows.saturating_mul(cols) =>
@@ -3285,9 +3963,112 @@ impl GpuAdamW {
                     gpu_params.insert(name.clone(), p_new);
                 }
                 GpuAdamWMode::Blockwise8Bit => {
+                    // GPU-resident 8-bit `m`-only Muon / NorMuon (`5.0156 B/param` on FP16/F32 GPUs!)
+                    if cfg.mode != HostOptimMode::AdamW
+                        && HostAdamW::is_muon_eligible(name, slot.shape_2d)
+                    {
+                        let (rows, cols) = slot.shape_2d.unwrap();
+                        let master = slot.master.take().expect("gpu master");
+                        let dev = master.device();
+                        let (m_packed, m_scales) = match (slot.mv_packed.take(), slot.mv_scales.take()) {
+                            (Some(mp), Some(sc)) => (mp, sc),
+                            _ => {
+                                let (_, _, mp, sc) = Self::alloc_zero_moments_for_slot(
+                                    self.mode, slot.numel, true, &dev,
+                                );
+                                (mp.expect("m_packed"), sc.expect("m_scales"))
+                            }
+                        };
+
+                        let mom = cfg.muon_momentum;
+                        let one_minus_m = 1.0 - mom;
+                        let (mp_new, sc_new, upd_in) = fused_muon_8bit_pre_tensor(
+                            m_packed,
+                            m_scales,
+                            g,
+                            eff_scale,
+                            mom,
+                            one_minus_m,
+                        );
+                        self.ns_call_count.fetch_add(1, Ordering::Relaxed);
+                        let rms_scale = 0.2_f32 * (rows.max(cols) as f32).sqrt();
+                        let force_fp32_ns5 = matches!(
+                            std::env::var("CG_MUON_NS5_FP32").ok().as_deref().map(str::trim),
+                            Some("1" | "true" | "TRUE" | "yes" | "on")
+                        );
+                        let use_mixed_bf16_ns5 = !force_fp32_ns5
+                            && p.dtype() == DType::BF16
+                            && upd_in.clone().try_into_primitive::<Cube>().is_ok()
+                            && native_blas_any_loaded();
+                        let orth_raw = if use_mixed_bf16_ns5 {
+                            gpu_zeropower_ns5_mixed_f32_dest(
+                                upd_in.reshape([rows, cols]),
+                                cfg.muon_ns_steps,
+                                1e-7,
+                            )
+                        } else {
+                            gpu_zeropower_ns5_f32(
+                                upd_in.reshape([rows, cols]),
+                                cfg.muon_ns_steps,
+                                1e-7,
+                            )
+                        };
+                        let orth_flat = orth_raw.reshape([slot.numel]);
+                        let decay_mul_m = if cfg.muon_weight_decay > 0.0 {
+                            1.0 - cfg.muon_lr * cfg.muon_weight_decay
+                        } else {
+                            1.0
+                        };
+                        let (w_new, p_new) = if cfg.mode == HostOptimMode::NorMuon {
+                            let row_v = slot
+                                .row_v
+                                .take()
+                                .unwrap_or_else(|| BurnTensor::<1>::zeros([rows], &dev));
+                            let b2 = cfg.muon_norm_beta2;
+                            let bc2_row = 1.0 - b2.powi(t);
+                            let (w_n, rv_n, p_n) = fused_normuon_post_tensor(
+                                master,
+                                orth_flat,
+                                row_v,
+                                p,
+                                rows,
+                                cols,
+                                rms_scale,
+                                b2,
+                                bc2_row,
+                                cfg.eps,
+                                decay_mul_m,
+                                cfg.muon_lr,
+                            );
+                            slot.row_v = Some(rv_n);
+                            (w_n, p_n)
+                        } else {
+                            fused_muon_post_tensor(
+                                master,
+                                orth_flat,
+                                p,
+                                decay_mul_m,
+                                cfg.muon_lr * rms_scale,
+                            )
+                        };
+                        slot.master = Some(w_new);
+                        slot.mv_packed = Some(mp_new);
+                        slot.mv_scales = Some(sc_new);
+                        gpu_params.insert(name.clone(), p_new);
+                        continue;
+                    }
+
                     let master = slot.master.take().expect("gpu master");
-                    let mv_packed = slot.mv_packed.take().expect("gpu mv_packed");
-                    let mv_scales = slot.mv_scales.take().expect("gpu mv_scales");
+                    let dev = master.device();
+                    let (mv_packed, mv_scales) = match (slot.mv_packed.take(), slot.mv_scales.take()) {
+                        (Some(mp), Some(sc)) => (mp, sc),
+                        _ => {
+                            let (_, _, mp, sc) = Self::alloc_zero_moments_for_slot(
+                                self.mode, slot.numel, false, &dev,
+                            );
+                            (mp.expect("mv_packed"), sc.expect("mv_scales"))
+                        }
+                    };
                     let (w_new, mv_new, sc_new, p_new) = match emb_shared {
                         Some((rows, cols, beta))
                             if is_wte && beta < 1.0 && slot.numel == rows.saturating_mul(cols) =>
@@ -3335,8 +4116,152 @@ impl GpuAdamW {
                     gpu_params.insert(name.clone(), p_new);
                 }
                 GpuAdamWMode::Bf16Residual8Bit => {
-                    let mv_packed = slot.mv_packed.take().expect("gpu mv_packed");
-                    let mv_scales = slot.mv_scales.take().expect("gpu mv_scales");
+                    // Consumer-GPU `< 12 GiB` VRAM zero-duplication BF16+residual + 8-bit `m`-only
+                    // Muon/NorMuon (`3.0156 B/param` total optimizer state on Muon 2D matrices!).
+                    if cfg.mode != HostOptimMode::AdamW
+                        && HostAdamW::is_muon_eligible(name, slot.shape_2d)
+                    {
+                        let (rows, cols) = slot.shape_2d.unwrap();
+                        let dev = p.device();
+                        let (m_packed, m_scales) = match (slot.mv_packed.take(), slot.mv_scales.take()) {
+                            (Some(mp), Some(sc)) => (mp, sc),
+                            _ => {
+                                let (_, _, mp, sc) = Self::alloc_zero_moments_for_slot(
+                                    self.mode, slot.numel, true, &dev,
+                                );
+                                (mp.expect("m_packed"), sc.expect("m_scales"))
+                            }
+                        };
+
+                        let mom = cfg.muon_momentum;
+                        let one_minus_m = 1.0 - mom;
+                        let (mp_new, sc_new, upd_in) = fused_muon_8bit_pre_tensor(
+                            m_packed,
+                            m_scales,
+                            g,
+                            eff_scale,
+                            mom,
+                            one_minus_m,
+                        );
+                        self.ns_call_count.fetch_add(1, Ordering::Relaxed);
+                        let rms_scale = 0.2_f32 * (rows.max(cols) as f32).sqrt();
+                        let force_fp32_ns5 = matches!(
+                            std::env::var("CG_MUON_NS5_FP32").ok().as_deref().map(str::trim),
+                            Some("1" | "true" | "TRUE" | "yes" | "on")
+                        );
+                        let use_mixed_bf16_ns5 = !force_fp32_ns5
+                            && p.dtype() == DType::BF16
+                            && upd_in.clone().try_into_primitive::<Cube>().is_ok()
+                            && native_blas_any_loaded();
+                        let orth_raw = if use_mixed_bf16_ns5 {
+                            gpu_zeropower_ns5_mixed_f32_dest(
+                                upd_in.reshape([rows, cols]),
+                                cfg.muon_ns_steps,
+                                1e-7,
+                            )
+                        } else {
+                            gpu_zeropower_ns5_f32(
+                                upd_in.reshape([rows, cols]),
+                                cfg.muon_ns_steps,
+                                1e-7,
+                            )
+                        };
+                        let orth_flat = orth_raw.reshape([slot.numel]);
+                        let decay_mul_m = if cfg.muon_weight_decay > 0.0 {
+                            1.0 - cfg.muon_lr * cfg.muon_weight_decay
+                        } else {
+                            1.0
+                        };
+
+                        if let Some(master_res) = slot.master_res.take() {
+                            let (res_new, p_new) = if cfg.mode == HostOptimMode::NorMuon {
+                                let row_v = slot
+                                    .row_v
+                                    .take()
+                                    .unwrap_or_else(|| BurnTensor::<1>::zeros([rows], &dev));
+                                let b2 = cfg.muon_norm_beta2;
+                                let bc2_row = 1.0 - b2.powi(t);
+                                let (r_n, rv_n, p_n) = fused_normuon_post_bf16res_tensor(
+                                    master_res,
+                                    orth_flat,
+                                    row_v,
+                                    p,
+                                    rows,
+                                    cols,
+                                    rms_scale,
+                                    b2,
+                                    bc2_row,
+                                    cfg.eps,
+                                    decay_mul_m,
+                                    cfg.muon_lr,
+                                );
+                                slot.row_v = Some(rv_n);
+                                (r_n, p_n)
+                            } else {
+                                fused_muon_post_bf16res_tensor(
+                                    master_res,
+                                    orth_flat,
+                                    p,
+                                    decay_mul_m,
+                                    cfg.muon_lr * rms_scale,
+                                )
+                            };
+                            slot.master_res = Some(res_new);
+                            slot.mv_packed = Some(mp_new);
+                            slot.mv_scales = Some(sc_new);
+                            gpu_params.insert(name.clone(), p_new);
+                        } else {
+                            let master = slot.master.take().expect("gpu master");
+                            let (w_new, p_new) = if cfg.mode == HostOptimMode::NorMuon {
+                                let row_v = slot
+                                    .row_v
+                                    .take()
+                                    .unwrap_or_else(|| BurnTensor::<1>::zeros([rows], &dev));
+                                let b2 = cfg.muon_norm_beta2;
+                                let bc2_row = 1.0 - b2.powi(t);
+                                let (w_n, rv_n, p_n) = fused_normuon_post_tensor(
+                                    master,
+                                    orth_flat,
+                                    row_v,
+                                    p,
+                                    rows,
+                                    cols,
+                                    rms_scale,
+                                    b2,
+                                    bc2_row,
+                                    cfg.eps,
+                                    decay_mul_m,
+                                    cfg.muon_lr,
+                                );
+                                slot.row_v = Some(rv_n);
+                                (w_n, p_n)
+                            } else {
+                                fused_muon_post_tensor(
+                                    master,
+                                    orth_flat,
+                                    p,
+                                    decay_mul_m,
+                                    cfg.muon_lr * rms_scale,
+                                )
+                            };
+                            slot.master = Some(w_new);
+                            slot.mv_packed = Some(mp_new);
+                            slot.mv_scales = Some(sc_new);
+                            gpu_params.insert(name.clone(), p_new);
+                        }
+                        continue;
+                    }
+
+                    let dev = p.device();
+                    let (mv_packed, mv_scales) = match (slot.mv_packed.take(), slot.mv_scales.take()) {
+                        (Some(mp), Some(sc)) => (mp, sc),
+                        _ => {
+                            let (_, _, mp, sc) = Self::alloc_zero_moments_for_slot(
+                                self.mode, slot.numel, false, &dev,
+                            );
+                            (mp.expect("mv_packed"), sc.expect("mv_scales"))
+                        }
+                    };
                     if let Some(master_res) = slot.master_res.take() {
                         let (res_new, mv_new, sc_new, p_new) = match emb_shared {
                             Some((rows, cols, beta))
@@ -4004,5 +4929,198 @@ mod tests {
         let wb = gb.export_master_weights(&pb)[&key].clone();
         let md = wa.iter().zip(wb.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
         assert!(md < 1e-6, "GPU NorMuon post-reload row_v leak: md={md:.3e}");
+    }
+
+    #[test]
+    fn gpu_normuon_8bit_bf16res_matches_fp32_host_and_halves_moment_storage() {
+        let dev = burn::tensor::Device::default();
+
+        for opt_mode in [HostOptimMode::Muon, HostOptimMode::NorMuon] {
+            let cfg = HostAdamWConfig {
+                mode: opt_mode,
+                lr: 1e-3,
+                muon_lr: 3e-3,
+                muon_momentum: 0.95,
+                muon_norm_beta2: 0.95,
+                muon_weight_decay: 0.02,
+                grad_clip_norm: 0.0,
+                ..Default::default()
+            };
+            let mut host = HostAdamW::new(cfg);
+            let mut gpu8 = GpuAdamW::with_mode(cfg, GpuAdamWMode::Bf16Residual8Bit);
+            let mut gpu_params = BTreeMap::new();
+
+            let cases: Vec<(&str, (usize, usize), Vec<f32>)> = vec![
+                (
+                    "core_blocks.0.q_proj.weight",
+                    (2, 2),
+                    vec![256.0 / 1024.0, 272.0 / 1024.0, 272.0 / 1024.0, 289.0 / 1024.0],
+                ),
+                (
+                    "core_blocks.0.k_proj.weight",
+                    (16, 64),
+                    (0..1024).map(|i| (((i * 17 + 3) % 101) as f32 - 50.0) * 0.008).collect(),
+                ),
+                (
+                    "core_blocks.0.down_proj.weight",
+                    (64, 17), // odd total len (1088 -> wait 64*17=1088, let's also add odd 17*19=323!)
+                    (0..64 * 17).map(|i| (((i * 29 + 5) % 97) as f32 - 48.0) * 0.007).collect(),
+                ),
+                (
+                    "core_blocks.0.o_proj.weight",
+                    (17, 19), // odd non-multiple-of-4 length = 323!
+                    (0..323).map(|i| (((i * 13 + 7) % 89) as f32 - 44.0) * 0.009).collect(),
+                ),
+                ("core_blocks.0.gate_proj.weight", (4, 8), vec![0.0_f32; 32]),
+                ("core_blocks.0.up_proj.weight", (4, 8), vec![1e-13_f32; 32]),
+                (
+                    "core_blocks.0.moe.experts.1.gate_proj.weight",
+                    (16, 32),
+                    (0..512)
+                        .map(|i| (((i * 31 + 11) % 103) as f32 - 51.0) * 0.008)
+                        .collect(),
+                ),
+                (
+                    // Exact rank-2 adversarial matrix (`cos(0.23 * i)` has 14 zero singular values
+                    // amplified ~484x by NS5): verify symmetric uniform INT8 still beats >= 0.985!
+                    "core_blocks.0.moe.experts.2.up_proj.weight",
+                    (16, 32),
+                    (0..512).map(|i| ((i as f32) * 0.23).cos() * 0.25).collect(),
+                ),
+                (
+                    "engram.proj.weight",
+                    (8, 4),
+                    (0..32).map(|i| (i as f32) * 0.02 - 0.3).collect(),
+                ),
+            ];
+
+            let mut init_map = BTreeMap::new();
+            for (name, shape, _) in &cases {
+                let len = shape.0 * shape.1;
+                let init: Vec<f32> = (0..len)
+                    .map(|i| ((i as f32) * 0.09).sin() * 0.1)
+                    .collect();
+                host.register_with_shape((*name).into(), init.clone(), Some(*shape));
+                let bf_vals: Vec<bf16> = init.iter().map(|&w| bf16::from_f32(w)).collect();
+                let res_w = encode_bf16_residual_words(&init);
+                let p_t =
+                    BurnTensor::<1>::from_data(TensorData::new(bf_vals, [len]), (&dev, DType::BF16));
+                let res_t = BurnTensor::<1, Int>::from_data(
+                    TensorData::new(res_w, [len.div_ceil(2)]),
+                    (&dev, DType::U32),
+                );
+                gpu_params.insert((*name).to_owned(), p_t);
+                gpu8.register_bf16_residual_with_shape((*name).into(), len, res_t, Some(*shape), &dev);
+                init_map.insert((*name).to_owned(), init);
+            }
+
+            // Lazy moment allocation: ZERO moment buffers before first `step()`!
+            assert!(gpu8.slots["core_blocks.0.k_proj.weight"].mv_packed.is_none());
+            assert!(gpu8.slots["core_blocks.0.k_proj.weight"].master.is_none());
+            assert!(gpu8.slots["core_blocks.0.k_proj.weight"].master_res.is_some());
+            assert_eq!(
+                gpu8.label(),
+                if opt_mode == HostOptimMode::NorMuon {
+                    "gpu-normuon-8bit-bf16res"
+                } else {
+                    "gpu-muon-8bit-bf16res"
+                }
+            );
+
+            // 3 steps including inactive expert step 2 + reactivation step 3!
+            let mut e1_after_s1 = Vec::new();
+            for step_i in 1..=3usize {
+                let mut gpu_grads = BTreeMap::new();
+                for (name, _, g_base) in &cases {
+                    if *name == "core_blocks.0.moe.experts.1.gate_proj.weight" && step_i == 2 {
+                        continue;
+                    }
+                    let g: Vec<f32> = g_base
+                        .iter()
+                        .enumerate()
+                        .map(|(j, &x)| x * (if step_i == 2 && j % 3 == 0 { 0.7 } else { 1.0 }))
+                        .collect();
+                    host.accumulate(name, &g);
+                    gpu_grads.insert(
+                        (*name).to_owned(),
+                        BurnTensor::<1>::from_data(g.as_slice(), &dev),
+                    );
+                }
+                let (_, _) = host.step(1.0);
+                let (g_norm, nf) = gpu8.grad_norm_and_finite(&gpu_grads, 1.0);
+                assert!(!nf);
+                gpu8.step(&mut gpu_grads, &mut gpu_params, 1.0, g_norm, None);
+                if step_i == 1 {
+                    // Verify EXACT 1.0 B/param (`numel.div_ceil(4)`) moment storage on Muon-eligible 2D slots
+                    // vs full 2.0 B/param (`numel.div_ceil(2)`) on AdamW fallback `engram.proj.weight`!
+                    assert_eq!(
+                        gpu8.slots["core_blocks.0.k_proj.weight"]
+                            .mv_packed
+                            .as_ref()
+                            .unwrap()
+                            .dims()[0],
+                        1024usize.div_ceil(4)
+                    );
+                    assert_eq!(
+                        gpu8.slots["core_blocks.0.o_proj.weight"]
+                            .mv_packed
+                            .as_ref()
+                            .unwrap()
+                            .dims()[0],
+                        323usize.div_ceil(4)
+                    );
+                    assert_eq!(
+                        gpu8.slots["engram.proj.weight"]
+                            .mv_packed
+                            .as_ref()
+                            .unwrap()
+                            .dims()[0],
+                        32usize.div_ceil(2)
+                    );
+                    e1_after_s1 = gpu8.export_master_weights(&gpu_params)
+                        ["core_blocks.0.moe.experts.1.gate_proj.weight"]
+                        .clone();
+                } else if step_i == 2 {
+                    assert_eq!(
+                        gpu8.export_master_weights(&gpu_params)
+                            ["core_blocks.0.moe.experts.1.gate_proj.weight"],
+                        e1_after_s1
+                    );
+                }
+            }
+
+            let g_exp = gpu8.export_master_weights(&gpu_params);
+            for (name, _, _) in &cases {
+                let hw = &host.slots[*name].master;
+                let gw = &g_exp[*name];
+                let init = &init_map[*name];
+                let mut err_sq = 0.0_f64;
+                let mut ref_sq = 0.0_f64;
+                let mut dot = 0.0_f64;
+                let mut got_sq = 0.0_f64;
+                for i in 0..hw.len() {
+                    let dh = f64::from(hw[i] - init[i]);
+                    let dg = f64::from(gw[i] - init[i]);
+                    err_sq += (dg - dh) * (dg - dh);
+                    ref_sq += dh * dh;
+                    got_sq += dg * dg;
+                    dot += dg * dh;
+                }
+                if ref_sq > 1e-12 {
+                    let cos = dot / (ref_sq.sqrt() * got_sq.sqrt()).max(1e-18);
+                    let min_cos = if *name == "core_blocks.0.moe.experts.2.up_proj.weight" {
+                        0.985
+                    } else {
+                        0.995
+                    };
+                    assert!(
+                        cos >= min_cos,
+                        "8-bit BF16-res {opt_mode:?} diverged from FP32 Host on {name}: cos={cos:.6} (want >= {min_cos})"
+                    );
+                } else {
+                    assert!(err_sq.sqrt() < 1e-5, "Tiny/zero residual mismatch on {name}");
+                }
+            }
+        }
     }
 }

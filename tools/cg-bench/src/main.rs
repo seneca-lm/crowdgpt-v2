@@ -890,6 +890,257 @@ fn main() -> Result<()> {
                     bail!("Sliding-window edge cases FAILED!");
                 }
             }
+            // 5. Track B1 Consumer-GPU `< 12 GiB` VRAM 8-bit BF16-Residual NorMuon Verification!
+            println!("\n=== [5/5] Track B1 Consumer-GPU 8-bit BF16-Residual NorMuon Verification ===");
+            {
+                use cg_engine::{HostAdamW, HostAdamWConfig, HostOptimMode};
+                use cg_model_burn::cache::upload_f32_1d;
+                use cg_model_burn::kernels::gpu_adamw::{
+                    GpuAdamW, GpuAdamWMode, decode_bf16_residual_data,
+                    fused_normuon_post_bf16res_tensor, upload_bf16_residual_u32,
+                };
+
+                // 5a. Direct GPU kernel parity of `fused_normuon_post_bf16res_tensor` vs FP64 reference
+                let b2 = 0.95_f32;
+                let bc2_row = 1.0 - b2;
+                let eps = 1e-8_f32;
+                let decay_mul = 0.9999_f32;
+                let lr = 0.02_f32;
+                for &(r, c, is_zero, label) in &[
+                    (2usize, 2usize, false, "2x2_tiny"),
+                    (1536, 4352, false, "prod_1536x4352_ffn"),
+                    (4352, 1536, false, "prod_4352x1536_down"),
+                    (64, 128, true, "zero_64x128"),
+                ] {
+                    let n = r * c;
+                    let w0: Vec<f32> = (0..n)
+                        .map(|i| (((i * 29 + 13) % 1009) as f32 / 1009.0 - 0.5) * 0.2)
+                        .collect();
+                    let mut orth: Vec<f32> = (0..n)
+                        .map(|i| {
+                            if is_zero {
+                                0.0
+                            } else {
+                                (((i * 71 + 3) % 1013) as f32 / 1013.0 - 0.5) * 0.05
+                            }
+                        })
+                        .collect();
+                    if !is_zero && r >= 2 {
+                        for j in 0..c {
+                            orth[j] *= 1e-5; // tiny row 0
+                            orth[c + j] = 0.0; // exact-zero row 1
+                        }
+                    }
+                    let rv0: Vec<f32> = (0..r).map(|i| ((i % 7) as f32) * 1e-5).collect();
+                    let rms_scale = 0.2_f32 * (r.max(c) as f32).sqrt();
+
+                    // Exact FP64 reference
+                    let mut rv_ref = vec![0.0_f64; r];
+                    let mut row_scale = vec![0.0_f64; r];
+                    let mut before_sq = 0.0_f64;
+                    let mut after_sq = 0.0_f64;
+                    for ri in 0..r {
+                        let mut sq = 0.0_f64;
+                        for ci in 0..c {
+                            let x = f64::from(orth[ri * c + ci]);
+                            sq += x * x;
+                        }
+                        before_sq += sq;
+                        let mean_sq = sq / (c as f64);
+                        let v_new = f64::from(b2) * f64::from(rv0[ri]) + (1.0 - f64::from(b2)) * mean_sq;
+                        rv_ref[ri] = v_new;
+                        let v_hat = v_new / f64::from(bc2_row);
+                        let rs = 1.0 / (v_hat.sqrt() + f64::from(eps));
+                        row_scale[ri] = rs;
+                        after_sq += sq * rs * rs;
+                    }
+                    let ratio = if after_sq > 0.0 {
+                        (before_sq / after_sq).sqrt()
+                    } else {
+                        1.0
+                    };
+                    let mut w_ref = vec![0.0_f64; n];
+                    for ri in 0..r {
+                        let mult = f64::from(lr) * f64::from(rms_scale) * ratio * row_scale[ri];
+                        for ci in 0..c {
+                            let idx = ri * c + ci;
+                            w_ref[idx] = f64::from(w0[idx]) * f64::from(decay_mul)
+                                - mult * f64::from(orth[idx]);
+                        }
+                    }
+
+                    let res_t = upload_bf16_residual_u32(&w0, &dev);
+                    let orth_t = Tensor::<1>::from_data(TensorData::new(orth, [n]), &dev);
+                    let rv_t = Tensor::<1>::from_data(TensorData::new(rv0, [r]), &dev);
+                    let p_t = upload_f32_1d(&w0, &dev, DType::BF16);
+                    let (res_n, rv_n, p_n) = fused_normuon_post_bf16res_tensor(
+                        res_t, orth_t, rv_t, p_t, r, c, rms_scale, b2, bc2_row, eps, decay_mul, lr,
+                    );
+                    let p_data = p_n.into_data();
+                    let w_got = decode_bf16_residual_data(&p_data, res_n.into_data(), n);
+                    let rv_got: Vec<f32> = rv_n.into_data().try_to_vec().unwrap();
+                    let mut max_dw = 0.0_f64;
+                    let mut max_drv = 0.0_f64;
+                    for i in 0..n {
+                        if !w_got[i].is_finite() {
+                            bail!("bf16res NorMuon kernel produced non-finite weight on {label}");
+                        }
+                        max_dw = max_dw.max((f64::from(w_got[i]) - w_ref[i]).abs());
+                    }
+                    for i in 0..r {
+                        if !rv_got[i].is_finite() {
+                            bail!("bf16res NorMuon kernel produced non-finite row_v on {label}");
+                        }
+                        max_drv = max_drv.max((f64::from(rv_got[i]) - rv_ref[i]).abs());
+                    }
+                    println!("BF16Res NorMuon {label:<20} | max_dW={max_dw:.2e} max_dRV={max_drv:.2e}");
+                    if max_dw > 5e-5 || max_drv > 5e-5 {
+                        bail!("BF16Res NorMuon kernel parity FAILED on {label}: max_dW={max_dw:.2e} max_dRV={max_drv:.2e}");
+                    }
+                }
+
+                // 5b. Composed 3-step `4352x1536` GPU `Bf16Residual8Bit` NorMuon vs FP32 HostAdamW
+                {
+                    let (r, c) = (4352usize, 1536usize);
+                    let n = r * c;
+                    let name = "core_blocks.0.down_proj.weight";
+                    let w0: Vec<f32> = (0..n)
+                        .map(|i| (((i * 37 + 11) % 997) as f32 / 997.0 - 0.5) * 0.04)
+                        .collect();
+                    let cfg = HostAdamWConfig {
+                        mode: HostOptimMode::NorMuon,
+                        lr: 1e-3,
+                        muon_lr: 0.01,
+                        muon_weight_decay: 0.01,
+                        grad_clip_norm: 0.0,
+                        ..Default::default()
+                    };
+                    let mut host = HostAdamW::new(cfg);
+                    host.register_with_shape(name.into(), w0.clone(), Some((r, c)));
+                    let mut gpu8 = GpuAdamW::with_mode(cfg, GpuAdamWMode::Bf16Residual8Bit);
+                    let mut gpu_params = BTreeMap::new();
+                    gpu_params.insert(name.to_owned(), upload_f32_1d(&w0, &dev, DType::BF16));
+                    gpu8.register_bf16_residual_with_shape(
+                        name.into(),
+                        n,
+                        upload_bf16_residual_u32(&w0, &dev),
+                        Some((r, c)),
+                        &dev,
+                    );
+                    for s in 1..=3usize {
+                        let mut g: Vec<f32> = (0..n)
+                            .map(|i| (((i * (13 + s * 7) + 5) % 1009) as f32 / 1009.0 - 0.5) * 0.02)
+                            .collect();
+                        for j in 0..c {
+                            g[j] *= 1e-5; // tiny row 0
+                            g[c + j] = 0.0; // exact-zero row 1
+                        }
+                        host.accumulate(name, &g);
+                        let mut gpu_grads = BTreeMap::new();
+                        gpu_grads.insert(name.to_owned(), upload_f32_1d(&g, &dev, DType::BF16));
+                        let _ = host.step(1.0);
+                        let (gn, nf) = gpu8.grad_norm_and_finite(&gpu_grads, 1.0);
+                        if nf {
+                            bail!("BF16Res NorMuon 4352x1536 step {s} non-finite grad norm");
+                        }
+                        gpu8.step(&mut gpu_grads, &mut gpu_params, 1.0, gn, None);
+                    }
+                    let packed_words = gpu8.slots[name].mv_packed.as_ref().unwrap().dims()[0];
+                    if packed_words != n.div_ceil(4) {
+                        bail!("Expected 1.0 B/param m_packed ({}), got {packed_words}", n.div_ceil(4));
+                    }
+                    let g_w = &gpu8.export_master_weights(&gpu_params)[name];
+                    let h_w = &host.slots[name].master;
+                    let (mut dot, mut hsq, mut gsq, mut r1_drift) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+                    for i in 0..n {
+                        let dh = f64::from(h_w[i] - w0[i]);
+                        let dg = f64::from(g_w[i] - w0[i]);
+                        dot += dh * dg;
+                        hsq += dh * dh;
+                        gsq += dg * dg;
+                        if i >= c && i < 2 * c {
+                            r1_drift = r1_drift.max((dg - dh).abs());
+                        }
+                    }
+                    let cos = dot / (hsq.sqrt() * gsq.sqrt()).max(1e-18);
+                    println!(
+                        "Composed 3-step 4352x1536 | label={} m_packed_words={} (1.0 B/p) cos={cos:.6} row1_drift={r1_drift:.2e}",
+                        gpu8.label(),
+                        packed_words
+                    );
+                    if !cos.is_finite() || cos < 0.995 || r1_drift > 1e-5 {
+                        bail!("Composed 3-step 4352x1536 Bf16Residual8Bit NorMuon FAILED: cos={cos:.6} row1_drift={r1_drift:.2e}");
+                    }
+                }
+
+                // 5c. Live 6-step GPU training convergence parity: `gpu-normuon-fp32` vs `gpu-normuon-8bit-bf16res`
+                {
+                    let mut spec = ModelSpec::tiny_v1_7_oracle();
+                    spec.name = "crowd-v1.8-tiny-b1-parity".into();
+                    spec.gqa_output_gate = true;
+                    spec.core_gqa_layers = Some(vec![0]);
+                    let (w_init, eg_init) = init_deterministic(&spec, 42);
+                    let tokens: Vec<i64> = (0..2 * (64 + 1))
+                        .map(|i| ((i * 7919 + 17) % spec.vocab_size) as i64)
+                        .collect();
+
+                    let run_6_steps = |vram_gb: f64, want_label: &str| -> Result<(Vec<f32>, BTreeMap<String, Vec<f32>>)> {
+                        let vlim = (vram_gb * 1024.0 * 1024.0 * 1024.0) as u64;
+                        let (d_i, c_i) = cg_model_burn::open_device(device, PrecisionMode::Bf16, Some(vlim))?;
+                        let b_i = VramBudgetPlanner::plan(&spec, vlim, c_i.active_precision, 2, 64);
+                        let mut eng = BurnComputeEngine::from_weights(
+                            spec.clone(),
+                            d_i,
+                            c_i,
+                            b_i,
+                            w_init.clone(),
+                            eg_init.clone(),
+                        )?;
+                        eng.set_optimizer_mode(HostOptimMode::NorMuon, None, None);
+                        if eng.optimizer_mode_label() != want_label {
+                            bail!("Expected optimizer label '{want_label}', got '{}'", eng.optimizer_mode_label());
+                        }
+                        let mut losses = Vec::new();
+                        for _ in 0..6 {
+                            eng.zero_grads();
+                            let rep = eng.forward_backward_microbatch(&tokens, 2, 64)?;
+                            losses.push(rep.total_loss);
+                            let orep = eng.optimizer_step(1.0)?;
+                            if orep.skipped_overflow {
+                                bail!("Unexpected overflow in {want_label} 6-step parity");
+                            }
+                        }
+                        Ok((losses, eng.export_master_weights()))
+                    };
+
+                    let (l_fp32, w_fp32) = run_6_steps(28.0, "gpu-normuon-fp32")?;
+                    let (l_q8, w_q8) = run_6_steps(12.0, "gpu-normuon-8bit-bf16res")?;
+                    let (mut dot, mut s1, mut s2) = (0.0_f64, 0.0_f64, 0.0_f64);
+                    for (k, v0) in &w_init {
+                        let v1 = &w_fp32[k];
+                        let v2 = &w_q8[k];
+                        for i in 0..v0.len() {
+                            let d1 = f64::from(v1[i] - v0[i]);
+                            let d2 = f64::from(v2[i] - v0[i]);
+                            dot += d1 * d2;
+                            s1 += d1 * d1;
+                            s2 += d2 * d2;
+                        }
+                    }
+                    let delta_cos = dot / (s1.sqrt() * s2.sqrt()).max(1e-18);
+                    let loss_diff = (l_fp32[5] - l_q8[5]).abs();
+                    println!(
+                        "Live 6-step v1.8 parity | fp32({:.4}->{:.4}) vs bf16res8({:.4}->{:.4}) | dLoss={:.4} delta_cos={:.6}",
+                        l_fp32[0], l_fp32[5], l_q8[0], l_q8[5], loss_diff, delta_cos
+                    );
+                    if l_q8[5] >= l_q8[0] || !delta_cos.is_finite() || delta_cos < 0.985 || loss_diff > 0.05 {
+                        bail!(
+                            "Live 6-step v1.8 gpu-normuon-8bit-bf16res parity FAILED: l_fp32={:?} l_q8={:?} cos={delta_cos:.6}",
+                            l_fp32, l_q8
+                        );
+                    }
+                }
+            }
             println!("ALL_DIAG_V18_GATES_PASS");
         }
         Command::Diag { device, dtype } => {
