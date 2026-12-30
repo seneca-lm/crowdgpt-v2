@@ -587,7 +587,13 @@ fn main() -> Result<()> {
                 };
                 for x in &mut w_init { *x = next_f(); }
                 for r in 0..rows {
-                    let row_scale = if r == 0 { 1e-6_f32 } else { 1.0_f32 };
+                    let row_scale = if r == 0 {
+                        1e-6_f32
+                    } else if r == 1 {
+                        0.0_f32
+                    } else {
+                        1.0_f32
+                    };
                     for c in 0..cols {
                         g1[r * cols + c] = next_f() * row_scale;
                     }
@@ -597,6 +603,9 @@ fn main() -> Result<()> {
                 let mut gpu_params = BTreeMap::new();
                 gpu_params.insert(key.clone(), w_gpu.clone().cast(DType::BF16));
                 gpu.register_with_shape(key.clone(), w_gpu, Some((rows, cols)), &dev);
+                let decay_mul = 1.0_f32 - cfg.muon_lr * cfg.muon_weight_decay;
+                let mut h_prev = w_init.clone();
+                let mut g_prev = w_init.clone();
                 for s_i in 0..3usize {
                     let gs: Vec<f32> = g1.iter().enumerate().map(|(i, &x)| x * if (i + s_i) % 5 == 0 { 0.8 } else { 1.0 }).collect();
                     host.accumulate(&key, &gs);
@@ -606,13 +615,42 @@ fn main() -> Result<()> {
                     let (gn, nf) = gpu.grad_norm_and_finite(&gg, 1.0);
                     if nf { bail!("composed tall 4352x1536 grad non-finite"); }
                     gpu.step(&mut gg, &mut gpu_params, 1.0, gn, None);
+
+                    // Astra `idea_015` Sec 3: verify tiny row 0, exact-zero row 1, and ordinary row 2 per step!
+                    let g_cur = gpu.export_master_weights(&gpu_params)[&key].clone();
+                    let h_cur = &host.slots[&key].master;
+                    require_all_finite("composed_tall_step", &g_cur, len)?;
+                    // Exact-zero row 1: must move ONLY by explicit weight decay!
+                    let mut row1_err = 0.0_f32;
+                    for c in 0..cols {
+                        let idx = cols + c;
+                        let want = g_prev[idx] * decay_mul;
+                        row1_err = row1_err.max((g_cur[idx] - want).abs());
+                    }
+                    if row1_err > 1e-6 {
+                        bail!("Composed tall NorMuon step {}: exact-zero row 1 drifted by {row1_err:.3e}", s_i + 1);
+                    }
+                    // Tiny row 0 & ordinary row 2: exclude decay and verify per-row cosine & norm ratio!
+                    for (r_label, r_idx, max_rel, min_cos) in [
+                        ("row0_tiny", 0usize, 0.05_f64, 0.995_f64),
+                        ("row2_norm", 2usize, 0.03_f64, 0.999_f64),
+                    ] {
+                        let h_upd: Vec<f32> = (0..cols).map(|c| h_prev[r_idx * cols + c] * decay_mul - h_cur[r_idx * cols + c]).collect();
+                        let g_upd: Vec<f32> = (0..cols).map(|c| g_prev[r_idx * cols + c] * decay_mul - g_cur[r_idx * cols + c]).collect();
+                        let (r_rel, r_cos, r_nr) = rel_err_cos_norm(&g_upd, &h_upd);
+                        let h_norm: f64 = h_upd.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>().sqrt();
+                        if h_norm < 1e-9 || r_rel > max_rel || r_cos < min_cos || (r_nr - 1.0).abs() > 0.05 {
+                            bail!("Composed tall NorMuon step {} {r_label} FAILED: rel={r_rel:.4} cos={r_cos:.5} nr={r_nr:.5} h_norm={h_norm:.3e}", s_i + 1);
+                        }
+                    }
+                    h_prev = h_cur.clone();
+                    g_prev = g_cur;
                 }
                 let g_exp = gpu.export_master_weights(&gpu_params);
-                require_all_finite("composed_tall_4352x1536", &g_exp[&key], len)?;
                 let dh: Vec<f32> = host.slots[&key].master.iter().zip(w_init.iter()).map(|(a, b)| a - b).collect();
                 let dg: Vec<f32> = g_exp[&key].iter().zip(w_init.iter()).map(|(a, b)| a - b).collect();
                 let (rel_e, cos_e, nr_e) = rel_err_cos_norm(&dg, &dh);
-                println!("composed_4352x1536_3st | rel_err={rel_e:.5} cos={cos_e:.6} norm_ratio={nr_e:.6} ns_calls={}", gpu.ns_calls());
+                println!("composed_4352x1536_3st | rel_err={rel_e:.5} cos={cos_e:.6} norm_ratio={nr_e:.6} row0+row1+row2=PASS ns_calls={}", gpu.ns_calls());
                 if rel_e > 0.03 || cos_e < 0.9995 || (nr_e - 1.0).abs() > 0.02 || gpu.ns_calls() != 3 {
                     bail!("Composed tall 4352x1536 GPU NorMuon FAILED: rel={rel_e} cos={cos_e} nr={nr_e}");
                 }
@@ -710,6 +748,87 @@ fn main() -> Result<()> {
                 println!("VJP {dt_label} overlap 1535+36| max_eDV={e_ov:.2e}");
                 if e_ov > tol_dv * 2.0 {
                     bail!("Tile-overlap accumulate VJP FAILED ({dt_label}): max_eDV={e_ov}");
+                }
+
+                // Astra `idea_015` Sec 2: Complementary signed-basis VJP with LARGE nonzero dQ, +/- dK, and dV!
+                // q=1536, W=512, 1 active head: Q[q]=e_0, dO[q]=e_1, sigma=+1 on 1025..1281, -1 on 1281..1537,
+                // K=sigma*e_2, V=16*sigma*e_1 -> O=0, dV[k,1]=1/512, dK[k,0]=+/-16/(512*sqrt(96)), dQ[q,2]=16/sqrt(96)!
+                {
+                    let mut qs = vec![0.0_f32; b * nh * t * hd];
+                    let mut ks = vec![0.0_f32; b * nk * t * hd];
+                    let mut vs = vec![0.0_f32; b * nk * t * hd];
+                    let mut dos = vec![0.0_f32; b * nh * t * hd];
+                    qs[1536 * hd + 0] = 1.0;
+                    dos[1536 * hd + 1] = 1.0;
+                    for k_pos in 1025..=1536 {
+                        let sigma = if k_pos < 1281 { 1.0_f32 } else { -1.0_f32 };
+                        ks[k_pos * hd + 2] = sigma;
+                        vs[k_pos * hd + 1] = 16.0 * sigma;
+                    }
+                    let qst = Tensor::<3>::from_data(TensorData::new(qs, [b * nh, t, hd]), &dev);
+                    let kst = Tensor::<3>::from_data(TensorData::new(ks, [b * nk, t, hd]), &dev);
+                    let vst = Tensor::<3>::from_data(TensorData::new(vs, [b * nk, t, hd]), &dev);
+                    let dost = Tensor::<3>::from_data(TensorData::new(dos, [b * nh, t, hd]), &dev);
+                    let (os_t, ss_t) = fused_flash_attn_fwd_cubecl_windowed(qst, kst, vst, nh, nk, 512, dt_use, true, w);
+                    let os_v: Vec<f32> = os_t.into_data().try_to_vec().unwrap();
+                    let (dqs_t, dks_t, dvs_t) = fused_flash_attn_bwd_cubecl(dost, ss_t.unwrap(), 1.0);
+                    let dqs_v: Vec<f32> = dqs_t.into_data().try_to_vec().unwrap();
+                    let dks_v: Vec<f32> = dks_t.into_data().try_to_vec().unwrap();
+                    let dvs_v: Vec<f32> = dvs_t.into_data().try_to_vec().unwrap();
+                    require_all_finite("signed_vjp:o", &os_v, b * nh * t * hd)?;
+                    require_all_finite("signed_vjp:dq", &dqs_v, b * nh * t * hd)?;
+                    require_all_finite("signed_vjp:dk", &dks_v, b * nk * t * hd)?;
+                    require_all_finite("signed_vjp:dv", &dvs_v, b * nk * t * hd)?;
+
+                    let want_dq = 16.0_f64 * scale; // 1.632993
+                    let want_dk_mag = 16.0_f64 * inv_w * scale; // 0.00318944
+                    let rel_tol = if dt_use == DType::BF16 { 0.015_f64 } else { 1e-5_f64 };
+                    let o_q_err = os_v[1536 * hd + 1].abs();
+                    let dq_rel = (f64::from(dqs_v[1536 * hd + 2]) - want_dq).abs() / want_dq;
+                    let mut dk_rel_max = 0.0_f64;
+                    let mut dv_rel_max = 0.0_f64;
+                    let mut dk_sum = 0.0_f64;
+                    let mut leak_max = 0.0_f32;
+                    for k_pos in 0..t {
+                        if (1025..=1536).contains(&k_pos) {
+                            let sigma = if k_pos < 1281 { 1.0_f64 } else { -1.0_f64 };
+                            let want_dk = sigma * want_dk_mag;
+                            let dk_got = f64::from(dks_v[k_pos * hd + 0]);
+                            let dv_got = f64::from(dvs_v[k_pos * hd + 1]);
+                            dk_sum += dk_got;
+                            dk_rel_max = dk_rel_max.max((dk_got - want_dk).abs() / want_dk_mag);
+                            dv_rel_max = dv_rel_max.max((dv_got - inv_w).abs() / inv_w);
+                        } else {
+                            leak_max = leak_max.max(dks_v[k_pos * hd + 0].abs()).max(dvs_v[k_pos * hd + 1].abs());
+                        }
+                    }
+                    // Verify zero leakage into KV heads 1..nk!
+                    for &x in &dks_v[t * hd..] { leak_max = leak_max.max(x.abs()); }
+                    for &x in &dvs_v[t * hd..] { leak_max = leak_max.max(x.abs()); }
+                    println!("VJP {dt_label} signed-basis  | O_err={o_q_err:.2e} rel_dQ={dq_rel:.4} rel_dK={dk_rel_max:.4} rel_dV={dv_rel_max:.4} sum_dK={dk_sum:.2e} leak={leak_max:.2e}");
+                    if o_q_err > 1e-4 || dq_rel > rel_tol || dk_rel_max > rel_tol || dv_rel_max > rel_tol || dk_sum.abs() > 1e-4 || leak_max > 0.0 {
+                        bail!("Signed-basis VJP FAILED ({dt_label}): dq_rel={dq_rel} dk_rel={dk_rel_max} dv_rel={dv_rel_max} sum_dk={dk_sum} leak={leak_max}");
+                    }
+                }
+            }
+            // Explicit W=511 and W=513 single-token boundary check at T=1024, qt=512!
+            for test_w in [511usize, 513usize] {
+                let (b, nh, nk, t, hd) = (1usize, 4usize, 2usize, 1024usize, 32usize);
+                let q_v = vec![0.0_f32; b * nh * t * hd];
+                let k_v = vec![0.0_f32; b * nk * t * hd];
+                let mut v_v = vec![0.0_f32; b * nk * t * hd];
+                v_v[0] = 1.0; // key 0, dim 0
+                let qt_t = Tensor::<3>::from_data(TensorData::new(q_v, [b * nh, t, hd]), &dev);
+                let kt_t = Tensor::<3>::from_data(TensorData::new(k_v, [b * nk, t, hd]), &dev);
+                let vt_t = Tensor::<3>::from_data(TensorData::new(v_v, [b * nk, t, hd]), &dev);
+                let (ow_t, _) = fused_flash_attn_fwd_cubecl_windowed(qt_t, kt_t, vt_t, nh, nk, 512, DType::F32, false, test_w);
+                let ow_v: Vec<f32> = ow_t.into_data().try_to_vec().unwrap();
+                require_all_finite("w511_513", &ow_v, b * nh * t * hd)?;
+                let in_val = ow_v[(test_w - 1) * hd];
+                let out_val = ow_v[test_w * hd];
+                let want_in = 1.0_f32 / (test_w as f32);
+                if (in_val - want_in).abs() > 1e-6 || out_val.abs() > 0.0 {
+                    bail!("Boundary W={test_w} FAILED: at q={} got {in_val} (want {want_in}), at q={test_w} got {out_val}", test_w - 1);
                 }
             }
             // Edge cases: W=1 (identity, dQ=dK=0), odd tail T=2051, W=511/513, and W>=T == W=0!
@@ -1368,20 +1487,39 @@ fn main() -> Result<()> {
             let accum_n = accum.max(1);
             let mut true_cycle_ms: Option<f64> = None;
             let mut true_cycle_tok_s: Option<f64> = None;
+            let mut true_cycle_ns_deltas: Vec<u64> = Vec::new();
+            let mut skipped_overflow_cycles: usize = 0;
             if optim_cycles > 0 {
                 engine.zero_grads();
                 let t_cyc = Instant::now();
                 for cyc in 0..optim_cycles {
+                    let ns_before = engine.optimizer_ns_calls();
                     for _ in 0..accum_n {
-                        let _ = engine.forward_backward_microbatch(&tokens, eff_batch, seq_len)?;
+                        let rep = engine.forward_backward_microbatch(&tokens, eff_batch, seq_len)?;
+                        if !rep.total_loss.is_finite() {
+                            bail!("cycle {} produced non-finite loss {}", cyc + 1, rep.total_loss);
+                        }
                     }
                     let orep = engine.optimizer_step(1.0 / (accum_n as f32))?;
+                    let ns_delta = engine.optimizer_ns_calls().saturating_sub(ns_before);
+                    true_cycle_ns_deltas.push(ns_delta);
+                    if orep.skipped_overflow || !orep.grad_norm.is_finite() {
+                        skipped_overflow_cycles += 1;
+                    }
                     eprintln!(
-                        "[cycle {}/{optim_cycles}] accum={accum_n} opt_ms={:.1} sync_ms={:.1}",
+                        "[cycle {}/{optim_cycles}] accum={accum_n} opt_ms={:.1} sync_ms={:.1} skipped={} gnorm={:.4} ns_delta={ns_delta}",
                         cyc + 1,
                         orep.host_optim_ms,
-                        orep.weight_sync_ms
+                        orep.weight_sync_ms,
+                        orep.skipped_overflow,
+                        orep.grad_norm,
                     );
+                    if orep.skipped_overflow {
+                        bail!("Astra idea_015 guard: cycle {} skipped optimizer step on overflow!", cyc + 1);
+                    }
+                    if opt_mode != cg_engine::HostOptimMode::AdamW && ns_delta == 0 {
+                        bail!("Astra idea_015 guard: cycle {} recorded 0 NS calls under {opt_mode:?}!", cyc + 1);
+                    }
                 }
                 let cyc_elapsed = t_cyc.elapsed().as_secs_f64();
                 let cyc_toks = (optim_cycles * accum_n * eff_batch * seq_len) as f64;
@@ -1435,6 +1573,8 @@ fn main() -> Result<()> {
                     "amortized_ms_per_step": amortized_ms_per_step.map(|v| (v * 100.0).round() / 100.0),
                     "amortized_tok_s": amortized_tok_s.map(|v| (v * 10.0).round() / 10.0),
                     "optim_cycles": optim_cycles,
+                    "skipped_overflow_cycles": skipped_overflow_cycles,
+                    "true_cycle_ns_deltas": true_cycle_ns_deltas,
                     "true_cycle_ms": true_cycle_ms.map(|v| (v * 100.0).round() / 100.0),
                     "true_cycle_tok_s": true_cycle_tok_s.map(|v| (v * 10.0).round() / 10.0),
                     "peak_vram_abs_mib": abs_vram_mib.map(|v| (v * 10.0).round() / 10.0),

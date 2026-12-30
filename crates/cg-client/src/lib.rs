@@ -371,18 +371,39 @@ impl VolunteerWorker {
                 bail!("graceful stop requested during local training");
             }
             let t_step = Instant::now();
-            self.engine.zero_grads();
+            let step_start_offset = offset;
             let mut step_loss_sum = 0.0_f64;
-            for _ga in 0..grad_accum {
-                let batch_toks = shard.sample_microbatch(offset, mb, sl);
-                offset = offset.wrapping_add(tokens_per_micro as u64);
-                let rep = self.engine.forward_backward_microbatch(&batch_toks, mb, sl)?;
-                self.train_microbatches_executed += 1;
-                loss_sum += f64::from(rep.total_loss);
-                step_loss_sum += f64::from(rep.total_loss);
-                loss_cnt += 1;
+            let mut retries = 0usize;
+            const MAX_OVERFLOW_RETRIES: usize = 4;
+            loop {
+                offset = step_start_offset;
+                self.engine.zero_grads();
+                step_loss_sum = 0.0_f64;
+                let mut attempt_loss_cnt = 0usize;
+                for _ga in 0..grad_accum {
+                    let batch_toks = shard.sample_microbatch(offset, mb, sl);
+                    offset = offset.wrapping_add(tokens_per_micro as u64);
+                    let rep = self.engine.forward_backward_microbatch(&batch_toks, mb, sl)?;
+                    self.train_microbatches_executed += 1;
+                    step_loss_sum += f64::from(rep.total_loss);
+                    attempt_loss_cnt += 1;
+                }
+                let opt = self.engine.optimizer_step(1.0 / (grad_accum as f32))?;
+                if !opt.skipped_overflow {
+                    loss_sum += step_loss_sum;
+                    loss_cnt += attempt_loss_cnt;
+                    break;
+                }
+                retries += 1;
+                if retries > MAX_OVERFLOW_RETRIES {
+                    bail!(
+                        "local step {}/{} skipped optimizer update on overflow {} consecutive times; aborting incomplete round",
+                        step_i + 1,
+                        ticket.local_steps,
+                        retries
+                    );
+                }
             }
-            let _opt = self.engine.optimizer_step(1.0 / (grad_accum as f32))?;
 
             let step_loss = step_loss_sum / (grad_accum as f64);
             let step_tok_s = f64::from(ticket.tokens_per_step) / t_step.elapsed().as_secs_f64().max(1e-4);
