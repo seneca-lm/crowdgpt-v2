@@ -953,9 +953,9 @@ fn test_engine_reload_weights_and_mode_switch_normuon_clean_reset() {
     eng_fresh.optimizer_step(1.0).unwrap();
     let w_fresh = eng_fresh.export_master_weights();
 
-    let mut eng_reloaded = build_cpu_engine(&spec, init_core.clone(), init_engram, batch, seq_len);
+    let mut eng_reloaded = build_cpu_engine(&spec, init_core.clone(), init_engram.clone(), batch, seq_len);
     // Start in AdamW, step once, switch to NorMuon (frees `v` on GPU / resets state), step twice,
-    // switch back to AdamW (reallocates `v`), switch back to NorMuon, reload_weights, then step once!
+    // switch back to AdamW (reallocates `v`), switch back to NorMuon, reload_weights (incl. engram!), then step once!
     eng_reloaded.forward_backward_microbatch(&tokens, batch, seq_len).unwrap();
     eng_reloaded.optimizer_step(1.0).unwrap();
     eng_reloaded.set_optimizer_mode(cg_engine::HostOptimMode::NorMuon, Some(0.02), Some(0.01));
@@ -968,7 +968,11 @@ fn test_engine_reload_weights_and_mode_switch_normuon_clean_reset() {
     eng_reloaded.optimizer_step(1.0).unwrap();
     eng_reloaded.set_optimizer_mode(cg_engine::HostOptimMode::NorMuon, Some(0.02), Some(0.01));
 
-    eng_reloaded.reload_weights(&init_core).unwrap();
+    let mut full_reload = init_core;
+    if let Some(eg) = init_engram {
+        full_reload.insert("engram.table.weight".to_owned(), eg);
+    }
+    eng_reloaded.reload_weights(&full_reload).unwrap();
     eng_reloaded.forward_backward_microbatch(&tokens, batch, seq_len).unwrap();
     eng_reloaded.optimizer_step(1.0).unwrap();
     let w_reloaded = eng_reloaded.export_master_weights();
