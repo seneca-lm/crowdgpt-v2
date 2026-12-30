@@ -1259,10 +1259,9 @@ async fn main() -> Result<()> {
                 let blob = encode_cgpt2(
                     &raw_worker_delta,
                     target_step,
+                    target_step,
                     &spec_sha,
-                    local_steps,
-                    u64::from(local_steps) * u64::from(tokens_per_step),
-                    &Cgpt2EncodeConfig::default(),
+                    Cgpt2EncodeConfig::default(),
                 )?;
                 let decoded_packet = decode_cgpt2(&blob)?.tensors;
 

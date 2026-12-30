@@ -1338,7 +1338,7 @@ mod tests {
             issued_at_unix: 1,
             expires_at_unix: 9999999999,
         };
-        let signed = signer.sign_ticket(ticket.clone()).unwrap();
+        let signed = signer.sign(ticket.clone()).unwrap();
 
         worker.reload_weights(&base_weights).unwrap();
         let mut offset = 0u64;
@@ -1356,10 +1356,9 @@ mod tests {
         let blob = encode_cgpt2(
             &delta,
             0,
+            0,
             &spec.spec_sha256(),
-            2,
-            128,
-            &Cgpt2EncodeConfig::default(),
+            Cgpt2EncodeConfig::default(),
         )
         .unwrap();
         let decoded = decode_cgpt2(&blob).unwrap();
@@ -1394,7 +1393,7 @@ mod tests {
         }
 
         // 2. Forced audit + missing base_step snapshot => MUST defer fail-closed!
-        let mut evicted_state = state.clone();
+        let mut evicted_state = OuterNesterovState::new_with_spec(0, &spec, base_weights.clone(), 4);
         evicted_state.snapshots.clear();
         match verify_submission_3layer_checked(
             &mut verifier,
