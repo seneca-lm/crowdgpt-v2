@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! `cg-stress`: Phase-3 Reality Stress-Test Harness on Real R9700 GPU Hardware.
 //!
 //! Runs three reproducible end-to-end experiments over live `crowdgpt-coord` (Axum + SQLite WAL +
@@ -139,6 +140,13 @@ enum Command {
         /// Optional human label for this backend/profile (e.g. `rocm_bf16_normuon_12gb`).
         #[arg(long)]
         label: Option<String>,
+        /// Disable dynamic F16 GradScaler (matches live `AggRunner` verifier behavior!).
+        #[arg(long)]
+        disable_scaler: bool,
+        /// Also save full raw FP32 worker delta (`<bundle>.raw.cgpt2` / lossless check) so
+        /// `--verify-bundle` computes exact `c1_raw_vs_verifier` & `rel_l2` alongside `c3`!
+        #[arg(long)]
+        save_raw: bool,
         /// Export worker's `CGPT2` packet + metadata bundle to `<path>` (and `<path>.cgpt2`).
         #[arg(long)]
         export_bundle: Option<PathBuf>,
@@ -1375,6 +1383,8 @@ async fn main() -> Result<()> {
             seq_len,
             seed,
             label,
+            disable_scaler,
+            save_raw,
             export_bundle,
             verify_bundle,
         } => {
@@ -1387,6 +1397,7 @@ async fn main() -> Result<()> {
                 spec_sha256: String,
                 seed: u64,
                 start_weights_fnv64: u64,
+                total_key_count: usize,
                 local_steps: u32,
                 grad_accum: usize,
                 micro_batch: usize,
@@ -1397,14 +1408,24 @@ async fn main() -> Result<()> {
                 worker_vram_limit_gb: f64,
                 worker_optim_arg: String,
                 worker_optim_mode: String,
+                worker_scaler_before: f32,
+                worker_scaler_after: f32,
                 worker_ns_calls_delta: u64,
+                worker_attempts: u32,
                 worker_committed_updates: u32,
                 worker_skipped_overflows: u32,
+                worker_consumed_tokens: u64,
                 worker_first_loss: f32,
                 worker_last_loss: f32,
+                worker_raw_l2_norm: f64,
+                worker_max_abs_frozen_delta_raw: f32,
+                worker_max_abs_frozen_delta_packet: f32,
+                worker_layer1_frozen_exact_zero: bool,
                 worker_cos_cgpt2_vs_raw: f64,
                 cgpt2_packet_bytes: usize,
+                cgpt2_packet_fnv64: u64,
                 cgpt2_packet_path: String,
+                raw_delta_path: Option<String>,
             }
 
             let build_preset = |name: &str| -> Result<ModelSpec> {
@@ -1414,7 +1435,7 @@ async fn main() -> Result<()> {
                         let mut s = ModelSpec::tiny_v1_7_oracle();
                         s.name = "crowd-v1.8-tiny-gated-258".into();
                         s.gqa_output_gate = true;
-                        s.core_gqa_layers = Some(vec![0]);
+                        s.core_gqa_layers = Some(vec![1]); // 1-indexed core layer!
                         Ok(s)
                     }
                     "moe-100m-option-a" => {
@@ -1446,14 +1467,24 @@ async fn main() -> Result<()> {
                 }
             };
 
-            let weights_fnv64 = |w: &BTreeMap<String, Vec<f32>>| -> u64 {
+            let fnv64_bytes = |bytes: &[u8]| -> u64 {
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                for &b in bytes {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                h
+            };
+
+            // Astra `#012` Sec 3: hash ALL elements of ALL keys (including `engram.table.weight`)!
+            let weights_fnv64_full = |w: &BTreeMap<String, Vec<f32>>| -> u64 {
                 let mut h: u64 = 0xcbf2_9ce4_8422_2325;
                 for (k, vals) in w {
                     for &b in k.as_bytes() {
                         h ^= u64::from(b);
                         h = h.wrapping_mul(0x0000_0100_0000_01b3);
                     }
-                    for &v in vals.iter().step_by((vals.len() / 256).max(1)) {
+                    for &v in vals {
                         for b in v.to_bits().to_le_bytes() {
                             h ^= u64::from(b);
                             h = h.wrapping_mul(0x0000_0100_0000_01b3);
@@ -1463,28 +1494,105 @@ async fn main() -> Result<()> {
                 h
             };
 
+            let delta_l2_and_rel = |a: &BTreeMap<String, Vec<f32>>, b: &BTreeMap<String, Vec<f32>>| -> (f64, f64, f64) {
+                let (mut sa, mut sb, mut sd) = (0.0_f64, 0.0_f64, 0.0_f64);
+                for (k, av) in a {
+                    let bv = &b[k];
+                    for (&x, &y) in av.iter().zip(bv.iter()) {
+                        let xf = f64::from(x);
+                        let yf = f64::from(y);
+                        sa += xf * xf;
+                        sb += yf * yf;
+                        sd += (xf - yf) * (xf - yf);
+                    }
+                }
+                let na = sa.sqrt();
+                let nb = sb.sqrt();
+                let rel = sd.sqrt() / nb.max(1e-18);
+                (na, nb, rel)
+            };
+
+            let max_frozen_delta = |spec: &ModelSpec, delta: &BTreeMap<String, Vec<f32>>| -> f32 {
+                let mut mx = 0.0_f32;
+                for (k, vals) in delta {
+                    if spec.is_param_frozen(k) {
+                        for &v in vals {
+                            mx = mx.max(v.abs());
+                        }
+                    }
+                }
+                mx
+            };
+
+            let write_raw_delta_bin = |path: &std::path::Path, delta: &BTreeMap<String, Vec<f32>>| -> Result<()> {
+                let mut buf = Vec::new();
+                buf.extend_from_slice(&(delta.len() as u32).to_le_bytes());
+                for (k, vals) in delta {
+                    let kb = k.as_bytes();
+                    buf.extend_from_slice(&(kb.len() as u32).to_le_bytes());
+                    buf.extend_from_slice(kb);
+                    buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+                    for &v in vals {
+                        buf.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                std::fs::write(path, &buf)?;
+                Ok(())
+            };
+
+            let read_raw_delta_bin = |path: &std::path::Path| -> Result<BTreeMap<String, Vec<f32>>> {
+                let buf = std::fs::read(path)?;
+                let mut cur = 0usize;
+                let n_keys = u32::from_le_bytes(buf[cur..cur + 4].try_into()?) as usize;
+                cur += 4;
+                let mut out = BTreeMap::new();
+                for _ in 0..n_keys {
+                    let klen = u32::from_le_bytes(buf[cur..cur + 4].try_into()?) as usize;
+                    cur += 4;
+                    let k = String::from_utf8(buf[cur..cur + klen].to_vec())?;
+                    cur += klen;
+                    let vlen = u64::from_le_bytes(buf[cur..cur + 8].try_into()?) as usize;
+                    cur += 8;
+                    let mut vals = Vec::with_capacity(vlen);
+                    for _ in 0..vlen {
+                        vals.push(f32::from_le_bytes(buf[cur..cur + 4].try_into()?));
+                        cur += 4;
+                    }
+                    out.insert(k, vals);
+                }
+                Ok(out)
+            };
+
+            struct ProbeRun {
+                delta: BTreeMap<String, Vec<f32>>,
+                backend: String,
+                dtype: String,
+                opt_label: String,
+                scaler_before: f32,
+                scaler_after: f32,
+                ns_delta: u64,
+                attempts: u32,
+                committed: u32,
+                skipped: u32,
+                consumed_tokens: u64,
+                first_loss: f32,
+                last_loss: f32,
+            }
+
             let run_local_probe = |spec: &ModelSpec,
-                                   w_init: &BTreeMap<String, Vec<f32>>,
+                                   w_core: &BTreeMap<String, Vec<f32>>,
                                    engram_init: Option<Vec<f32>>,
+                                   w_full: &BTreeMap<String, Vec<f32>>,
                                    dev_choice: BackendChoice,
                                    dt_choice: PrecisionMode,
                                    vlim_gb: f64,
                                    opt_mode: cg_engine::HostOptimMode,
+                                   no_scaler: bool,
                                    h_steps: u32,
                                    g_accum: usize,
                                    mb: usize,
                                    sl: usize|
-             -> Result<(
-                BTreeMap<String, Vec<f32>>,
-                String,
-                String,
-                String,
-                u64,
-                u32,
-                u32,
-                f32,
-                f32,
-            )> {
+             -> Result<ProbeRun> {
                 let vlim_bytes = (vlim_gb * 1024.0 * 1024.0 * 1024.0) as u64;
                 let (dev, caps) = cg_model_burn::open_device(dev_choice, dt_choice, Some(vlim_bytes))?;
                 let active_prec = caps.active_precision;
@@ -1495,10 +1603,14 @@ async fn main() -> Result<()> {
                     dev,
                     caps,
                     budget,
-                    w_init.clone(),
+                    w_core.clone(),
                     engram_init,
                 )?;
-                eng.set_grad_scaler(cg_engine::GradScaler::for_precision(active_prec));
+                if no_scaler {
+                    eng.set_grad_scaler(cg_engine::GradScaler::disabled());
+                } else {
+                    eng.set_grad_scaler(cg_engine::GradScaler::for_precision(active_prec));
+                }
                 if opt_mode != cg_engine::HostOptimMode::AdamW {
                     eng.set_optimizer_mode(opt_mode, None, None);
                 }
@@ -1511,48 +1623,80 @@ async fn main() -> Result<()> {
                 )?;
                 let tokens_per_micro = (mb * sl) as u64;
                 let ns0 = eng.optimizer_ns_calls();
+                let scaler_before = eng.grad_scaler().scale();
                 let mut offset = 0u64;
+                let mut attempts = 0u32;
                 let mut committed = 0u32;
                 let mut skipped = 0u32;
+                let mut consec_skips = 0u32;
                 let mut first_loss = f32::NAN;
                 let mut last_loss = f32::NAN;
 
-                for _ in 0..h_steps {
+                // Exact `cg-client`/`cg-verify` retry semantics on `skipped_overflow` (Astra `#012` Sec 3):
+                // rewind `offset` to `step_start_offset`, abort after 5 consecutive skips on one step!
+                while committed < h_steps {
+                    let step_start_offset = offset;
                     eng.zero_grads();
                     let mut step_loss = 0.0_f32;
                     for _ in 0..g_accum {
                         let b = probe_shard.sample_microbatch(offset, mb, sl);
                         offset = offset.wrapping_add(tokens_per_micro);
                         let rep = eng.forward_backward_microbatch(&b, mb, sl)?;
+                        if !rep.total_loss.is_finite() {
+                            bail!("non-finite loss {} on attempt {}", rep.total_loss, attempts + 1);
+                        }
                         step_loss += rep.total_loss;
                     }
                     step_loss /= g_accum.max(1) as f32;
-                    if first_loss.is_nan() {
-                        first_loss = step_loss;
-                    }
-                    last_loss = step_loss;
+                    attempts += 1;
                     let orep = eng.optimizer_step(1.0 / (g_accum.max(1) as f32))?;
                     if orep.skipped_overflow {
                         skipped += 1;
+                        consec_skips += 1;
+                        offset = step_start_offset;
+                        if consec_skips >= 5 {
+                            bail!(
+                                "aborted cross-audit probe after 5 consecutive skipped_overflow retries at committed={committed}"
+                            );
+                        }
                     } else {
+                        consec_skips = 0;
                         committed += 1;
+                        if first_loss.is_nan() {
+                            first_loss = step_loss;
+                        }
+                        last_loss = step_loss;
                     }
                 }
+                let scaler_after = eng.grad_scaler().scale();
                 let end_w = eng.export_master_weights();
-                let delta = compute_pseudo_gradient(w_init, &end_w)?;
+                if end_w.len() != w_full.len()
+                    || !w_full.keys().all(|k| end_w.contains_key(k))
+                {
+                    bail!(
+                        "exported key set mismatch (got {} vs start {}; missing engram.table.weight?)",
+                        end_w.len(),
+                        w_full.len()
+                    );
+                }
+                let delta = compute_pseudo_gradient(w_full, &end_w)?;
                 let ns_d = eng.optimizer_ns_calls().saturating_sub(ns0);
                 let opt_label = eng.optimizer_mode_label().to_owned();
-                Ok((
+                Ok(ProbeRun {
                     delta,
-                    backend_str,
-                    format!("{active_prec:?}"),
+                    backend: backend_str,
+                    dtype: format!("{active_prec:?}"),
                     opt_label,
-                    ns_d,
+                    scaler_before,
+                    scaler_after,
+                    ns_delta: ns_d,
+                    attempts,
                     committed,
                     skipped,
+                    consumed_tokens: offset,
                     first_loss,
                     last_loss,
-                ))
+                })
             };
 
             let t0 = Instant::now();
@@ -1567,45 +1711,73 @@ async fn main() -> Result<()> {
                         bundle.spec_sha256
                     );
                 }
-                let (w_init, eg_init) = init_deterministic(&spec, bundle.seed);
-                let chk = weights_fnv64(&w_init);
-                if chk != bundle.start_weights_fnv64 {
+                let (w_core, eg_init) = init_deterministic(&spec, bundle.seed);
+                let mut w_full = w_core.clone();
+                if let Some(eg) = &eg_init {
+                    w_full.insert("engram.table.weight".into(), eg.clone());
+                }
+                let chk = weights_fnv64_full(&w_full);
+                if chk != bundle.start_weights_fnv64 || w_full.len() != bundle.total_key_count {
                     bail!(
-                        "start weights checksum mismatch: bundle={} local={chk}",
-                        bundle.start_weights_fnv64
+                        "start weights checksum/key mismatch: bundle=({},{}) local=({chk},{})",
+                        bundle.start_weights_fnv64,
+                        bundle.total_key_count,
+                        w_full.len()
+                    );
+                }
+                let pkt_bytes = std::fs::read(&bundle.cgpt2_packet_path)?;
+                let pkt_fnv = fnv64_bytes(&pkt_bytes);
+                if pkt_fnv != bundle.cgpt2_packet_fnv64 {
+                    bail!(
+                        "stale/corrupted packet at '{}': expected fnv64={}, got {pkt_fnv}",
+                        bundle.cgpt2_packet_path,
+                        bundle.cgpt2_packet_fnv64
+                    );
+                }
+                let decoded = decode_cgpt2(&pkt_bytes)?.tensors;
+                if decoded.len() != w_full.len() || !w_full.keys().all(|k| decoded.contains_key(k)) {
+                    bail!(
+                        "CGPT2 packet missing keys: decoded={} vs expected {}",
+                        decoded.len(),
+                        w_full.len()
                     );
                 }
                 let opt_mode = parse_opt(&optim)?;
-                let (
-                    verifier_delta,
-                    v_backend,
-                    v_dtype,
-                    v_opt_label,
-                    v_ns_d,
-                    v_committed,
-                    v_skipped,
-                    v_first_loss,
-                    v_last_loss,
-                ) = run_local_probe(
+                let vrun = run_local_probe(
                     &spec,
-                    &w_init,
+                    &w_core,
                     eg_init,
+                    &w_full,
                     device,
                     dtype,
                     vram_limit_gb,
                     opt_mode,
+                    disable_scaler,
                     bundle.local_steps,
                     bundle.grad_accum,
                     bundle.micro_batch,
                     bundle.seq_len,
                 )?;
 
-                let pkt_bytes = std::fs::read(&bundle.cgpt2_packet_path)?;
-                let decoded = decode_cgpt2(&pkt_bytes)?.tensors;
-                let cos_packet_vs_verifier = global_cosine(&decoded, &verifier_delta)?;
-                let passes_095 =
-                    cos_packet_vs_verifier.is_finite() && cos_packet_vs_verifier >= 0.95;
-                let v_label = label.unwrap_or_else(|| format!("{v_backend}_{v_dtype}_{v_opt_label}"));
+                let cos_c3 = global_cosine(&decoded, &vrun.delta)?;
+                let (pkt_norm, verifier_norm, pkt_rel_l2) = delta_l2_and_rel(&decoded, &vrun.delta);
+                let (cos_c1, raw_rel_l2, norm_ratio) = if let Some(ref rp) = bundle.raw_delta_path {
+                    let raw_d = read_raw_delta_bin(std::path::Path::new(rp))?;
+                    let c1 = global_cosine(&raw_d, &vrun.delta)?;
+                    let (rn, vn, rl2) = delta_l2_and_rel(&raw_d, &vrun.delta);
+                    (Some(c1), Some(rl2), rn / vn.max(1e-18))
+                } else {
+                    (None, None, bundle.worker_raw_l2_norm / verifier_norm.max(1e-18))
+                };
+                let verifier_max_frozen = max_frozen_delta(&spec, &vrun.delta);
+                let pkt_max_frozen = max_frozen_delta(&spec, &decoded);
+                let layer1_pass = pkt_max_frozen == 0.0 && bundle.worker_layer1_frozen_exact_zero;
+                let passes_095 = cos_c3.is_finite()
+                    && cos_c3 >= 0.95
+                    && layer1_pass
+                    && bundle.worker_committed_updates == bundle.local_steps
+                    && vrun.committed == bundle.local_steps;
+                let v_label = label.unwrap_or_else(|| format!("{}_{}_{}", vrun.backend, vrun.dtype, vrun.opt_label));
 
                 println!(
                     "{}",
@@ -1613,6 +1785,7 @@ async fn main() -> Result<()> {
                         "experiment": "sprint2_track_b2_cross_backend_spot_audit",
                         "mode": "verify",
                         "preset": bundle.preset,
+                        "total_key_count": w_full.len(),
                         "local_steps_H": bundle.local_steps,
                         "grad_accum": bundle.grad_accum,
                         "micro_batch": bundle.micro_batch,
@@ -1622,24 +1795,37 @@ async fn main() -> Result<()> {
                         "worker_dtype": bundle.worker_dtype,
                         "worker_optim_arg": bundle.worker_optim_arg,
                         "worker_optim_mode": bundle.worker_optim_mode,
+                        "worker_scaler_before_after": [bundle.worker_scaler_before, bundle.worker_scaler_after],
+                        "worker_attempts": bundle.worker_attempts,
                         "worker_committed_updates": bundle.worker_committed_updates,
                         "worker_skipped_overflows": bundle.worker_skipped_overflows,
                         "worker_ns_calls_delta": bundle.worker_ns_calls_delta,
-                        "worker_first_loss": bundle.worker_first_loss,
-                        "worker_last_loss": bundle.worker_last_loss,
-                        "worker_cos_cgpt2_vs_raw": bundle.worker_cos_cgpt2_vs_raw,
+                        "worker_first_last_loss": [bundle.worker_first_loss, bundle.worker_last_loss],
+                        "worker_raw_l2_norm": bundle.worker_raw_l2_norm,
+                        "worker_max_abs_frozen_delta_raw": bundle.worker_max_abs_frozen_delta_raw,
+                        "packet_max_abs_frozen_delta": pkt_max_frozen,
+                        "layer1_frozen_exact_zero": layer1_pass,
                         "cgpt2_packet_bytes": bundle.cgpt2_packet_bytes,
                         "verifier_label": v_label,
-                        "verifier_device": v_backend,
-                        "verifier_dtype": v_dtype,
+                        "verifier_device": vrun.backend,
+                        "verifier_dtype": vrun.dtype,
                         "verifier_optim_arg": optim,
-                        "verifier_optim_mode": v_opt_label,
-                        "verifier_committed_updates": v_committed,
-                        "verifier_skipped_overflows": v_skipped,
-                        "verifier_ns_calls_delta": v_ns_d,
-                        "verifier_first_loss": v_first_loss,
-                        "verifier_last_loss": v_last_loss,
-                        "cos_packet_vs_verifier_replay": cos_packet_vs_verifier,
+                        "verifier_optim_mode": vrun.opt_label,
+                        "verifier_scaler_before_after": [vrun.scaler_before, vrun.scaler_after],
+                        "verifier_attempts": vrun.attempts,
+                        "verifier_committed_updates": vrun.committed,
+                        "verifier_skipped_overflows": vrun.skipped,
+                        "verifier_ns_calls_delta": vrun.ns_delta,
+                        "verifier_first_last_loss": [vrun.first_loss, vrun.last_loss],
+                        "verifier_l2_norm": verifier_norm,
+                        "verifier_max_abs_frozen_delta": verifier_max_frozen,
+                        "packet_l2_norm": pkt_norm,
+                        "norm_ratio_worker_over_verifier": norm_ratio,
+                        "c1_raw_vs_verifier_replay": cos_c1,
+                        "c2_packet_vs_raw_worker": bundle.worker_cos_cgpt2_vs_raw,
+                        "c3_packet_vs_verifier_replay": cos_c3,
+                        "rel_l2_raw_vs_verifier": raw_rel_l2,
+                        "rel_l2_packet_vs_verifier": pkt_rel_l2,
                         "passes_095_gate": passes_095,
                         "total_wall_secs": (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0,
                     }))?
@@ -1647,27 +1833,23 @@ async fn main() -> Result<()> {
             } else if let Some(out_path) = export_bundle {
                 let spec = build_preset(&preset)?;
                 let spec_sha = spec.spec_sha256();
-                let (w_init, eg_init) = init_deterministic(&spec, seed);
-                let chk = weights_fnv64(&w_init);
+                let (w_core, eg_init) = init_deterministic(&spec, seed);
+                let mut w_full = w_core.clone();
+                if let Some(eg) = &eg_init {
+                    w_full.insert("engram.table.weight".into(), eg.clone());
+                }
+                let chk = weights_fnv64_full(&w_full);
                 let opt_mode = parse_opt(&optim)?;
-                let (
-                    raw_delta,
-                    w_backend,
-                    w_dtype,
-                    w_opt_label,
-                    w_ns_d,
-                    w_committed,
-                    w_skipped,
-                    w_first_loss,
-                    w_last_loss,
-                ) = run_local_probe(
+                let wrun = run_local_probe(
                     &spec,
-                    &w_init,
+                    &w_core,
                     eg_init,
+                    &w_full,
                     device,
                     dtype,
                     vram_limit_gb,
                     opt_mode,
+                    disable_scaler,
                     local_steps,
                     grad_accum,
                     micro_batch,
@@ -1675,14 +1857,17 @@ async fn main() -> Result<()> {
                 )?;
 
                 let blob = encode_cgpt2(
-                    &raw_delta,
+                    &wrun.delta,
                     0,
                     0,
                     &spec_sha,
                     Cgpt2EncodeConfig::default(),
                 )?;
                 let decoded = decode_cgpt2(&blob)?.tensors;
-                let cos_pkt_raw = global_cosine(&decoded, &raw_delta)?;
+                let cos_pkt_raw = global_cosine(&decoded, &wrun.delta)?;
+                let (raw_norm, _, _) = delta_l2_and_rel(&wrun.delta, &wrun.delta);
+                let raw_frozen_max = max_frozen_delta(&spec, &wrun.delta);
+                let pkt_frozen_max = max_frozen_delta(&spec, &decoded);
 
                 let pkt_path = out_path.with_extension("cgpt2");
                 if let Some(parent) = out_path.parent() {
@@ -1691,30 +1876,48 @@ async fn main() -> Result<()> {
                     }
                 }
                 std::fs::write(&pkt_path, &blob)?;
-                let w_label = label.unwrap_or_else(|| format!("{w_backend}_{w_dtype}_{w_opt_label}"));
+                let raw_path_str = if save_raw {
+                    let rp = out_path.with_extension("rawf32");
+                    write_raw_delta_bin(&rp, &wrun.delta)?;
+                    Some(rp.to_string_lossy().into_owned())
+                } else {
+                    None
+                };
+                let w_label = label.unwrap_or_else(|| format!("{}_{}_{}", wrun.backend, wrun.dtype, wrun.opt_label));
                 let bundle = CrossAuditBundle {
                     preset: preset.clone(),
                     spec_sha256: spec_sha,
                     seed,
                     start_weights_fnv64: chk,
+                    total_key_count: w_full.len(),
                     local_steps,
                     grad_accum,
                     micro_batch,
                     seq_len,
                     worker_label: w_label,
-                    worker_device: w_backend,
-                    worker_dtype: w_dtype,
+                    worker_device: wrun.backend,
+                    worker_dtype: wrun.dtype,
                     worker_vram_limit_gb: vram_limit_gb,
                     worker_optim_arg: optim,
-                    worker_optim_mode: w_opt_label,
-                    worker_ns_calls_delta: w_ns_d,
-                    worker_committed_updates: w_committed,
-                    worker_skipped_overflows: w_skipped,
-                    worker_first_loss: w_first_loss,
-                    worker_last_loss: w_last_loss,
+                    worker_optim_mode: wrun.opt_label,
+                    worker_scaler_before: wrun.scaler_before,
+                    worker_scaler_after: wrun.scaler_after,
+                    worker_ns_calls_delta: wrun.ns_delta,
+                    worker_attempts: wrun.attempts,
+                    worker_committed_updates: wrun.committed,
+                    worker_skipped_overflows: wrun.skipped,
+                    worker_consumed_tokens: wrun.consumed_tokens,
+                    worker_first_loss: wrun.first_loss,
+                    worker_last_loss: wrun.last_loss,
+                    worker_raw_l2_norm: raw_norm,
+                    worker_max_abs_frozen_delta_raw: raw_frozen_max,
+                    worker_max_abs_frozen_delta_packet: pkt_frozen_max,
+                    worker_layer1_frozen_exact_zero: raw_frozen_max == 0.0 && pkt_frozen_max == 0.0,
                     worker_cos_cgpt2_vs_raw: cos_pkt_raw,
                     cgpt2_packet_bytes: blob.len(),
+                    cgpt2_packet_fnv64: fnv64_bytes(&blob),
                     cgpt2_packet_path: pkt_path.to_string_lossy().into_owned(),
+                    raw_delta_path: raw_path_str,
                 };
                 std::fs::write(&out_path, serde_json::to_string_pretty(&bundle)?)?;
                 println!(

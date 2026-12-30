@@ -267,24 +267,20 @@ impl AggRunner {
             let delta_bytes = match http_get_bytes(&self.http, &job.delta_download_url).await {
                 Ok(b) => b,
                 Err(e) => {
-                    verdicts.push(DeltaVerdict {
-                        submission_id: job.submission_id,
-                        volunteer_id: job.signed_ticket.ticket.volunteer_id,
-                        accepted: false,
-                        severe_attack: false,
-                        stage: VerificationLayer::Layer1CpuFilter,
-                        reason: format!("failed to fetch delta object: {e}"),
-                        lag: self
-                            .outer
-                            .global_step
-                            .saturating_sub(job.signed_ticket.ticket.base_step),
-                        effective_weight: 0.0,
-                        delta_l2_norm: 0.0,
-                        cosine_with_momentum: None,
-                        canary_loss_before: None,
-                        canary_loss_after: None,
-                        spot_audit_cosine: None,
-                    });
+                    // Astra `#012` Sec 4: transient object-store GET failure is an infrastructure
+                    // hiccup, NOT volunteer misconduct — defer neutrally without trust penalty!
+                    let reason = format!("transient delta fetch failure (deferred neutrally): {e}");
+                    let backoff = (10u64 << job.defer_count.min(4)).min(120);
+                    let _ = self
+                        .post_defer_state(
+                            &job.submission_id,
+                            job.audit_required,
+                            true,
+                            &reason,
+                            backoff,
+                        )
+                        .await;
+                    deferred_reasons.push((job.submission_id, reason));
                     continue;
                 }
             };

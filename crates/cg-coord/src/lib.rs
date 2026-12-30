@@ -771,16 +771,17 @@ async fn handle_commit(
         .transaction()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let (cur_global_step, cur_total_tokens): (i64, i64) = tx
+    let (cur_global_step, cur_total_tokens, cur_latest_ckpt): (i64, i64, String) = tx
         .query_row(
-            "SELECT global_step, total_tokens_trained FROM cluster_state WHERE id = 1",
+            "SELECT global_step, total_tokens_trained, latest_checkpoint_key FROM cluster_state WHERE id = 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    // Check which submissions are STILL pending BEFORE mutating anything (idempotent retries, `idea_017`!).
+    // Check ALL submissions in the batch BEFORE mutating anything (`idea_017` + Astra `#012` Sec 4!).
     let mut pending_indices: Vec<usize> = Vec::new();
+    let mut terminal_count = 0usize;
     for (idx, v) in req.verdicts.iter().enumerate() {
         let cur_status: Option<String> = tx
             .query_row(
@@ -790,20 +791,41 @@ async fn handle_commit(
             )
             .optional()
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        if cur_status.as_deref() == Some("pending") {
-            pending_indices.push(idx);
+        match cur_status.as_deref() {
+            Some("pending") => pending_indices.push(idx),
+            Some(_) => terminal_count += 1,
+            None => {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!("unknown submission_id '{}' in commit batch", v.submission_id),
+                ));
+            }
         }
     }
 
+    // Astra `#012` Sec 4: reject partial-overlap mixed `[already_terminal, pending]` batches
+    // with CONFLICT and ZERO mutations (never silently install a full merged checkpoint or charge
+    // full `total_tokens_added` for a partially stale batch!).
+    if !pending_indices.is_empty() && terminal_count > 0 {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "partial-overlap commit batch rejected: {} pending and {} already terminal rows",
+                pending_indices.len(),
+                terminal_count
+            ),
+        ));
+    }
+
     // Idempotent exact-retry path (e.g. lost HTTP ACK after SQLite already committed this batch!):
-    // If ZERO verdicts remain pending AND global_step already matches (or no merge was requested),
+    // If ZERO verdicts remain pending AND checkpoint/step state matches the committed batch,
     // return `ok: true` with ZERO mutations to step, tokens, weights, or trust counters!
     if pending_indices.is_empty() && !req.verdicts.is_empty() {
-        let step_consistent = match (&req.new_checkpoint_key, req.expected_prior_global_step) {
-            (Some(_), _) => (cur_global_step as u64) >= req.new_global_step,
-            (None, _) => true,
+        let ckpt_matches = match &req.new_checkpoint_key {
+            Some(k) => (cur_global_step as u64) == req.new_global_step && &cur_latest_ckpt == k,
+            None => true,
         };
-        if step_consistent {
+        if ckpt_matches {
             tx.commit()
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             return Ok(Json(CommitVerdictResponse {
@@ -812,6 +834,12 @@ async fn handle_commit(
                 total_tokens_trained: cur_total_tokens as u64,
             }));
         }
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "all-terminal commit batch conflicts with current head step={cur_global_step} ckpt='{cur_latest_ckpt}'"
+            ),
+        ));
     }
 
     // Enforce expected prior global_step BEFORE mutating any pending row or cluster_state!

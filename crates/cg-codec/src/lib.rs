@@ -122,7 +122,9 @@ fn quantize_block_into(block: &[f32], inv_tensor_scale_7: f32, dst: &mut [u8]) {
         dst[..BYTES_PER_DENSE_BLOCK].fill(0);
         return;
     }
-    let rel_f16 = f16::from_f32((bmax * inv_tensor_scale_7 * 7.0).min(1.0));
+    // Astra `idea_020`: `inv_tensor_scale_7 = 7.0 / max_abs`, so local relative block scale is
+    // `bmax / max_abs = (bmax * inv_tensor_scale_7) / 7.0` (NOT `* 7.0` which saturated `rel=1`!).
+    let rel_f16 = f16::from_f32((bmax * inv_tensor_scale_7 / 7.0).clamp(0.0, 1.0));
     let rel = rel_f16.to_f32();
     dst[0..2].copy_from_slice(&rel_f16.to_le_bytes());
 
@@ -277,7 +279,9 @@ fn quantize_int8_block_into(block: &[f32], inv_tensor_scale_127: f32, dst: &mut 
         dst[..BYTES_PER_INT8_BLOCK].fill(0);
         return;
     }
-    let rel_f16 = f16::from_f32((bmax * inv_tensor_scale_127 * 127.0).min(1.0));
+    // Astra `idea_020`: `inv_tensor_scale_127 = 127.0 / max_abs`, so local relative block scale is
+    // `bmax / max_abs = (bmax * inv_tensor_scale_127) / 127.0` (NOT `* 127.0`!).
+    let rel_f16 = f16::from_f32((bmax * inv_tensor_scale_127 / 127.0).clamp(0.0, 1.0));
     let rel = rel_f16.to_f32();
     dst[0..2].copy_from_slice(&rel_f16.to_le_bytes());
     if rel == 0.0 {
@@ -824,13 +828,22 @@ pub fn apply_checkpoint_diff(
         bail!("checkpoint diff model_spec_sha256 mismatch");
     }
 
+    // Validate complete keys, exact shapes, and finiteness BEFORE mutating `base_weights`
+    // (Astra `#012` Sec 1: late shape/NaN error must leave cached weights completely intact!).
     for (k, delta) in &decoded.tensors {
         let dst = base_weights
-            .get_mut(k)
+            .get(k)
             .with_context(|| format!("missing tensor '{k}' in local base weights"))?;
         if dst.len() != delta.len() {
             bail!("checkpoint diff len mismatch on '{k}': {} vs {}", dst.len(), delta.len());
         }
+        if delta.iter().any(|x| !x.is_finite()) {
+            bail!("checkpoint diff contains non-finite value on '{k}'");
+        }
+    }
+
+    for (k, delta) in &decoded.tensors {
+        let dst = base_weights.get_mut(k).expect("validated key");
         dst.par_iter_mut()
             .zip(delta.par_iter())
             .for_each(|(w, &d)| *w += d);
@@ -1021,6 +1034,117 @@ mod tests {
             cos8 > 0.99999,
             "8-hop INT8 checkpoint-diff chain should achieve cos > 0.99999, got {cos8:.8}"
         );
+    }
+
+    #[test]
+    fn idea020_block_scale_does_not_saturate_on_heterogeneous_int4_and_int8_blocks() {
+        let spec_sha = ModelSpec::tiny_v1_7_oracle().spec_sha256();
+        let key = "core_blocks.0.down_proj.weight";
+
+        // Astra `idea_020` exact falsifier: len=256 (plus odd tail len=261), block 0 at ±1.0,
+        // block 1 exact zero, blocks 2..7 & tail at alternating ±b!
+        for &(is_diff, b, label) in &[
+            (true, 1.0_f32 / 512.0, "int8_diff_b_1_512"),
+            (false, 1.0_f32 / 32.0, "int4_upload_b_1_32"),
+        ] {
+            for len in [256usize, 261usize] {
+                let mut v = vec![0.0_f32; len];
+                for i in 0..32 {
+                    v[i] = if i % 2 == 0 { 1.0 } else { -1.0 };
+                }
+                for i in 64..len {
+                    v[i] = if i % 2 == 0 { b } else { -b };
+                }
+                let mut map = BTreeMap::new();
+                map.insert(key.to_owned(), v.clone());
+                let blob = encode_cgpt2(
+                    &map,
+                    0,
+                    1,
+                    &spec_sha,
+                    Cgpt2EncodeConfig {
+                        zstd_level: 1,
+                        sparse_keep_ratio: None,
+                        is_checkpoint_diff: is_diff,
+                    },
+                )
+                .unwrap();
+                let dec = decode_cgpt2(&blob).unwrap();
+                let got = &dec.tensors[key];
+                assert_eq!(got.len(), len);
+                assert!(got.iter().all(|x| x.is_finite()), "{label} non-finite");
+                assert!(
+                    got[32..64].iter().all(|&x| x == 0.0),
+                    "{label} len={len}: exact-zero block 1 leaked nonzero values"
+                );
+                let weak_peak = got[64..len].iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
+                assert!(
+                    (weak_peak - b).abs() <= 1e-6,
+                    "{label} len={len}: weak-block peak={weak_peak} expected {b}"
+                );
+                for i in 64..len {
+                    assert!(
+                        (got[i] - v[i]).abs() <= 1e-6,
+                        "{label} len={len} idx={i}: got {} want {}",
+                        got[i],
+                        v[i]
+                    );
+                }
+            }
+        }
+
+        // Sparse Top-K INT4 preserves weak kept block at ±1/32
+        let b = 1.0_f32 / 32.0;
+        let mut sv = vec![0.0_f32; 256];
+        for i in 0..32 {
+            sv[i] = if i % 2 == 0 { 1.0 } else { -1.0 };
+        }
+        for i in 32..64 {
+            sv[i] = if i % 2 == 0 { b } else { -b };
+        }
+        let mut smap = BTreeMap::new();
+        smap.insert(key.to_owned(), sv);
+        let sblob = encode_cgpt2(
+            &smap,
+            0,
+            1,
+            &spec_sha,
+            Cgpt2EncodeConfig {
+                zstd_level: 1,
+                sparse_keep_ratio: Some(0.25),
+                is_checkpoint_diff: false,
+            },
+        )
+        .unwrap();
+        let sgot = &decode_cgpt2(&sblob).unwrap().tensors[key];
+        let s_weak_peak = sgot[32..64].iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
+        assert!(
+            (s_weak_peak - b).abs() <= 1e-6,
+            "sparse INT4 weak kept block peak={s_weak_peak} want {b}"
+        );
+
+        // Atomic `apply_checkpoint_diff`: late shape error on "b" leaves "a" completely untouched!
+        let mut base = BTreeMap::new();
+        base.insert("a.weight".to_owned(), vec![1.0_f32; 32]);
+        base.insert("b.weight".to_owned(), vec![2.0_f32; 32]);
+        let mut bad_diff = BTreeMap::new();
+        bad_diff.insert("a.weight".to_owned(), vec![0.5_f32; 32]);
+        bad_diff.insert("b.weight".to_owned(), vec![0.5_f32; 64]);
+        let bad_blob = encode_cgpt2(
+            &bad_diff,
+            0,
+            1,
+            &spec_sha,
+            Cgpt2EncodeConfig {
+                zstd_level: 1,
+                sparse_keep_ratio: None,
+                is_checkpoint_diff: true,
+            },
+        )
+        .unwrap();
+        assert!(apply_checkpoint_diff(&mut base, &bad_blob, 0, &spec_sha).is_err());
+        assert_eq!(base["a.weight"], vec![1.0_f32; 32]);
+        assert_eq!(base["b.weight"], vec![2.0_f32; 32]);
     }
 }
 

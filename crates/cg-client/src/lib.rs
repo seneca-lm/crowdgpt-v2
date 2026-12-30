@@ -359,9 +359,32 @@ impl VolunteerWorker {
             }
             used_diff = true;
         } else {
+            // Astra `#012` Sec 1: check prospective cumulative diff depth BEFORE downloading or mutating cache!
+            let incoming_diffs = lease.weight_downloads.iter().filter(|d| d.is_diff).count();
+            let has_full_refresh = lease.weight_downloads.iter().any(|d| !d.is_diff);
+            if incoming_diffs > 0
+                && !has_full_refresh
+                && self.cumulative_diff_hops.saturating_add(incoming_diffs)
+                    > self.max_cumulative_diff_hops
+            {
+                bail!(
+                    "prospective cumulative diff hops ({} + {incoming_diffs}) exceeds local cap {}; refusing partial drift and requiring full refresh",
+                    self.cumulative_diff_hops,
+                    self.max_cumulative_diff_hops
+                );
+            }
             for dl in &lease.weight_downloads {
                 let bytes = http_get_bytes(&self.http, &dl.url).await?;
                 downloaded_bytes += bytes.len();
+                if let Some(expected_sha) = &dl.sha256 {
+                    let got_sha = sha256_hex(&bytes);
+                    if &got_sha != expected_sha {
+                        bail!(
+                            "weight download '{}' sha256 mismatch: expected {expected_sha}, got {got_sha}",
+                            dl.key
+                        );
+                    }
+                }
                 if dl.is_diff {
                     used_diff = true;
                     if self.cached_spec_hash.as_deref() != Some(spec_hash.as_str()) {
@@ -372,6 +395,12 @@ impl VolunteerWorker {
                         );
                     }
                     let from_step = dl.from_step.context("diff download missing from_step")?;
+                    if self.cached_step != Some(from_step) {
+                        bail!(
+                            "diff continuity violation: local cached_step={:?} != edge from_step={from_step}",
+                            self.cached_step
+                        );
+                    }
                     let w_map = self
                         .cached_weights
                         .as_mut()

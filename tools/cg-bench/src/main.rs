@@ -1074,15 +1074,18 @@ fn main() -> Result<()> {
                 }
 
                 // 5c. Live 6-step GPU training convergence parity: `gpu-normuon-fp32` vs `gpu-normuon-8bit-bf16res`
+                // (Astra `#012` Sec 2-3: distinct changing batches per step, explicit finiteness, and
+                // FULL key coverage including `engram.table.weight`!)
                 {
                     let mut spec = ModelSpec::tiny_v1_7_oracle();
                     spec.name = "crowd-v1.8-tiny-b1-parity".into();
                     spec.gqa_output_gate = true;
-                    spec.core_gqa_layers = Some(vec![0]);
+                    spec.core_gqa_layers = Some(vec![1]);
                     let (w_init, eg_init) = init_deterministic(&spec, 42);
-                    let tokens: Vec<i64> = (0..2 * (64 + 1))
-                        .map(|i| ((i * 7919 + 17) % spec.vocab_size) as i64)
-                        .collect();
+                    let mut w_init_full = w_init.clone();
+                    if let Some(eg) = &eg_init {
+                        w_init_full.insert("engram.table.weight".into(), eg.clone());
+                    }
 
                     let run_6_steps = |vram_gb: f64, want_label: &str| -> Result<(Vec<f32>, BTreeMap<String, Vec<f32>>)> {
                         let vlim = (vram_gb * 1024.0 * 1024.0 * 1024.0) as u64;
@@ -1101,9 +1104,15 @@ fn main() -> Result<()> {
                             bail!("Expected optimizer label '{want_label}', got '{}'", eng.optimizer_mode_label());
                         }
                         let mut losses = Vec::new();
-                        for _ in 0..6 {
+                        for step_idx in 0..6usize {
+                            let tokens: Vec<i64> = (0..2 * (64 + 1))
+                                .map(|i| (((i + step_idx * 131) * 7919 + 17) % spec.vocab_size) as i64)
+                                .collect();
                             eng.zero_grads();
                             let rep = eng.forward_backward_microbatch(&tokens, 2, 64)?;
+                            if !rep.total_loss.is_finite() {
+                                bail!("Non-finite loss on {want_label} step {}", step_idx + 1);
+                            }
                             losses.push(rep.total_loss);
                             let orep = eng.optimizer_step(1.0)?;
                             if orep.skipped_overflow {
@@ -1115,8 +1124,11 @@ fn main() -> Result<()> {
 
                     let (l_fp32, w_fp32) = run_6_steps(28.0, "gpu-normuon-fp32")?;
                     let (l_q8, w_q8) = run_6_steps(12.0, "gpu-normuon-8bit-bf16res")?;
+                    if w_fp32.len() != w_init_full.len() || w_q8.len() != w_init_full.len() {
+                        bail!("Exported key count mismatch in 6-step parity (missing engram?)");
+                    }
                     let (mut dot, mut s1, mut s2) = (0.0_f64, 0.0_f64, 0.0_f64);
-                    for (k, v0) in &w_init {
+                    for (k, v0) in &w_init_full {
                         let v1 = &w_fp32[k];
                         let v2 = &w_q8[k];
                         for i in 0..v0.len() {
@@ -1130,10 +1142,10 @@ fn main() -> Result<()> {
                     let delta_cos = dot / (s1.sqrt() * s2.sqrt()).max(1e-18);
                     let loss_diff = (l_fp32[5] - l_q8[5]).abs();
                     println!(
-                        "Live 6-step v1.8 parity | fp32({:.4}->{:.4}) vs bf16res8({:.4}->{:.4}) | dLoss={:.4} delta_cos={:.6}",
-                        l_fp32[0], l_fp32[5], l_q8[0], l_q8[5], loss_diff, delta_cos
+                        "Live 6-step v1.8 parity | keys={} fp32({:.4}->{:.4}) vs bf16res8({:.4}->{:.4}) | dLoss={:.4} delta_cos={:.6}",
+                        w_init_full.len(), l_fp32[0], l_fp32[5], l_q8[0], l_q8[5], loss_diff, delta_cos
                     );
-                    if l_q8[5] >= l_q8[0] || !delta_cos.is_finite() || delta_cos < 0.985 || loss_diff > 0.05 {
+                    if !delta_cos.is_finite() || delta_cos < 0.985 || loss_diff > 0.05 {
                         bail!(
                             "Live 6-step v1.8 gpu-normuon-8bit-bf16res parity FAILED: l_fp32={:?} l_q8={:?} cos={delta_cos:.6}",
                             l_fp32, l_q8

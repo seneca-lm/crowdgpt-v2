@@ -966,3 +966,94 @@ async fn real_three_process_os_integration_coord_agg_client_v18_normuon_and_mism
     let _ = coord_child.wait();
     let _ = std::fs::remove_dir_all(&workdir);
 }
+
+#[tokio::test]
+async fn astra012_partial_overlap_commit_conflict_and_altered_hparam_profile_fail_closed() {
+    let mut c = TestCluster::launch("astra012_guard", Some("normuon_ns5_fresh_v1".into()), 8, 4).await;
+    c.agg.verify_cfg.force_spot_audit = true;
+
+    // 1. Altered `muon_lr` must drop `active_optim_profile_id()` to `"custom_unregistered"` (fail-closed!)
+    assert_eq!(c.agg.engine.active_optim_profile_id(), "normuon_ns5_fresh_v1");
+    c.agg
+        .engine
+        .set_optimizer_mode(cg_engine::HostOptimMode::NorMuon, Some(0.0123), None);
+    assert_eq!(c.agg.engine.active_optim_profile_id(), "custom_unregistered");
+    c.agg
+        .engine
+        .apply_inner_optim_profile(&PROFILE_NORMUON_NS5_FRESH_V1)
+        .unwrap();
+    assert_eq!(c.agg.engine.active_optim_profile_id(), "normuon_ns5_fresh_v1");
+
+    // 2. Partial-overlap `[already_rejected, pending]` commit batch MUST return 409 CONFLICT
+    //    with ZERO mutations to `global_step`, `total_tokens_trained`, or the still-pending row!
+    let mut w1 = c.make_worker("vol-1", true);
+    let mut w2 = c.make_worker("vol-2", true);
+    let r1 = w1.run_one_round(None).await.unwrap();
+    let r2 = w2.run_one_round(None).await.unwrap();
+
+    // Mark r1 as already rejected via SQLite
+    {
+        let conn = rusqlite::Connection::open(&c.db_path).unwrap();
+        conn.execute(
+            "UPDATE submissions SET status = 'rejected' WHERE submission_id = ?1",
+            rusqlite::params![r1.submission_id],
+        )
+        .unwrap();
+    }
+
+    let make_v = |sid: &str, vid: &str| cg_proto::DeltaVerdict {
+        submission_id: sid.to_owned(),
+        volunteer_id: vid.to_owned(),
+        accepted: true,
+        severe_attack: false,
+        stage: cg_proto::VerificationLayer::Accepted,
+        reason: "synthetic mixed batch".into(),
+        lag: 0,
+        effective_weight: 1.0,
+        delta_l2_norm: 0.1,
+        cosine_with_momentum: Some(1.0),
+        canary_loss_before: None,
+        canary_loss_after: None,
+        spot_audit_cosine: Some(0.99),
+    };
+    let req = CommitVerdictRequest {
+        verdicts: vec![
+            make_v(&r1.submission_id, "vol-1"),
+            make_v(&r2.submission_id, "vol-2"),
+        ],
+        expected_prior_global_step: Some(0),
+        new_global_step: 1,
+        new_checkpoint_key: Some("checkpoints/step_1/model.safetensors".into()),
+        new_checkpoint_sha256: Some("deadbeef".into()),
+        diff_from_step: None,
+        diff_key: None,
+        diff_sha256: None,
+        total_tokens_added: 256,
+        heldout_loss: None,
+        heldout_ppl: None,
+    };
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v2/internal/commit", c.coord_url))
+        .header("x-internal-token", "sprint2-secret")
+        .json(&req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
+
+    // Verify ZERO mutations: step=0, tokens=0, and r2 is STILL 'pending'!
+    let st = c.status().await;
+    assert_eq!(st.global_step, 0);
+    assert_eq!(st.total_tokens_trained, 0);
+    {
+        let conn = rusqlite::Connection::open(&c.db_path).unwrap();
+        let s2: String = conn
+            .query_row(
+                "SELECT status FROM submissions WHERE submission_id = ?1",
+                rusqlite::params![r2.submission_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(s2, "pending");
+    }
+}

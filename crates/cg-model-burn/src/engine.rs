@@ -689,11 +689,17 @@ impl BurnComputeEngine {
 
             if let Some(g_opt) = gpu_optim.as_mut() {
                 if g_opt.mode() == GpuAdamWMode::Bf16Residual8Bit && target_dtype == DType::BF16 {
-                    // Direct CPU->GPU BF16 + low-16-bit residual upload (ZERO FP32 master GPU alloc!)
                     let param_t = upload_f32_1d(values, &device, DType::BF16);
-                    let master_res = upload_bf16_residual_u32(values, &device);
                     gpu_params.insert(name.clone(), param_t);
-                    g_opt.register_bf16_residual_with_shape(name.clone(), numel, master_res, shape_2d, &device);
+                    if is_frozen {
+                        // Astra `idea_021`: zero `master_res` GPU alloc + exact bit-identical
+                        // export for intact frozen anchors (eliminates +32768 midpoint 1-ULP bans!)
+                        g_opt.register_frozen_bf16_anchor(name.clone(), values.clone(), shape_2d);
+                    } else {
+                        // Direct CPU->GPU BF16 + low-16-bit residual upload (ZERO FP32 master GPU alloc!)
+                        let master_res = upload_bf16_residual_u32(values, &device);
+                        g_opt.register_bf16_residual_with_shape(name.clone(), numel, master_res, shape_2d, &device);
+                    }
                 } else {
                     let master_f32 = upload_f32_1d(values, &device, DType::F32);
                     let param_t = if target_dtype == DType::F32 {
@@ -703,9 +709,9 @@ impl BurnComputeEngine {
                     };
                     gpu_params.insert(name.clone(), param_t);
                     g_opt.register_with_shape(name.clone(), master_f32, shape_2d, &device);
-                }
-                if is_frozen {
-                    g_opt.set_frozen(&name, true);
+                    if is_frozen {
+                        g_opt.set_frozen(&name, true);
+                    }
                 }
             } else {
                 host_optim.register_with_shape(name.clone(), values.clone(), shape_2d);
@@ -840,23 +846,54 @@ impl BurnComputeEngine {
     }
 
     /// Returns the canonical versioned `inner_optim_profile` ID corresponding to the engine's
-    /// active inner optimizer family and state precision class.
+    /// ACTUAL realized inner optimizer family, state precision class, and full hyperparameters
+    /// (Astra `#011/#012`: never alias 8-bit `Blockwise8Bit`/`Bf16Residual8Bit` state to FP32,
+    /// and fail closed to `"custom_unregistered"` if any hyperparameter or NS5 precision override
+    /// deviates from the closed signed registry!).
     pub fn active_optim_profile_id(&self) -> &'static str {
-        let mode = self
+        let cfg = self
             .gpu_optim
             .as_ref()
-            .map_or(self.host_optim.config.mode, |g| g.config.mode);
-        let is_bf16res_8bit = self
-            .gpu_optim
-            .as_ref()
-            .is_some_and(|g| g.mode() == GpuAdamWMode::Bf16Residual8Bit);
-        match (mode, is_bf16res_8bit) {
-            (cg_engine::HostOptimMode::AdamW, _) => cg_proto::PROFILE_ADAMW_V1.id,
-            (cg_engine::HostOptimMode::Muon, _) => cg_proto::PROFILE_MUON_NS5_FRESH_V1.id,
+            .map_or(&self.host_optim.config, |g| &g.config);
+        let is_q8_state = self.gpu_optim.as_ref().is_some_and(|g| {
+            matches!(
+                g.mode(),
+                GpuAdamWMode::Bf16Residual8Bit | GpuAdamWMode::Blockwise8Bit
+            )
+        });
+        let force_fp32_ns5 = matches!(
+            std::env::var("CG_MUON_NS5_FP32").ok().as_deref().map(str::trim),
+            Some("1" | "true" | "TRUE" | "yes" | "on")
+        );
+        let candidate = match (cfg.mode, is_q8_state) {
+            (cg_engine::HostOptimMode::AdamW, _) => &cg_proto::PROFILE_ADAMW_V1,
+            (cg_engine::HostOptimMode::Muon, false) => &cg_proto::PROFILE_MUON_NS5_FRESH_V1,
             (cg_engine::HostOptimMode::NorMuon, true) => {
-                cg_proto::PROFILE_NORMUON_8BIT_NS5_FRESH_V1.id
+                &cg_proto::PROFILE_NORMUON_8BIT_NS5_FRESH_V1
             }
-            (cg_engine::HostOptimMode::NorMuon, false) => cg_proto::PROFILE_NORMUON_NS5_FRESH_V1.id,
+            (cg_engine::HostOptimMode::NorMuon, false) => &cg_proto::PROFILE_NORMUON_NS5_FRESH_V1,
+            (cg_engine::HostOptimMode::Muon, true) => return "custom_unregistered",
+        };
+        if force_fp32_ns5 && cfg.mode != cg_engine::HostOptimMode::AdamW {
+            return "custom_unregistered";
+        }
+        let eq = |a: f32, b: f32| a.to_bits() == b.to_bits();
+        let hparams_match = eq(cfg.lr, candidate.lr)
+            && eq(cfg.engram_lr, candidate.engram_lr)
+            && eq(cfg.beta1, candidate.beta1)
+            && eq(cfg.beta2, candidate.beta2)
+            && eq(cfg.eps, candidate.eps)
+            && eq(cfg.weight_decay, candidate.weight_decay)
+            && eq(cfg.grad_clip_norm, candidate.grad_clip_norm)
+            && eq(cfg.muon_lr, candidate.muon_lr)
+            && eq(cfg.muon_momentum, candidate.muon_momentum)
+            && cfg.muon_ns_steps == candidate.muon_ns_steps
+            && eq(cfg.muon_norm_beta2, candidate.muon_norm_beta2)
+            && eq(cfg.muon_weight_decay, candidate.muon_weight_decay);
+        if hparams_match {
+            candidate.id
+        } else {
+            "custom_unregistered"
         }
     }
 
@@ -1192,6 +1229,8 @@ impl BurnComputeEngine {
                 self.gpu_params.remove(name);
                 slot.master = None;
                 slot.master_res = None;
+                slot.frozen_exact_master = None;
+                slot.frozen_gpu_bytes_fnv64 = None;
                 slot.m = None;
                 slot.v = None;
                 slot.row_v = None;
@@ -1200,9 +1239,16 @@ impl BurnComputeEngine {
                 slot.step_count = 0;
                 if g_opt.mode == GpuAdamWMode::Bf16Residual8Bit && target_dtype == DType::BF16 {
                     let param_t = upload_f32_1d(src, &self.device, DType::BF16);
-                    let master_res = upload_bf16_residual_u32(src, &self.device);
                     self.gpu_params.insert(name.clone(), param_t);
-                    slot.master_res = Some(master_res);
+                    if slot.frozen {
+                        slot.frozen_gpu_bytes_fnv64 = Some(
+                            crate::kernels::gpu_adamw::fnv64_bf16_from_f32(src),
+                        );
+                        slot.frozen_exact_master = Some(src.to_vec());
+                    } else {
+                        let master_res = upload_bf16_residual_u32(src, &self.device);
+                        slot.master_res = Some(master_res);
+                    }
                 } else {
                     let master_f32 = upload_f32_1d(src, &self.device, DType::F32);
                     let param_t = if target_dtype == DType::F32 {

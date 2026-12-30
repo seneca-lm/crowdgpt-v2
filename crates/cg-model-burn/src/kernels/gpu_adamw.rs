@@ -3396,9 +3396,35 @@ impl GpuAdamWMode {
     }
 }
 
+pub fn fnv64_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+pub fn fnv64_bf16_from_f32(values: &[f32]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &v in values {
+        for b in bf16::from_f32(v).to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
 pub struct GpuParamSlot {
     pub master: Option<BurnTensor<1>>,
     pub master_res: Option<BurnTensor<1, Int>>,
+    /// Astra `idea_021`: exact immutable FP32 source + canonical post-load GPU BF16 digest for
+    /// frozen Option-A anchor weights under `Bf16Residual8Bit`. Eliminates `+32768` midpoint
+    /// clamp 1-ULP false Layer-1 bans, saves GPU `master_res` VRAM, and still detects any real
+    /// 1-ULP GPU mutation during `export_master_weights()`!
+    pub frozen_exact_master: Option<Vec<f32>>,
+    pub frozen_gpu_bytes_fnv64: Option<u64>,
     pub m: Option<BurnTensor<1>>,
     pub v: Option<BurnTensor<1>>,
     /// Compact FP32 per-output-neuron variance tracker `[out]` allocated lazily only in `NorMuon` mode.
@@ -3669,6 +3695,8 @@ impl GpuAdamW {
             GpuParamSlot {
                 master: Some(master),
                 master_res: None,
+                frozen_exact_master: None,
+                frozen_gpu_bytes_fnv64: None,
                 m: None,
                 v: None,
                 row_v: None,
@@ -3710,6 +3738,8 @@ impl GpuAdamW {
             GpuParamSlot {
                 master: None,
                 master_res: Some(master_res),
+                frozen_exact_master: None,
+                frozen_gpu_bytes_fnv64: None,
                 m: None,
                 v: None,
                 row_v: None,
@@ -3718,6 +3748,41 @@ impl GpuAdamW {
                 shape_2d: valid_shape,
                 weight_decay,
                 frozen: false,
+                numel,
+                step_count: 0,
+            },
+        );
+    }
+
+    /// Registers an immutable frozen 2D BF16 anchor weight under `Bf16Residual8Bit` (Astra `idea_021`):
+    /// allocates ZERO GPU `master_res` and ZERO moments, retains exact FP32 source + canonical BF16
+    /// byte digest so unchanged weights export exact `0.0` delta (zero `+32768` midpoint clamp drift!)
+    /// while any real 1-ULP GPU mutation is detected and surfaced to Layer-1 verification!
+    pub fn register_frozen_bf16_anchor(
+        &mut self,
+        name: String,
+        exact_master: Vec<f32>,
+        shape_2d: Option<(usize, usize)>,
+    ) {
+        let numel = exact_master.len();
+        let weight_decay = HostAdamW::should_decay(&name);
+        let valid_shape = shape_2d.filter(|&(r, c)| r.saturating_mul(c) == numel);
+        let digest = fnv64_bf16_from_f32(&exact_master);
+        self.slots.insert(
+            name,
+            GpuParamSlot {
+                master: None,
+                master_res: None,
+                frozen_exact_master: Some(exact_master),
+                frozen_gpu_bytes_fnv64: Some(digest),
+                m: None,
+                v: None,
+                row_v: None,
+                mv_packed: None,
+                mv_scales: None,
+                shape_2d: valid_shape,
+                weight_decay,
+                frozen: true,
                 numel,
                 step_count: 0,
             },
@@ -4351,6 +4416,7 @@ impl GpuAdamW {
         enum ExportEntry {
             MasterF32(String),
             Bf16Residual(String, usize),
+            FrozenBf16Anchor(String, usize),
         }
         let mut out = BTreeMap::new();
         let mut iter = self.slots.iter().peekable();
@@ -4377,6 +4443,16 @@ impl GpuAdamW {
                     if batch_bytes >= MAX_TX_BYTES {
                         break;
                     }
+                } else if slot.frozen_exact_master.is_some() {
+                    let p = gpu_params
+                        .get(name)
+                        .unwrap_or_else(|| panic!("missing gpu_params['{name}'] for frozen anchor export"));
+                    entries.push(ExportEntry::FrozenBf16Anchor(name.clone(), slot.numel));
+                    tx = tx.register(p.clone());
+                    batch_bytes += slot.numel * 2;
+                    if batch_bytes >= MAX_TX_BYTES {
+                        break;
+                    }
                 }
             }
             let mut datas = tx.execute().into_iter();
@@ -4390,6 +4466,43 @@ impl GpuAdamW {
                         let p_data = datas.next().expect("bf16 param data");
                         let r_data = datas.next().expect("bf16 res data");
                         out.insert(name, decode_bf16_residual_data(&p_data, r_data, numel));
+                    }
+                    ExportEntry::FrozenBf16Anchor(name, numel) => {
+                        let p_data = datas.next().expect("frozen bf16 param data");
+                        let slot = &self.slots[&name];
+                        let intact = match (p_data.dtype(), slot.frozen_gpu_bytes_fnv64) {
+                            (DType::BF16, Some(want)) => fnv64_bytes(p_data.bytes()) == want,
+                            (DType::F32, Some(want)) => {
+                                let vals = p_data
+                                    .clone()
+                                    .try_into_vec::<f32>()
+                                    .expect("frozen f32 data");
+                                fnv64_bf16_from_f32(&vals) == want
+                            }
+                            _ => false,
+                        };
+                        if intact {
+                            out.insert(
+                                name,
+                                slot.frozen_exact_master
+                                    .as_ref()
+                                    .expect("frozen_exact_master")
+                                    .clone(),
+                            );
+                        } else {
+                            // Real GPU mutation detected! Export the mutated GPU values so Layer 1
+                            // catches and rejects the corruption instead of silently masking it!
+                            let mutated: Vec<f32> = match p_data.dtype() {
+                                DType::BF16 => {
+                                    let b = p_data.bytes();
+                                    (0..numel)
+                                        .map(|i| bf16::from_le_bytes([b[i * 2], b[i * 2 + 1]]).to_f32())
+                                        .collect()
+                                }
+                                _ => p_data.convert::<f32>().try_into_vec::<f32>().unwrap_or_default(),
+                            };
+                            out.insert(name, mutated);
+                        }
                     }
                 }
             }
@@ -5122,5 +5235,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn idea021_frozen_bf16_anchor_midpoint_zero_drift_and_real_mutation_detection() {
+        let dev = burn::tensor::Device::default();
+        let cfg = HostAdamWConfig {
+            mode: HostOptimMode::NorMuon,
+            ..Default::default()
+        };
+        let mut gpu = GpuAdamW::with_mode(cfg, GpuAdamWMode::Bf16Residual8Bit);
+        let mut gpu_params = BTreeMap::new();
+
+        // Astra `idea_021` exact midpoint counterexample: +0x3f808000 (even lane) & -0x3f808000 (odd lane)
+        let pos_mid = f32::from_bits(0x3f80_8000);
+        let neg_mid = f32::from_bits(0xbf80_8000);
+        let exact_src = vec![pos_mid, neg_mid, 1.0_f32, -0.5_f32];
+        let key = "core_blocks.0.q_proj.weight";
+        let bf_vals: Vec<bf16> = exact_src.iter().map(|&w| bf16::from_f32(w)).collect();
+        gpu_params.insert(
+            key.to_owned(),
+            BurnTensor::<1>::from_data(TensorData::new(bf_vals.clone(), [4]), (&dev, DType::BF16)),
+        );
+        gpu.register_frozen_bf16_anchor(key.into(), exact_src.clone(), Some((2, 2)));
+        assert!(gpu.slots[key].master_res.is_none());
+        assert!(gpu.slots[key].mv_packed.is_none());
+
+        // 0-step export MUST match exact_src bit-for-bit (exact 0.0 delta, zero +32768 clamp drift!)
+        let exp0 = gpu.export_master_weights(&gpu_params);
+        assert_eq!(exp0[key], exact_src);
+
+        // Deliberate 1-ULP GPU BF16 mutation MUST be detected and surfaced (NOT silently zeroed!)
+        let mut mutated_bf = bf_vals;
+        mutated_bf[2] = bf16::from_bits(mutated_bf[2].to_bits() + 1);
+        gpu_params.insert(
+            key.to_owned(),
+            BurnTensor::<1>::from_data(TensorData::new(mutated_bf, [4]), (&dev, DType::BF16)),
+        );
+        let exp_mut = gpu.export_master_weights(&gpu_params);
+        assert_ne!(
+            exp_mut[key], exact_src,
+            "1-ULP frozen GPU mutation must surface to Layer-1 verification!"
+        );
     }
 }
