@@ -13,7 +13,7 @@ use cg_client::{
 };
 use cg_engine::{BackendChoice, ComputeEngine, PrecisionMode};
 use cg_model_burn::BurnComputeEngine;
-use cg_proto::{ModelSpec, MoeMode, unix_now_secs};
+use cg_proto::{ModelSpec, MoeMode, parse_cli_optim_profile, unix_now_secs};
 use clap::{Parser, Subcommand};
 use sha2::{Digest, Sha256};
 use std::io::IsTerminal;
@@ -118,9 +118,15 @@ enum Command {
         /// Disable automatic Gaming/Activity pause detection.
         #[arg(long)]
         no_gaming_pause: bool,
-        /// Inner optimizer family (`adamw|muon|normuon`); must match `crowdgpt-agg --optim` for Layer-3 Spot-Audit parity.
+        /// Inner optimizer family (`adamw|muon|normuon`) or versioned profile ID; must match coordinator signed profile unless `--optim-profile auto` is set.
         #[arg(long, default_value = "adamw")]
         optim: String,
+        /// Optional versioned inner optimizer profile (`auto`, `adamw_v1`, `muon_ns5_fresh_v1`, `normuon_ns5_fresh_v1`, `normuon_8bit_ns5_fresh_v1`).
+        #[arg(long)]
+        optim_profile: Option<String>,
+        /// Maximum cumulative `CGPT2` INT4 diff hops before forcing a clean full checkpoint refresh.
+        #[arg(long, default_value_t = 8)]
+        max_cumulative_diff_hops: usize,
         /// Extra process names that should trigger auto-pause (may be repeated).
         #[arg(long = "pause-on-proc")]
         pause_on_proc: Vec<String>,
@@ -252,9 +258,23 @@ fn preset_spec(name: &str) -> Result<ModelSpec> {
         "v18-gated-win512" => Ok(ModelSpec::crowd_v1_8_win512(true)),
         "tiny" => Ok(ModelSpec::tiny_v1_7_oracle()),
         "tiny-moe-delta" => Ok(ModelSpec::tiny_v2_moe_oracle(MoeMode::FrozenAnchorDelta)),
-        "tiny-moe-option-a" => Ok(ModelSpec::tiny_v2_option_a_oracle()),
+        "tiny-option-a" | "tiny-moe-option-a" => Ok(ModelSpec::tiny_v2_option_a_oracle()),
         "tiny-moe-sparse" => Ok(ModelSpec::tiny_v2_moe_oracle(MoeMode::TopKSparse)),
-        "moe100m" => Ok(ModelSpec::moe_100m_smoke()),
+        "moe100m" | "moe-100m" => Ok(ModelSpec::moe_100m_smoke()),
+        "moe-100m-option-a" => {
+            let mut spec = ModelSpec::moe_100m_smoke();
+            spec.name = "crowd-v2-moe-100m-option-a-smoke".into();
+            if let Some(m) = spec.moe.as_mut() {
+                m.anchor_freeze_policy = Some(cg_proto::AnchorFreezePolicy::FullAnchor);
+                m.router_mode = cg_proto::MoeRouterMode::CosineSigmoid;
+                m.init_mode = cg_proto::MoeInitMode::ZeroDown;
+                m.target_sections = cg_proto::MoeTargetSections::CoreAndExit;
+                m.per_loop_alpha = true;
+                m.use_load_bias = true;
+                m.max_gate_sum = Some(1.0);
+            }
+            Ok(spec)
+        }
         "2b" => Ok(ModelSpec::dense_2b_v2_candidate()),
         "moe4b-option-a" => Ok(ModelSpec::moe_4b_a1b_option_a()),
         other => bail!("unknown preset '{other}'"),
@@ -401,6 +421,8 @@ async fn async_main() -> Result<()> {
             no_web,
             no_gaming_pause,
             optim,
+            optim_profile,
+            max_cumulative_diff_hops,
             pause_on_proc,
         } => {
             let device = resolve_device_choice(device, device_index);
@@ -421,14 +443,21 @@ async fn async_main() -> Result<()> {
                 calibrated_tok_s,
                 false,
             )?;
-            let opt_mode = match optim.to_ascii_lowercase().as_str() {
-                "adamw" => cg_engine::HostOptimMode::AdamW,
-                "muon" => cg_engine::HostOptimMode::Muon,
-                "normuon" => cg_engine::HostOptimMode::NorMuon,
-                other => bail!("unknown --optim '{other}'; expected adamw, muon, or normuon"),
-            };
-            if opt_mode != cg_engine::HostOptimMode::AdamW {
-                worker.engine.set_optimizer_mode(opt_mode, None, None);
+            worker.max_cumulative_diff_hops = max_cumulative_diff_hops.max(1);
+            match optim_profile.as_deref().map(str::trim) {
+                Some(raw) if raw.eq_ignore_ascii_case("auto") => {
+                    worker.auto_adopt_ticket_optim_profile = true;
+                }
+                Some(raw) => {
+                    let prof = parse_cli_optim_profile(raw)?;
+                    worker.engine.apply_inner_optim_profile(&prof)?;
+                }
+                None => {
+                    let prof = parse_cli_optim_profile(&optim)?;
+                    if prof.id != cg_proto::PROFILE_ADAMW_V1.id {
+                        worker.engine.apply_inner_optim_profile(&prof)?;
+                    }
+                }
             }
             worker.sparse_keep_ratio = sparse_keep_ratio;
 

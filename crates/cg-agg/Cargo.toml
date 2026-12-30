@@ -34,3 +34,4 @@ metal = ["cg-model-burn/metal"]
 [dev-dependencies]
 cg-client = { path = "../cg-client", default-features = false }
 cg-coord = { path = "../cg-coord" }
+rusqlite.workspace = true

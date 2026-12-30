@@ -19,7 +19,7 @@ use cg_engine::{BackendChoice, ComputeEngine, GradScaler, PrecisionMode};
 use cg_model_burn::{BurnComputeEngine, decode_hf_safetensors_bytes};
 use cg_proto::{
     HardwareProfile, HeartbeatRequest, LeaseRequest, LeaseResponse, ModelSpec, SubmitDeltaRequest,
-    SubmitDeltaResponse, TicketVerifier,
+    SubmitDeltaResponse, TicketVerifier, resolve_ticket_optim_profile,
 };
 use cg_storage::{http_get_bytes, http_put_bytes};
 use std::collections::BTreeMap;
@@ -60,6 +60,18 @@ pub struct VolunteerWorker {
     pub cached_spec_hash: Option<String>,
     pub cached_step: Option<u64>,
     pub cached_weights: Option<BTreeMap<String, Vec<f32>>>,
+    /// Cumulative `CGPT2` INT4 checkpoint-diff hops applied since the last clean full checkpoint
+    /// refresh (prevents unbounded multi-lease quantization drift!).
+    pub cumulative_diff_hops: usize,
+    /// Maximum cumulative diff hops allowed before forcing a clean full checkpoint refresh (default `8`).
+    pub max_cumulative_diff_hops: usize,
+    /// Number of full (non-diff) checkpoint refreshes performed by this worker.
+    pub full_checkpoint_refreshes: usize,
+    /// When `false` (default), enforces strict fail-closed match between the signed ticket's
+    /// `inner_optim_profile` and the worker engine's active optimizer profile BEFORE downloads/train.
+    /// When `true` (`--optim-profile auto`), adopts known registry profiles from signed tickets
+    /// cleanly (still failing closed on any unknown profile ID).
+    pub auto_adopt_ticket_optim_profile: bool,
     pub control: Option<Arc<ClientControl>>,
     pub pause_cfg: ActivityPauseConfig,
     pub round_counter: usize,
@@ -102,6 +114,10 @@ impl VolunteerWorker {
             cached_spec_hash: None,
             cached_step: None,
             cached_weights: None,
+            cumulative_diff_hops: 0,
+            max_cumulative_diff_hops: 8,
+            full_checkpoint_refreshes: 0,
+            auto_adopt_ticket_optim_profile: false,
             control: None,
             pause_cfg: ActivityPauseConfig {
                 enabled: false,
@@ -219,7 +235,10 @@ impl VolunteerWorker {
     /// concurrent leases / controlled staleness lag cleanly).
     pub async fn request_lease(&self) -> Result<LeaseResponse> {
         let engine_spec_hash = self.engine.spec.spec_sha256();
-        let advertised_cached_step = if self.cached_spec_hash.as_deref() == Some(engine_spec_hash.as_str()) {
+        let cap = self.max_cumulative_diff_hops.max(1);
+        let can_use_cache = self.cached_spec_hash.as_deref() == Some(engine_spec_hash.as_str())
+            && self.cumulative_diff_hops < cap;
+        let advertised_cached_step = if can_use_cache {
             self.cached_step
         } else {
             None
@@ -228,6 +247,11 @@ impl VolunteerWorker {
             volunteer_id: self.volunteer_id.clone(),
             hardware: self.hardware_profile(),
             cached_step: advertised_cached_step,
+            cumulative_diff_hops: if can_use_cache {
+                Some(self.cumulative_diff_hops as u32)
+            } else {
+                None
+            },
         };
         let resp = self
             .http
@@ -275,6 +299,40 @@ impl VolunteerWorker {
                 lease_spec_hash
             );
         }
+        // Fail-closed lease geometry check (`idea_019`) BEFORE touching cache, downloading, or training!
+        let geom = ticket.validate_lease_geometry().with_context(|| {
+            format!(
+                "refusing malformed lease '{}' before download/training",
+                ticket.ticket_id
+            )
+        })?;
+        // Fail-closed signed `inner_optim_profile` check BEFORE touching cache, downloading, or training!
+        let resolved_profile = resolve_ticket_optim_profile(ticket.inner_optim_profile.as_deref())
+            .with_context(|| {
+                format!(
+                    "refusing lease '{}' with unrecognized inner_optim_profile",
+                    ticket.ticket_id
+                )
+            })?;
+        let active_profile = self.engine.active_optim_profile_id();
+        if active_profile != resolved_profile.id {
+            if self.auto_adopt_ticket_optim_profile {
+                self.engine.apply_inner_optim_profile(&resolved_profile)?;
+                if self.engine.active_optim_profile_id() != resolved_profile.id {
+                    bail!(
+                        "worker engine could not satisfy signed inner_optim_profile '{}' (active '{}')",
+                        resolved_profile.id,
+                        self.engine.active_optim_profile_id()
+                    );
+                }
+            } else {
+                bail!(
+                    "incompatible inner_optim_profile: signed ticket requires '{}', worker engine active '{}'; refusing to train",
+                    resolved_profile.id,
+                    active_profile
+                );
+            }
+        }
         let spec_hash = engine_spec_hash;
         self.round_counter += 1;
 
@@ -320,11 +378,14 @@ impl VolunteerWorker {
                         .context("cannot apply diff without cached weights")?;
                     let new_step = apply_checkpoint_diff(w_map, &bytes, from_step, &spec_hash)?;
                     self.cached_step = Some(new_step);
+                    self.cumulative_diff_hops = self.cumulative_diff_hops.saturating_add(1);
                 } else {
                     let w_map = decode_hf_safetensors_bytes(&bytes, &self.engine.spec)?;
                     self.cached_weights = Some(w_map);
                     self.cached_spec_hash = Some(spec_hash.clone());
                     self.cached_step = Some(dl.to_step);
+                    self.cumulative_diff_hops = 0;
+                    self.full_checkpoint_refreshes = self.full_checkpoint_refreshes.saturating_add(1);
                 }
             }
         }
@@ -352,11 +413,11 @@ impl VolunteerWorker {
         downloaded_bytes += shard_bytes.len();
         let shard = TokenShard::decode_bytes(&shard_bytes)?;
 
-        // 3. Local DiLoCo inner training loop
-        let mb = ticket.micro_batch as usize;
-        let sl = ticket.seq_len as usize;
-        let tokens_per_micro = (mb * sl).max(1);
-        let grad_accum = ((ticket.tokens_per_step as usize) / tokens_per_micro).max(1);
+        // 3. Local DiLoCo inner training loop (strictly aligned geometry from `idea_019`!)
+        let mb = geom.micro_batch;
+        let sl = geom.seq_len;
+        let tokens_per_micro = geom.tokens_per_micro;
+        let grad_accum = geom.grad_accum;
         let mut offset = ticket.shard_offset_tokens;
 
         let t_train = Instant::now();
@@ -382,7 +443,7 @@ impl VolunteerWorker {
                 let mut attempt_loss_cnt = 0usize;
                 for _ga in 0..grad_accum {
                     let batch_toks = shard.sample_microbatch(offset, mb, sl);
-                    offset = offset.wrapping_add(tokens_per_micro as u64);
+                    offset = offset.wrapping_add(tokens_per_micro);
                     let rep = self.engine.forward_backward_microbatch(&batch_toks, mb, sl)?;
                     self.train_microbatches_executed += 1;
                     step_loss_sum += f64::from(rep.total_loss);
@@ -641,6 +702,7 @@ mod spec_identity_tests {
             upload_key: "deltas/0001.cgpt2".into(),
             issued_at_unix: now,
             expires_at_unix: now + 600,
+            inner_optim_profile: None,
         };
         let signed_ticket = signer.sign(ticket).expect("sign ticket");
         let weight_downloads = if include_download {

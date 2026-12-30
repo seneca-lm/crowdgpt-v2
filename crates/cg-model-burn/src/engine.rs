@@ -839,6 +839,60 @@ impl BurnComputeEngine {
         }
     }
 
+    /// Returns the canonical versioned `inner_optim_profile` ID corresponding to the engine's
+    /// active inner optimizer family and state precision class.
+    pub fn active_optim_profile_id(&self) -> &'static str {
+        let mode = self
+            .gpu_optim
+            .as_ref()
+            .map_or(self.host_optim.config.mode, |g| g.config.mode);
+        let is_bf16res_8bit = self
+            .gpu_optim
+            .as_ref()
+            .is_some_and(|g| g.mode() == GpuAdamWMode::Bf16Residual8Bit);
+        match (mode, is_bf16res_8bit) {
+            (cg_engine::HostOptimMode::AdamW, _) => cg_proto::PROFILE_ADAMW_V1.id,
+            (cg_engine::HostOptimMode::Muon, _) => cg_proto::PROFILE_MUON_NS5_FRESH_V1.id,
+            (cg_engine::HostOptimMode::NorMuon, true) => {
+                cg_proto::PROFILE_NORMUON_8BIT_NS5_FRESH_V1.id
+            }
+            (cg_engine::HostOptimMode::NorMuon, false) => cg_proto::PROFILE_NORMUON_NS5_FRESH_V1.id,
+        }
+    }
+
+    /// Applies a validated versioned [`cg_proto::InnerOptimProfileSpec`] to this engine's inner
+    /// optimizer (setting exact hyperparameters, NS5 steps, and mode cleanly).
+    pub fn apply_inner_optim_profile(
+        &mut self,
+        profile: &cg_proto::InnerOptimProfileSpec,
+    ) -> Result<()> {
+        let mode = match profile.family {
+            cg_proto::InnerOptimFamily::AdamW => cg_engine::HostOptimMode::AdamW,
+            cg_proto::InnerOptimFamily::Muon => cg_engine::HostOptimMode::Muon,
+            cg_proto::InnerOptimFamily::NorMuon => cg_engine::HostOptimMode::NorMuon,
+        };
+        self.set_optimizer_mode(mode, Some(profile.muon_lr), Some(profile.muon_weight_decay));
+        let apply_cfg = |cfg: &mut cg_engine::HostAdamWConfig| {
+            cfg.lr = profile.lr;
+            cfg.engram_lr = profile.engram_lr;
+            cfg.beta1 = profile.beta1;
+            cfg.beta2 = profile.beta2;
+            cfg.eps = profile.eps;
+            cfg.weight_decay = profile.weight_decay;
+            cfg.grad_clip_norm = profile.grad_clip_norm;
+            cfg.muon_lr = profile.muon_lr;
+            cfg.muon_momentum = profile.muon_momentum;
+            cfg.muon_ns_steps = profile.muon_ns_steps;
+            cfg.muon_norm_beta2 = profile.muon_norm_beta2;
+            cfg.muon_weight_decay = profile.muon_weight_decay;
+        };
+        apply_cfg(&mut self.host_optim.config);
+        if let Some(g_opt) = self.gpu_optim.as_mut() {
+            apply_cfg(&mut g_opt.config);
+        }
+        Ok(())
+    }
+
     pub fn optimizer_ns_calls(&self) -> u64 {
         match &self.gpu_optim {
             Some(g) => g.ns_calls(),
@@ -1128,6 +1182,10 @@ impl BurnComputeEngine {
 
     pub fn grad_scaler(&self) -> &GradScaler {
         &self.grad_scaler
+    }
+
+    pub fn grad_scaler_mut(&mut self) -> &mut GradScaler {
+        &mut self.grad_scaler
     }
 
     /// Injects a synthetic gradient into `gpu_grads` (used by unit/integration tests to verify
@@ -4716,6 +4774,7 @@ impl ComputeEngine for BurnComputeEngine {
     }
 
     fn optimizer_step(&mut self, grad_scale: f32) -> Result<OptimizerStepReport> {
+        let forced_test_overflow = self.grad_scaler.take_forced_test_overflow();
         // Fast path: 100% GPU-resident Fused CubeCL FP32 AdamW (zero PCIe grad/weight round-trip!)
         if let Some(mut g_opt) = self.gpu_optim.take() {
             self.unpack_packed_gpu_grads();
@@ -4727,7 +4786,7 @@ impl ComputeEngine for BurnComputeEngine {
                 .as_ref()
                 .is_some_and(|tbl| tbl.has_non_finite_grads());
 
-            if gpu_non_finite || engram_non_finite {
+            if gpu_non_finite || engram_non_finite || forced_test_overflow {
                 self.gpu_grads.clear();
                 self.gpu_grads_uninit.clear();
                 self.pending_gpu_grad_bytes = 0;
@@ -4817,8 +4876,11 @@ impl ComputeEngine for BurnComputeEngine {
             None
         };
         let (grad_norm, skipped_non_finite, _core_step_ms) =
-            self.host_optim
-                .step_checked(eff_scale, emb_proj, engram_non_finite);
+            self.host_optim.step_checked(
+                eff_scale,
+                emb_proj,
+                engram_non_finite || forced_test_overflow,
+            );
 
         if skipped_non_finite {
             if let Some(tbl) = self.engram_table.as_mut() {

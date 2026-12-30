@@ -10,11 +10,12 @@ use axum::{
     routing::{get, post},
 };
 use cg_proto::{
-    ClusterStatusResponse, CommitVerdictRequest, CommitVerdictResponse, HeartbeatRequest,
-    HeartbeatResponse, JobTicket, LeaseRequest, LeaseResponse, ModelSpec, PendingDeltaJob,
-    PresignedDownload, SignedTicket, SubmitDeltaRequest, SubmitDeltaResponse, TicketSigner,
-    TicketVerifier, WallClockSchedulerConfig, compute_calibrated_local_steps, unix_now_secs,
-    update_trust_score,
+    ClusterStatusResponse, CommitVerdictRequest, CommitVerdictResponse, DeferSubmissionRequest,
+    DeferSubmissionResponse, HeartbeatRequest, HeartbeatResponse, JobTicket, LeaseRequest,
+    LeaseResponse, ModelSpec, PendingDeltaJob, PresignedDownload, SignedTicket,
+    SubmitDeltaRequest, SubmitDeltaResponse, TicketSigner, TicketVerifier, VerificationLayer,
+    WallClockSchedulerConfig, compute_calibrated_local_steps, resolve_ticket_optim_profile,
+    unix_now_secs, update_trust_score, validate_lease_geometry,
 };
 use cg_storage::{DataPlaneStore, verify_local_url_token};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -38,6 +39,9 @@ pub struct CoordConfig {
     pub lease_ttl_secs: u64,
     pub max_diff_hops: usize,
     pub internal_token: Option<String>,
+    /// Optional versioned inner optimizer profile signed into every issued `JobTicket`
+    /// (e.g. `Some("normuon_ns5_fresh_v1")`). `None` emits legacy tickets (`adamw_v1`).
+    pub inner_optim_profile: Option<String>,
 }
 
 pub struct CoordState {
@@ -51,6 +55,27 @@ pub struct CoordState {
 
 impl CoordState {
     pub fn open(cfg: CoordConfig, signer: TicketSigner, store: DataPlaneStore) -> Result<Arc<Self>> {
+        // Fail-closed startup validation for signed optimizer profile & exact divisible lease geometry (`idea_019`).
+        resolve_ticket_optim_profile(cfg.inner_optim_profile.as_deref())?;
+        validate_lease_geometry(
+            cfg.scheduler.h_min.max(1),
+            cfg.scheduler.tokens_per_step,
+            cfg.default_micro_batch,
+            cfg.default_seq_len,
+        )?;
+        validate_lease_geometry(
+            cfg.scheduler.h_max.max(cfg.scheduler.h_min.max(1)),
+            cfg.scheduler.tokens_per_step,
+            cfg.default_micro_batch,
+            cfg.default_seq_len,
+        )?;
+        if cfg.scheduler.h_min == 0 || cfg.scheduler.h_max < cfg.scheduler.h_min {
+            anyhow::bail!(
+                "invalid scheduler local-step bounds: h_min={}, h_max={}",
+                cfg.scheduler.h_min,
+                cfg.scheduler.h_max
+            );
+        }
         if let Some(parent) = cfg.db_path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
@@ -126,10 +151,32 @@ impl CoordState {
                 wall_secs REAL NOT NULL,
                 status TEXT NOT NULL,
                 verdict_json TEXT,
-                created_at_unix INTEGER NOT NULL
+                created_at_unix INTEGER NOT NULL,
+                audit_required INTEGER NOT NULL DEFAULT 0,
+                defer_count INTEGER NOT NULL DEFAULT 0,
+                last_defer_reason TEXT,
+                next_retry_after_unix INTEGER NOT NULL DEFAULT 0
             );
             ",
         )?;
+
+        // Idempotent schema migration for pre-existing coordinator SQLite databases (`idea_017`).
+        let _ = conn.execute(
+            "ALTER TABLE submissions ADD COLUMN audit_required INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE submissions ADD COLUMN defer_count INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE submissions ADD COLUMN last_defer_reason TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE submissions ADD COLUMN next_retry_after_unix INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
 
         conn.execute(
             "INSERT OR IGNORE INTO cluster_state
@@ -169,18 +216,26 @@ fn resolve_weight_downloads(
     conn: &Connection,
     state: &CoordState,
     cached_step: Option<u64>,
+    cumulative_diff_hops: u32,
     global_step: u64,
     latest_ckpt_key: &str,
     latest_ckpt_sha: Option<String>,
 ) -> Result<Vec<PresignedDownload>> {
-    // Already synced to current global_step -> zero weight download needed!
-    if cached_step == Some(global_step) {
+    // Already synced to current global_step (and still within cumulative diff depth cap) -> zero download!
+    if cached_step == Some(global_step)
+        && (cumulative_diff_hops as usize) < state.cfg.max_diff_hops.max(1)
+    {
         return Ok(Vec::new());
     }
 
     // Try finding an incremental Checkpoint-Diff chain `cached_step -> ... -> global_step`
+    // while bounding TOTAL cumulative INT4 diff hops since the volunteer's last clean full refresh!
+    let prior_hops = cumulative_diff_hops as usize;
     if let Some(start) = cached_step {
-        if start < global_step && (global_step - start) as usize <= state.cfg.max_diff_hops {
+        if start < global_step
+            && prior_hops < state.cfg.max_diff_hops
+            && (global_step - start) as usize <= state.cfg.max_diff_hops.saturating_sub(prior_hops)
+        {
             let mut stmt = conn.prepare(
                 "SELECT from_step, to_step, object_key, sha256 FROM checkpoint_diffs WHERE from_step >= ?1 AND to_step <= ?2",
             )?;
@@ -225,7 +280,10 @@ fn resolve_weight_downloads(
                 });
                 cur = *to;
             }
-            if cur == global_step && !chain.is_empty() {
+            if cur == global_step
+                && !chain.is_empty()
+                && prior_hops.saturating_add(chain.len()) <= state.cfg.max_diff_hops
+            {
                 return Ok(chain);
             }
         }
@@ -285,6 +343,13 @@ async fn handle_status(
             |r| r.get(0),
         )
         .unwrap_or(0);
+    let infra_expired_submissions: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM submissions WHERE status = 'infra_expired'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
 
     Ok(Json(ClusterStatusResponse {
         model_name: state.cfg.model_spec.name.clone(),
@@ -295,10 +360,12 @@ async fn handle_status(
         pending_submissions: pending_submissions as usize,
         accepted_submissions: accepted as u64,
         rejected_submissions: rejected as u64,
+        infra_expired_submissions: infra_expired_submissions as u64,
         latest_heldout_loss: h_loss,
         latest_heldout_ppl: h_ppl,
         coord_public_key_hex: state.signer.public_key_hex(),
         scheduler: state.cfg.scheduler,
+        inner_optim_profile: state.cfg.inner_optim_profile.clone(),
     }))
 }
 
@@ -371,7 +438,15 @@ async fn handle_lease(
     let local_steps =
         compute_calibrated_local_steps(req.hardware.calibrated_tok_s, &state.cfg.scheduler);
     let tokens_per_step = state.cfg.scheduler.tokens_per_step;
-    let job_tokens = u64::from(local_steps) * u64::from(tokens_per_step);
+    // Astra `idea_019`: validate positive, overflow-checked, exact-divisible geometry BEFORE advancing cursor!
+    let geom = validate_lease_geometry(
+        local_steps,
+        tokens_per_step,
+        state.cfg.default_micro_batch,
+        state.cfg.default_seq_len,
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let job_tokens = geom.total_tokens;
 
     // Advance global shard offset so parallel volunteers train on disjoint data slices!
     conn.execute(
@@ -402,6 +477,7 @@ async fn handle_lease(
         upload_key: upload_key.clone(),
         issued_at_unix: now,
         expires_at_unix: now + state.cfg.lease_ttl_secs,
+        inner_optim_profile: state.cfg.inner_optim_profile.clone(),
     };
     let signed_ticket = state
         .signer
@@ -434,6 +510,7 @@ async fn handle_lease(
         &conn,
         &state,
         req.cached_step,
+        req.cumulative_diff_hops.unwrap_or(0),
         global_step as u64,
         &ckpt_key,
         ckpt_sha,
@@ -574,21 +651,23 @@ async fn handle_pending(
     headers: HeaderMap,
 ) -> Result<Json<Vec<PendingDeltaJob>>, (StatusCode, String)> {
     check_internal_auth(&state, &headers)?;
+    let now = unix_now_secs() as i64;
     let conn = state.db.lock().unwrap();
     let mut stmt = conn
         .prepare(
             "SELECT s.submission_id, s.signed_ticket_json, s.delta_object_key, s.delta_sha256,
                     s.delta_bytes, s.mean_train_loss,
-                    COALESCE(v.trust_score, 0.25), COALESCE(v.accepted_rounds, 0)
+                    COALESCE(v.trust_score, 0.25), COALESCE(v.accepted_rounds, 0),
+                    COALESCE(s.audit_required, 0), COALESCE(s.defer_count, 0)
              FROM submissions s
              LEFT JOIN volunteers v ON s.volunteer_id = v.volunteer_id
-             WHERE s.status = 'pending'
+             WHERE s.status = 'pending' AND COALESCE(s.next_retry_after_unix, 0) <= ?1
              ORDER BY s.created_at_unix ASC",
         )
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let rows = stmt
-        .query_map([], |r| {
+        .query_map(params![now], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -598,13 +677,15 @@ async fn handle_pending(
                 r.get::<_, f64>(5)? as f32,
                 r.get::<_, f64>(6)?,
                 r.get::<_, i64>(7)? as u64,
+                r.get::<_, i64>(8)? != 0,
+                r.get::<_, i64>(9)? as u32,
             ))
         })
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let mut out = Vec::new();
     for row in rows {
-        let (sub_id, ticket_json, key, sha, bytes, loss, trust, acc_rounds) =
+        let (sub_id, ticket_json, key, sha, bytes, loss, trust, acc_rounds, audit_req, def_cnt) =
             row.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let signed_ticket: SignedTicket = serde_json::from_str(&ticket_json)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -627,9 +708,56 @@ async fn handle_pending(
             volunteer_trust: trust,
             volunteer_accepted_rounds: acc_rounds,
             mean_train_loss: loss,
+            audit_required: audit_req,
+            defer_count: def_cnt,
         });
     }
     Ok(Json(out))
+}
+
+/// Persists monotonic `audit_required` selection and optional deferral backoff in SQLite (`idea_017`).
+async fn handle_defer(
+    State(state): State<Arc<CoordState>>,
+    headers: HeaderMap,
+    Json(req): Json<DeferSubmissionRequest>,
+) -> Result<Json<DeferSubmissionResponse>, (StatusCode, String)> {
+    check_internal_auth(&state, &headers)?;
+    let now = unix_now_secs() as i64;
+    let retry_at = if req.increment_defer {
+        now.saturating_add(req.retry_after_secs as i64)
+    } else {
+        0
+    };
+    let inc = if req.increment_defer { 1i64 } else { 0i64 };
+    let audit_flag = if req.audit_required { 1i64 } else { 0i64 };
+    let conn = state.db.lock().unwrap();
+    let updated = conn
+        .execute(
+            "UPDATE submissions
+             SET audit_required = CASE WHEN ?2 != 0 THEN 1 ELSE audit_required END,
+                 defer_count = defer_count + ?3,
+                 last_defer_reason = CASE WHEN ?3 != 0 THEN ?4 ELSE last_defer_reason END,
+                 next_retry_after_unix = CASE WHEN ?3 != 0 THEN ?5 ELSE next_retry_after_unix END
+             WHERE submission_id = ?1 AND status = 'pending'",
+            params![req.submission_id, audit_flag, inc, req.reason, retry_at],
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let (audit_required, defer_count): (bool, u32) = conn
+        .query_row(
+            "SELECT COALESCE(audit_required, 0), COALESCE(defer_count, 0) FROM submissions WHERE submission_id = ?1",
+            params![req.submission_id],
+            |r| Ok((r.get::<_, i64>(0)? != 0, r.get::<_, i64>(1)? as u32)),
+        )
+        .optional()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .unwrap_or((false, 0));
+
+    Ok(Json(DeferSubmissionResponse {
+        ok: updated > 0,
+        audit_required,
+        defer_count,
+    }))
 }
 
 async fn handle_commit(
@@ -643,23 +771,99 @@ async fn handle_commit(
         .transaction()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
+    let (cur_global_step, cur_total_tokens): (i64, i64) = tx
+        .query_row(
+            "SELECT global_step, total_tokens_trained FROM cluster_state WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    // Check which submissions are STILL pending BEFORE mutating anything (idempotent retries, `idea_017`!).
+    let mut pending_indices: Vec<usize> = Vec::new();
+    for (idx, v) in req.verdicts.iter().enumerate() {
+        let cur_status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM submissions WHERE submission_id = ?1",
+                params![v.submission_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if cur_status.as_deref() == Some("pending") {
+            pending_indices.push(idx);
+        }
+    }
+
+    // Idempotent exact-retry path (e.g. lost HTTP ACK after SQLite already committed this batch!):
+    // If ZERO verdicts remain pending AND global_step already matches (or no merge was requested),
+    // return `ok: true` with ZERO mutations to step, tokens, weights, or trust counters!
+    if pending_indices.is_empty() && !req.verdicts.is_empty() {
+        let step_consistent = match (&req.new_checkpoint_key, req.expected_prior_global_step) {
+            (Some(_), _) => (cur_global_step as u64) >= req.new_global_step,
+            (None, _) => true,
+        };
+        if step_consistent {
+            tx.commit()
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            return Ok(Json(CommitVerdictResponse {
+                ok: true,
+                global_step: cur_global_step as u64,
+                total_tokens_trained: cur_total_tokens as u64,
+            }));
+        }
+    }
+
+    // Enforce expected prior global_step BEFORE mutating any pending row or cluster_state!
+    if req.new_checkpoint_key.is_some() {
+        if let Some(expected_prev) = req.expected_prior_global_step {
+            if cur_global_step as u64 != expected_prev {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!(
+                        "commit global_step conflict: expected prior global_step={expected_prev}, actual={cur_global_step}"
+                    ),
+                ));
+            }
+        }
+    }
+
     let mut n_acc = 0i64;
     let mut n_rej = 0i64;
 
-    for v in &req.verdicts {
-        let status = if v.accepted { "accepted" } else { "rejected" };
+    for idx in pending_indices {
+        let v = &req.verdicts[idx];
+        let is_infra_expired = v.stage == VerificationLayer::InfraExpired && !v.accepted;
+        let status = if v.accepted {
+            "accepted"
+        } else if is_infra_expired {
+            "infra_expired"
+        } else {
+            "rejected"
+        };
+        let v_json = serde_json::to_string(v)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let changed = tx
+            .execute(
+                "UPDATE submissions SET status = ?2, verdict_json = ?3 WHERE submission_id = ?1 AND status = 'pending'",
+                params![v.submission_id, status, v_json],
+            )
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if changed == 0 {
+            continue;
+        }
+
+        // Neutral `infra_expired` leaves volunteer trust, accepted_rounds, rejected_rounds,
+        // and cluster accepted/rejected counters strictly untouched (`idea_017`)!
+        if is_infra_expired {
+            continue;
+        }
+
         if v.accepted {
             n_acc += 1;
         } else {
             n_rej += 1;
         }
-        let v_json = serde_json::to_string(v)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        tx.execute(
-            "UPDATE submissions SET status = ?2, verdict_json = ?3 WHERE submission_id = ?1",
-            params![v.submission_id, status, v_json],
-        )
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
         // Update volunteer trust score & counters
         let cur_trust: Option<f64> = tx
@@ -688,42 +892,46 @@ async fn handle_commit(
         }
     }
 
-    // Record optional incremental Checkpoint-Diff edge
-    if let (Some(from_step), Some(diff_key)) = (req.diff_from_step, &req.diff_key) {
-        tx.execute(
-            "INSERT OR REPLACE INTO checkpoint_diffs (from_step, to_step, object_key, sha256)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![from_step as i64, req.new_global_step as i64, diff_key, req.diff_sha256],
-        )
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    // Record optional incremental Checkpoint-Diff edge (only when new accepted verdicts transitioned!)
+    if n_acc > 0 {
+        if let (Some(from_step), Some(diff_key)) = (req.diff_from_step, &req.diff_key) {
+            tx.execute(
+                "INSERT OR REPLACE INTO checkpoint_diffs (from_step, to_step, object_key, sha256)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![from_step as i64, req.new_global_step as i64, diff_key, req.diff_sha256],
+            )
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        }
     }
 
-    // Advance cluster state
-    if let Some(ckpt_key) = &req.new_checkpoint_key {
-        tx.execute(
-            "UPDATE cluster_state
-             SET global_step = ?1,
-                 total_tokens_trained = total_tokens_trained + ?2,
-                 accepted_submissions = accepted_submissions + ?3,
-                 rejected_submissions = rejected_submissions + ?4,
-                 latest_checkpoint_key = ?5,
-                 latest_checkpoint_sha256 = ?6,
-                 latest_heldout_loss = COALESCE(?7, latest_heldout_loss),
-                 latest_heldout_ppl = COALESCE(?8, latest_heldout_ppl)
-             WHERE id = 1",
-            params![
-                req.new_global_step as i64,
-                req.total_tokens_added as i64,
-                n_acc,
-                n_rej,
-                ckpt_key,
-                req.new_checkpoint_sha256,
-                req.heldout_loss,
-                req.heldout_ppl,
-            ],
-        )
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    } else {
+    // Advance cluster state only for newly transitioned verdicts
+    if n_acc > 0 {
+        if let Some(ckpt_key) = &req.new_checkpoint_key {
+            tx.execute(
+                "UPDATE cluster_state
+                 SET global_step = ?1,
+                     total_tokens_trained = total_tokens_trained + ?2,
+                     accepted_submissions = accepted_submissions + ?3,
+                     rejected_submissions = rejected_submissions + ?4,
+                     latest_checkpoint_key = ?5,
+                     latest_checkpoint_sha256 = ?6,
+                     latest_heldout_loss = COALESCE(?7, latest_heldout_loss),
+                     latest_heldout_ppl = COALESCE(?8, latest_heldout_ppl)
+                 WHERE id = 1",
+                params![
+                    req.new_global_step as i64,
+                    req.total_tokens_added as i64,
+                    n_acc,
+                    n_rej,
+                    ckpt_key,
+                    req.new_checkpoint_sha256,
+                    req.heldout_loss,
+                    req.heldout_ppl,
+                ],
+            )
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        }
+    } else if n_rej > 0 {
         tx.execute(
             "UPDATE cluster_state
              SET accepted_submissions = accepted_submissions + ?1,
@@ -807,6 +1015,7 @@ pub fn build_router(state: Arc<CoordState>) -> Router {
         .route("/v2/heartbeat", post(handle_heartbeat))
         .route("/v2/submit", post(handle_submit))
         .route("/v2/internal/pending", get(handle_pending))
+        .route("/v2/internal/defer", post(handle_defer))
         .route("/v2/internal/commit", post(handle_commit))
         .route(
             "/v2/objects/{*key}",

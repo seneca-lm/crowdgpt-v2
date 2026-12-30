@@ -20,6 +20,10 @@ pub struct LeaseRequest {
     pub hardware: HardwareProfile,
     /// Latest global step cached locally by the volunteer (enables small Checkpoint-Diff downloads!).
     pub cached_step: Option<u64>,
+    /// Cumulative `CGPT2` INT4 diff hops already applied on top of the volunteer's last clean
+    /// full checkpoint refresh (enforces bounded multi-lease drift depth!).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cumulative_diff_hops: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,6 +97,13 @@ pub struct PendingDeltaJob {
     pub volunteer_trust: f64,
     pub volunteer_accepted_rounds: u64,
     pub mean_train_loss: f32,
+    /// Persisted monotonic flag (Astra `idea_017`): once selected for Layer-3 Spot-Audit, stays
+    /// `true` across polls, restarts, and volunteer trust changes until replay completes or expires.
+    #[serde(default)]
+    pub audit_required: bool,
+    /// Number of prior infrastructure deferrals recorded for this pending submission.
+    #[serde(default)]
+    pub defer_count: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +112,9 @@ pub enum VerificationLayer {
     Layer1CpuFilter,
     Layer2CanaryGate,
     Layer3SpotAudit,
+    /// Neutral infrastructure expiration (Astra `idea_017`): zero merge, zero token credit,
+    /// zero volunteer trust penalty or rejection increment.
+    InfraExpired,
     Accepted,
 }
 
@@ -122,8 +136,36 @@ pub struct DeltaVerdict {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeferSubmissionRequest {
+    pub submission_id: String,
+    /// Sticky monotonic flag: sets `audit_required = 1` in SQLite when true (never resets to 0).
+    pub audit_required: bool,
+    /// When true, increments `defer_count` and sets retry backoff (`next_retry_after_unix`).
+    /// When false, persists `audit_required = 1` before replay without counting as a deferral.
+    #[serde(default = "default_true")]
+    pub increment_defer: bool,
+    pub reason: String,
+    pub retry_after_secs: u64,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeferSubmissionResponse {
+    pub ok: bool,
+    pub audit_required: bool,
+    pub defer_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommitVerdictRequest {
     pub verdicts: Vec<DeltaVerdict>,
+    /// Expected prior `cluster_state.global_step` before this commit applies a new merge
+    /// (enforces idempotent, single-advance commits on uncertain acknowledgements, Astra `idea_017`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_prior_global_step: Option<u64>,
     pub new_global_step: u64,
     pub new_checkpoint_key: Option<String>,
     pub new_checkpoint_sha256: Option<String>,
@@ -152,10 +194,14 @@ pub struct ClusterStatusResponse {
     pub pending_submissions: usize,
     pub accepted_submissions: u64,
     pub rejected_submissions: u64,
+    #[serde(default)]
+    pub infra_expired_submissions: u64,
     pub latest_heldout_loss: Option<f64>,
     pub latest_heldout_ppl: Option<f64>,
     pub coord_public_key_hex: String,
     pub scheduler: WallClockSchedulerConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inner_optim_profile: Option<String>,
 }
 
 /// CrowdGPT `nutrition.json` provenance & transparency summary published alongside checkpoints.

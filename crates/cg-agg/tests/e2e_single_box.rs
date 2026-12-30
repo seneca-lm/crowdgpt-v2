@@ -114,6 +114,7 @@ async fn setup_single_box_cluster(
         lease_ttl_secs: 600,
         max_diff_hops: 6,
         internal_token: Some("test-internal-secret".into()),
+        inner_optim_profile: None,
     };
 
     let store = DataPlaneStore::Local(local_store);

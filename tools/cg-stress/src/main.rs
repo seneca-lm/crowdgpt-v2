@@ -213,6 +213,7 @@ async fn launch_cluster(
         lease_ttl_secs: 1800,
         max_diff_hops: 8,
         internal_token: Some("stress-secret".into()),
+        inner_optim_profile: None,
     };
 
     let store = DataPlaneStore::Local(local_store);

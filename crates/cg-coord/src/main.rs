@@ -2,7 +2,9 @@ use anyhow::{Result, bail};
 use cg_coord::{CoordConfig, CoordState, build_router};
 use cg_data::TokenShard;
 use cg_model_burn::{SaveDType, save_hf_checkpoint, weights::init_deterministic};
-use cg_proto::{ModelSpec, MoeMode, TicketSigner, WallClockSchedulerConfig};
+use cg_proto::{
+    ModelSpec, MoeMode, TicketSigner, WallClockSchedulerConfig, parse_cli_optim_profile,
+};
 use cg_storage::{DataPlaneStore, LocalObjectStore};
 use clap::Parser;
 use sha2::{Digest, Sha256};
@@ -40,6 +42,13 @@ struct Cli {
     /// Optional secret token protecting `/v2/internal/*` endpoints.
     #[arg(long)]
     internal_token: Option<String>,
+    /// Optional versioned inner optimizer profile signed into every issued `JobTicket`
+    /// (`adamw_v1`, `muon_ns5_fresh_v1`, `normuon_ns5_fresh_v1`, `normuon_8bit_ns5_fresh_v1`).
+    #[arg(long)]
+    optim_profile: Option<String>,
+    /// Maximum cumulative `CGPT2` INT4 diff hops before forcing a clean full checkpoint refresh.
+    #[arg(long, default_value_t = 8)]
+    max_diff_hops: usize,
     /// Bootstrap step-0 checkpoint + synthetic training shard into local store if absent.
     #[arg(long)]
     bootstrap_dev: bool,
@@ -48,10 +57,32 @@ struct Cli {
 fn preset_spec(name: &str) -> Result<ModelSpec> {
     match name.to_ascii_lowercase().as_str() {
         "v17" => Ok(ModelSpec::crowd_v1_7()),
+        "v18-gated" => Ok(ModelSpec::crowd_v1_8_gated()),
+        "v18-258" => Ok(ModelSpec::crowd_v1_8_258(false)),
+        "v18-gated-258" => Ok(ModelSpec::crowd_v1_8_258(true)),
+        "v18-win512" => Ok(ModelSpec::crowd_v1_8_win512(false)),
+        "v18-gated-win512" => Ok(ModelSpec::crowd_v1_8_win512(true)),
         "tiny" => Ok(ModelSpec::tiny_v1_7_oracle()),
+        "tiny-option-a" | "tiny-moe-option-a" => Ok(ModelSpec::tiny_v2_option_a_oracle()),
         "tiny-moe-delta" => Ok(ModelSpec::tiny_v2_moe_oracle(MoeMode::FrozenAnchorDelta)),
         "tiny-moe-sparse" => Ok(ModelSpec::tiny_v2_moe_oracle(MoeMode::TopKSparse)),
+        "moe-100m" | "moe100m" => Ok(ModelSpec::moe_100m_smoke()),
+        "moe-100m-option-a" => {
+            let mut spec = ModelSpec::moe_100m_smoke();
+            spec.name = "crowd-v2-moe-100m-option-a-smoke".into();
+            if let Some(m) = spec.moe.as_mut() {
+                m.anchor_freeze_policy = Some(cg_proto::AnchorFreezePolicy::FullAnchor);
+                m.router_mode = cg_proto::MoeRouterMode::CosineSigmoid;
+                m.init_mode = cg_proto::MoeInitMode::ZeroDown;
+                m.target_sections = cg_proto::MoeTargetSections::CoreAndExit;
+                m.per_loop_alpha = true;
+                m.use_load_bias = true;
+                m.max_gate_sum = Some(1.0);
+            }
+            Ok(spec)
+        }
         "2b" => Ok(ModelSpec::dense_2b_v2_candidate()),
+        "moe4b-option-a" => Ok(ModelSpec::moe_4b_a1b_option_a()),
         other => bail!("unknown preset '{other}'"),
     }
 }
@@ -98,6 +129,11 @@ async fn main() -> Result<()> {
         }
     }
 
+    let inner_optim_profile = match &cli.optim_profile {
+        Some(raw) => Some(parse_cli_optim_profile(raw)?.id.to_owned()),
+        None => None,
+    };
+
     let cfg = CoordConfig {
         db_path: cli.db,
         model_spec: spec.clone(),
@@ -116,8 +152,9 @@ async fn main() -> Result<()> {
         default_micro_batch: cli.micro_batch,
         default_seq_len: cli.seq_len,
         lease_ttl_secs: 1800,
-        max_diff_hops: 6,
+        max_diff_hops: cli.max_diff_hops.max(1),
         internal_token: cli.internal_token,
+        inner_optim_profile: inner_optim_profile.clone(),
     };
 
     let pub_hex = signer.public_key_hex();
@@ -134,6 +171,7 @@ async fn main() -> Result<()> {
             "model": spec.name,
             "model_spec_sha256": spec.spec_sha256(),
             "coord_public_key_hex": pub_hex,
+            "inner_optim_profile": inner_optim_profile,
         }))?
     );
 

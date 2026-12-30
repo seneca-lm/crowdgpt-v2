@@ -9,13 +9,13 @@ use cg_model_burn::{
     open_device,
 };
 use cg_proto::{
-    CommitVerdictRequest, CommitVerdictResponse, DeltaVerdict, ModelSpec, NutritionReport,
-    PendingDeltaJob, TicketVerifier, VerificationLayer, unix_now_secs,
+    CommitVerdictRequest, CommitVerdictResponse, DeferSubmissionRequest, DeltaVerdict, ModelSpec,
+    NutritionReport, PendingDeltaJob, TicketVerifier, VerificationLayer, unix_now_secs,
 };
 use cg_storage::{DataPlaneStore, http_get_bytes};
 use cg_verify::{
     OuterNesterovState, VerifyConfig, VerifySubmissionOutcome, should_spot_audit,
-    verify_submission_3layer_checked,
+    verify_submission_3layer_with_policy,
 };
 use std::collections::BTreeMap;
 
@@ -24,6 +24,7 @@ pub struct AggTickReport {
     pub processed: usize,
     pub accepted: usize,
     pub rejected: usize,
+    pub infra_expired: usize,
     pub deferred: usize,
     pub audit_selected: usize,
     pub audit_completed: usize,
@@ -51,9 +52,13 @@ pub struct AggRunner {
     pub total_tokens_trained: u64,
     pub total_accepted: u64,
     pub total_rejected: u64,
+    pub total_infra_expired: u64,
     pub total_deferred: u64,
     pub total_audits_selected: u64,
     pub total_audits_completed: u64,
+    /// Last `CommitVerdictRequest` built by `process_pending_once` (supports deterministic
+    /// idempotent retry recovery after an uncertain HTTP acknowledgement, Astra `idea_017`).
+    pub last_commit_request: Option<CommitVerdictRequest>,
 }
 
 impl AggRunner {
@@ -136,10 +141,62 @@ impl AggRunner {
             total_tokens_trained: 0,
             total_accepted: 0,
             total_rejected: 0,
+            total_infra_expired: 0,
             total_deferred: 0,
             total_audits_selected: 0,
             total_audits_completed: 0,
+            last_commit_request: None,
         })
+    }
+
+    /// Posts a `CommitVerdictRequest` to `cg-coord` (idempotent per submission + expected prior step).
+    pub async fn commit_verdict_request(
+        &self,
+        commit: &CommitVerdictRequest,
+    ) -> Result<CommitVerdictResponse> {
+        let mut req = self
+            .http
+            .post(format!("{}/v2/internal/commit", self.coord_url))
+            .json(commit);
+        if let Some(tok) = &self.internal_token {
+            req = req.header("x-cg-internal-token", tok);
+        }
+        let resp = req.send().await.context("POST /v2/internal/commit")?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("POST /v2/internal/commit failed: {status} ({body})");
+        }
+        Ok(resp.json().await?)
+    }
+
+    async fn post_defer_state(
+        &self,
+        submission_id: &str,
+        audit_required: bool,
+        increment_defer: bool,
+        reason: &str,
+        retry_after_secs: u64,
+    ) -> Result<()> {
+        let payload = DeferSubmissionRequest {
+            submission_id: submission_id.to_owned(),
+            audit_required,
+            increment_defer,
+            reason: reason.to_owned(),
+            retry_after_secs,
+        };
+        let mut req = self
+            .http
+            .post(format!("{}/v2/internal/defer", self.coord_url))
+            .json(&payload);
+        if let Some(tok) = &self.internal_token {
+            req = req.header("x-cg-internal-token", tok);
+        }
+        let resp = req.send().await.context("POST /v2/internal/defer")?;
+        if !resp.status().is_success() {
+            bail!("POST /v2/internal/defer failed: {}", resp.status());
+        }
+        Ok(())
     }
 
     /// Configures the verifier engine's inner optimizer family (`AdamW`, `Muon`, `NorMuon`) so
@@ -187,6 +244,7 @@ impl AggRunner {
                 processed: 0,
                 accepted: 0,
                 rejected: 0,
+                infra_expired: 0,
                 deferred: 0,
                 audit_selected: 0,
                 audit_completed: 0,
@@ -282,15 +340,26 @@ impl AggRunner {
                 }
             };
 
-            // Fetch training shard lazily ONLY if Layer-3 Spot-Audit triggers
-            let will_audit = should_spot_audit(
-                &job.submission_id,
-                job.volunteer_trust,
-                job.volunteer_accepted_rounds,
-                self.verify_cfg.force_spot_audit,
-            );
-            if will_audit {
-                audit_selected += 1;
+            // Fetch training shard lazily ONLY if Layer-3 Spot-Audit is required (persisted OR newly selected).
+            // Once selected, immediately persist `audit_required = 1` in SQLite (`idea_017`) so later
+            // trust updates on other rounds or runner restarts can NEVER drop the mandatory replay!
+            let will_audit = job.audit_required
+                || should_spot_audit(
+                    &job.submission_id,
+                    job.volunteer_trust,
+                    job.volunteer_accepted_rounds,
+                    self.verify_cfg.force_spot_audit,
+                );
+            if will_audit && !job.audit_required {
+                let _ = self
+                    .post_defer_state(
+                        &job.submission_id,
+                        true,
+                        false,
+                        "layer3 spot-audit selected",
+                        0,
+                    )
+                    .await;
             }
             if will_audit && !shard_cache.contains_key(&job.signed_ticket.ticket.shard_key) {
                 if let Ok(sbytes) = http_get_bytes(&self.http, &job.shard_download_url).await {
@@ -301,7 +370,7 @@ impl AggRunner {
             }
             let audit_shard = shard_cache.get(&job.signed_ticket.ticket.shard_key);
 
-            match verify_submission_3layer_checked(
+            match verify_submission_3layer_with_policy(
                 &mut self.engine,
                 &job.submission_id,
                 &job.signed_ticket,
@@ -314,11 +383,22 @@ impl AggRunner {
                 audit_shard,
                 job.volunteer_trust,
                 job.volunteer_accepted_rounds,
+                will_audit,
+                job.defer_count,
                 &self.verify_cfg,
             ) {
                 VerifySubmissionOutcome::Verdict(verdict) => {
-                    if will_audit && verdict.spot_audit_cosine.is_some() {
-                        audit_completed += 1;
+                    // Count `audit_selected` ONLY when the job actually reached Layer 3 (`idea_017`!)
+                    if will_audit
+                        && matches!(
+                            verdict.stage,
+                            VerificationLayer::Layer3SpotAudit | VerificationLayer::Accepted
+                        )
+                    {
+                        audit_selected += 1;
+                        if verdict.spot_audit_cosine.is_some() {
+                            audit_completed += 1;
+                        }
                     }
                     if verdict.accepted {
                         accepted_payloads.push((
@@ -333,20 +413,44 @@ impl AggRunner {
                 VerifySubmissionOutcome::Deferred {
                     submission_id,
                     reason,
+                    audit_required,
                     ..
                 } => {
-                    // Astra idea_016: leave pending on cg-coord; zero merge, zero token credit,
-                    // zero rejection count or trust penalty.
+                    if audit_required {
+                        audit_selected += 1;
+                    }
+                    let shift = job.defer_count.min(4);
+                    let backoff_secs = self
+                        .verify_cfg
+                        .defer_backoff_secs
+                        .saturating_mul(1u64 << shift)
+                        .min(300);
+                    let _ = self
+                        .post_defer_state(
+                            &submission_id,
+                            audit_required,
+                            true,
+                            &reason,
+                            backoff_secs,
+                        )
+                        .await;
+                    // Astra idea_016/017: leave pending on cg-coord with sticky audit_required;
+                    // zero merge, zero token credit, zero rejection count or trust penalty.
                     deferred_reasons.push((submission_id, reason));
                 }
             }
         }
 
         let n_acc = accepted_payloads.len();
-        let n_rej = verdicts.len() - n_acc;
+        let n_exp = verdicts
+            .iter()
+            .filter(|v| !v.accepted && v.stage == VerificationLayer::InfraExpired)
+            .count();
+        let n_rej = verdicts.len().saturating_sub(n_acc + n_exp);
         let n_def = deferred_reasons.len();
         self.total_accepted += n_acc as u64;
         self.total_rejected += n_rej as u64;
+        self.total_infra_expired += n_exp as u64;
         self.total_deferred += n_def as u64;
         self.total_audits_selected += audit_selected as u64;
         self.total_audits_completed += audit_completed as u64;
@@ -356,6 +460,7 @@ impl AggRunner {
                 processed: 0,
                 accepted: 0,
                 rejected: 0,
+                infra_expired: 0,
                 deferred: n_def,
                 audit_selected,
                 audit_completed,
@@ -366,6 +471,8 @@ impl AggRunner {
                 heldout_ppl: None,
             });
         }
+
+        let prev_step_before_merge = self.outer.global_step;
 
         let mut new_ckpt_key = None;
         let mut new_ckpt_sha = None;
@@ -437,6 +544,7 @@ impl AggRunner {
 
         let commit = CommitVerdictRequest {
             verdicts: verdicts.clone(),
+            expected_prior_global_step: Some(prev_step_before_merge),
             new_global_step: self.outer.global_step,
             new_checkpoint_key: new_ckpt_key,
             new_checkpoint_sha256: new_ckpt_sha,
@@ -447,23 +555,14 @@ impl AggRunner {
             heldout_ppl,
             total_tokens_added: tokens_added,
         };
-        let mut req = self
-            .http
-            .post(format!("{}/v2/internal/commit", self.coord_url))
-            .json(&commit);
-        if let Some(tok) = &self.internal_token {
-            req = req.header("x-cg-internal-token", tok);
-        }
-        let resp = req.send().await.context("POST /v2/internal/commit")?;
-        if !resp.status().is_success() {
-            bail!("POST /v2/internal/commit failed: {}", resp.status());
-        }
-        let _commit_ack: CommitVerdictResponse = resp.json().await?;
+        self.last_commit_request = Some(commit.clone());
+        let _commit_ack = self.commit_verdict_request(&commit).await?;
 
         Ok(AggTickReport {
             processed: verdicts.len(),
             accepted: n_acc,
             rejected: n_rej,
+            infra_expired: n_exp,
             deferred: n_def,
             audit_selected,
             audit_completed,

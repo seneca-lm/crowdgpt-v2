@@ -3,7 +3,10 @@ use cg_agg::AggRunner;
 use cg_data::TokenShard;
 use cg_engine::{BackendChoice, PrecisionMode};
 use cg_model_burn::SaveDType;
-use cg_proto::{ClusterStatusResponse, ModelSpec, MoeMode, TicketVerifier};
+use cg_proto::{
+    ClusterStatusResponse, ModelSpec, MoeMode, TicketVerifier, parse_cli_optim_profile,
+    resolve_ticket_optim_profile,
+};
 use cg_storage::{DataPlaneStore, LocalObjectStore};
 use cg_verify::VerifyConfig;
 use clap::Parser;
@@ -42,6 +45,10 @@ struct Cli {
     /// Inner optimizer family used by volunteers for Layer-3 Spot-Audit parity (`adamw|muon|normuon`).
     #[arg(long, default_value = "adamw")]
     optim: String,
+    /// Optional versioned inner optimizer profile (`auto` adopts coordinator's signed profile;
+    /// explicit ID enforces exact match against coordinator status at startup, fail-closed).
+    #[arg(long)]
+    optim_profile: Option<String>,
 }
 
 fn preset_spec(name: &str) -> Result<ModelSpec> {
@@ -53,10 +60,10 @@ fn preset_spec(name: &str) -> Result<ModelSpec> {
         "v18-win512" => Ok(ModelSpec::crowd_v1_8_win512(false)),
         "v18-gated-win512" => Ok(ModelSpec::crowd_v1_8_win512(true)),
         "tiny" => Ok(ModelSpec::tiny_v1_7_oracle()),
-        "tiny-option-a" => Ok(ModelSpec::tiny_v2_option_a_oracle()),
+        "tiny-option-a" | "tiny-moe-option-a" => Ok(ModelSpec::tiny_v2_option_a_oracle()),
         "tiny-moe-delta" => Ok(ModelSpec::tiny_v2_moe_oracle(MoeMode::FrozenAnchorDelta)),
         "tiny-moe-sparse" => Ok(ModelSpec::tiny_v2_moe_oracle(MoeMode::TopKSparse)),
-        "moe-100m" => Ok(ModelSpec::moe_100m_smoke()),
+        "moe-100m" | "moe100m" => Ok(ModelSpec::moe_100m_smoke()),
         "moe-100m-option-a" => {
             let mut spec = ModelSpec::moe_100m_smoke();
             spec.name = "crowd-v2-moe-100m-option-a-smoke".into();
@@ -129,25 +136,51 @@ async fn main() -> Result<()> {
         2,
     )
     .await?;
-    let opt_mode = match cli.optim.to_ascii_lowercase().as_str() {
-        "adamw" => cg_engine::HostOptimMode::AdamW,
-        "muon" => cg_engine::HostOptimMode::Muon,
-        "normuon" => cg_engine::HostOptimMode::NorMuon,
-        other => bail!("unknown --optim '{other}'; expected adamw, muon, or normuon"),
+    let coord_profile = resolve_ticket_optim_profile(status.inner_optim_profile.as_deref())?;
+    let chosen_profile = match cli.optim_profile.as_deref().map(str::trim) {
+        Some(raw) if raw.eq_ignore_ascii_case("auto") => coord_profile,
+        Some(raw) => {
+            let p = parse_cli_optim_profile(raw)?;
+            if p.id != coord_profile.id {
+                bail!(
+                    "crowdgpt-agg --optim-profile '{}' mismatches coordinator inner_optim_profile '{}'",
+                    p.id,
+                    coord_profile.id
+                );
+            }
+            p
+        }
+        None => {
+            let p = parse_cli_optim_profile(&cli.optim)?;
+            if p.id != coord_profile.id {
+                bail!(
+                    "crowdgpt-agg --optim '{}' (profile '{}') mismatches coordinator inner_optim_profile '{}' (pass --optim-profile auto or matching --optim)",
+                    cli.optim,
+                    p.id,
+                    coord_profile.id
+                );
+            }
+            p
+        }
     };
-    if opt_mode != cg_engine::HostOptimMode::AdamW {
-        runner.set_optimizer_mode(opt_mode, None, None);
+    if chosen_profile.id != cg_proto::PROFILE_ADAMW_V1.id {
+        runner.engine.apply_inner_optim_profile(&chosen_profile)?;
     }
 
     loop {
         let tick = runner.process_pending_once().await?;
-        if tick.processed > 0 || cli.once {
+        if tick.processed > 0 || tick.deferred > 0 || cli.once {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "processed": tick.processed,
                     "accepted": tick.accepted,
                     "rejected": tick.rejected,
+                    "infra_expired": tick.infra_expired,
+                    "deferred": tick.deferred,
+                    "audit_selected": tick.audit_selected,
+                    "audit_completed": tick.audit_completed,
+                    "deferred_reasons": tick.deferred_reasons,
                     "global_step": tick.new_global_step,
                     "heldout_loss": tick.heldout_loss,
                     "heldout_ppl": tick.heldout_ppl,

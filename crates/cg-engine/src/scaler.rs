@@ -47,6 +47,12 @@ pub struct GradScaler {
     growth_tracker: u64,
     pub skipped_steps: u64,
     pub applied_steps: u64,
+    /// Optional deterministic one-shot overflow trigger (1-based optimizer step call index),
+    /// used strictly by verification tests to prove exact single-skip rewind parity (`idea_017`).
+    #[serde(skip)]
+    test_force_overflow_at_call: Option<u64>,
+    #[serde(skip)]
+    test_call_counter: u64,
 }
 
 impl GradScaler {
@@ -62,7 +68,31 @@ impl GradScaler {
             growth_tracker: 0,
             skipped_steps: 0,
             applied_steps: 0,
+            test_force_overflow_at_call: None,
+            test_call_counter: 0,
         }
+    }
+
+    /// Arms a deterministic single transient overflow on the given 1-based `optimizer_step` call
+    /// (for rewind & parity acceptance tests; never armed in production).
+    #[doc(hidden)]
+    pub fn arm_test_overflow_once_at_call(&mut self, call_1based: u64) {
+        self.test_force_overflow_at_call = Some(call_1based);
+        self.test_call_counter = 0;
+    }
+
+    /// Advances the internal call counter and returns `true` iff a one-shot test overflow is armed
+    /// for this exact call (clears itself immediately after firing once).
+    #[doc(hidden)]
+    pub fn take_forced_test_overflow(&mut self) -> bool {
+        if let Some(target) = self.test_force_overflow_at_call {
+            self.test_call_counter += 1;
+            if self.test_call_counter == target {
+                self.test_force_overflow_at_call = None;
+                return true;
+            }
+        }
+        false
     }
 
     pub fn for_precision(precision: PrecisionMode) -> Self {
