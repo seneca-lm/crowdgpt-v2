@@ -810,8 +810,42 @@ fn test_v18_gqa_output_gate_step0_identity_and_fp64_gradcheck() {
         ("entry_blocks.0.o_proj.weight", argmax_abs(&g_map["entry_blocks.0.o_proj.weight"])),
         ("core_blocks.3.o_gate_proj.weight", argmax_abs(&g_map["core_blocks.3.o_gate_proj.weight"])),
         ("exit_blocks.0.o_gate_proj.weight", argmax_abs(&g_map["exit_blocks.0.o_gate_proj.weight"])),
+        ("exit_blocks.1.o_gate_proj.weight", argmax_abs(&g_map["exit_blocks.1.o_gate_proj.weight"])),
     ];
-    assert_fd_gradcheck(&gate_spec, gate_core, base_engram, &tokens, batch, seq_len, &probes, 2e-3, 1.5e-3, 2.5e-2);
+    assert_fd_gradcheck(&gate_spec, gate_core.clone(), base_engram.clone(), &tokens, batch, seq_len, &probes, 2e-3, 1.5e-3, 2.5e-2);
+
+    // 3. Astra `idea_007` Live-Suffix Autodiff Falsifier (`set_ckpt_stages(14)` puts exit_blocks.1 in autodiff suffix!):
+    //    Verify BOTH Wg=0 nonzero gradient AND active-gate gradient & loss parity vs full fused checkpoint path!
+    let exit1_key = "exit_blocks.1.o_gate_proj.weight";
+    let mut eng_suf_active = build_cpu_engine(&gate_spec, gate_core.clone(), base_engram.clone(), batch, seq_len);
+    eng_suf_active.set_ckpt_stages(14);
+    let loss_full = eng_g.eval_loss_only(&tokens, batch, seq_len).unwrap();
+    let rep_suf = eng_suf_active.forward_backward_microbatch(&tokens, batch, seq_len).unwrap();
+    assert!(
+        (rep_suf.loss - loss_full).abs() < 1e-5,
+        "Live-suffix gated loss diverged from full fused path: suf={} full={}",
+        rep_suf.loss,
+        loss_full
+    );
+    let g_suf = eng_suf_active.download_gpu_grads_f32();
+    let max_gate_gdiff = g_map[exit1_key]
+        .iter()
+        .zip(g_suf[exit1_key].iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_gate_gdiff < 1e-5,
+        "Live-suffix exit_blocks.1 o_gate_proj grad diverged from full fused path: max_diff={max_gate_gdiff:.3e}"
+    );
+    // Also verify nonzero gate grad at Wg == 0 inside live suffix!
+    let mut zero_gate_core = gate_core;
+    zero_gate_core.get_mut(exit1_key).unwrap().fill(0.0);
+    let mut eng_suf_z0 = build_cpu_engine(&gate_spec, zero_gate_core, base_engram, batch, seq_len);
+    eng_suf_z0.set_ckpt_stages(14);
+    eng_suf_z0.forward_backward_microbatch(&tokens, batch, seq_len).unwrap();
+    let g_z0 = eng_suf_z0.download_gpu_grads_f32();
+    let max_z0 = g_z0[exit1_key].iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
+    assert!(max_z0 > 1e-5, "Live-suffix exit_blocks.1 o_gate_proj had zero grad at Wg=0: {max_z0:.3e}");
 }
 
 #[test]

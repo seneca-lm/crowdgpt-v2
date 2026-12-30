@@ -3144,10 +3144,16 @@ impl BurnComputeEngine {
                         true,
                     );
 
-                    let a_flat = a
+                    let mut a_heads = a
                         .reshape([b, nh, t, hd])
-                        .swap_dims(1, 2)
-                        .reshape([b, t, nh * hd]);
+                        .swap_dims(1, 2);
+                    if spec.gqa_output_gate {
+                        // Exact match to zero-AD fused GQA path (`2 * sigmoid(z1 @ Wg^T)` per head, Astra idea_007!).
+                        let gate_logits = proj_mixed(z1, p("o_gate_proj.weight"), None, compute_dtype);
+                        let gate = sigmoid(gate_logits).mul_scalar(2.0).reshape([b, t, nh, 1]);
+                        a_heads = a_heads.mul(gate);
+                    }
+                    let a_flat = a_heads.reshape([b, t, nh * hd]);
                     proj_mixed(a_flat, p("o_proj.weight"), None, compute_dtype)
                 };
 

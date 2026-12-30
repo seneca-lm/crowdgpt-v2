@@ -178,6 +178,7 @@ fn preset_spec(name: &str) -> Result<ModelSpec> {
         "v18-gated" => {
             let mut s = ModelSpec::crowd_v1_7();
             s.gqa_output_gate = true;
+            s.name = "crowd-v1.8-gated".into();
             Ok(s)
         }
         "tiny" | "oracle" => Ok(ModelSpec::tiny_v1_7_oracle()),
