@@ -372,7 +372,7 @@ impl VolunteerWorker {
             }
             let t_step = Instant::now();
             let step_start_offset = offset;
-            let mut step_loss_sum = 0.0_f64;
+            let mut step_loss_sum;
             let mut retries = 0usize;
             const MAX_OVERFLOW_RETRIES: usize = 4;
             loop {

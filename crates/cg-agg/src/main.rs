@@ -39,14 +39,38 @@ struct Cli {
     once: bool,
     #[arg(long)]
     force_spot_audit: bool,
+    /// Inner optimizer family used by volunteers for Layer-3 Spot-Audit parity (`adamw|muon|normuon`).
+    #[arg(long, default_value = "adamw")]
+    optim: String,
 }
 
 fn preset_spec(name: &str) -> Result<ModelSpec> {
     match name.to_ascii_lowercase().as_str() {
         "v17" => Ok(ModelSpec::crowd_v1_7()),
+        "v18-gated" => Ok(ModelSpec::crowd_v1_8_gated()),
+        "v18-258" => Ok(ModelSpec::crowd_v1_8_core_258()),
+        "v18-gated-258" => Ok(ModelSpec::crowd_v1_8_gated_core_258()),
+        "v18-win512" => Ok(ModelSpec::crowd_v1_8_window_512_global()),
+        "v18-gated-win512" => Ok(ModelSpec::crowd_v1_8_gated_window_512_global()),
         "tiny" => Ok(ModelSpec::tiny_v1_7_oracle()),
+        "tiny-option-a" => Ok(ModelSpec::tiny_v2_option_a_oracle()),
         "tiny-moe-delta" => Ok(ModelSpec::tiny_v2_moe_oracle(MoeMode::FrozenAnchorDelta)),
         "tiny-moe-sparse" => Ok(ModelSpec::tiny_v2_moe_oracle(MoeMode::TopKSparse)),
+        "moe-100m" => Ok(ModelSpec::moe_100m_smoke()),
+        "moe-100m-option-a" => {
+            let mut spec = ModelSpec::moe_100m_smoke();
+            spec.name = "crowd-v2-moe-100m-option-a-smoke".into();
+            if let Some(m) = spec.moe.as_mut() {
+                m.anchor_freeze_policy = Some(cg_proto::AnchorFreezePolicy::FullAnchor);
+                m.router_mode = cg_proto::MoeRouterMode::CosineSigmoid;
+                m.init_mode = cg_proto::MoeInitMode::ZeroDown;
+                m.target_sections = cg_proto::MoeTargetSections::CoreAndExit;
+                m.per_loop_alpha = true;
+                m.use_load_bias = true;
+                m.max_gate_sum = Some(1.0);
+            }
+            Ok(spec)
+        }
         "2b" => Ok(ModelSpec::dense_2b_v2_candidate()),
         other => bail!("unknown preset '{other}'"),
     }
@@ -105,6 +129,15 @@ async fn main() -> Result<()> {
         2,
     )
     .await?;
+    let opt_mode = match cli.optim.to_ascii_lowercase().as_str() {
+        "adamw" => cg_engine::HostOptimMode::AdamW,
+        "muon" => cg_engine::HostOptimMode::Muon,
+        "normuon" => cg_engine::HostOptimMode::NorMuon,
+        other => bail!("unknown --optim '{other}'; expected adamw, muon, or normuon"),
+    };
+    if opt_mode != cg_engine::HostOptimMode::AdamW {
+        runner.set_optimizer_mode(opt_mode, None, None);
+    }
 
     loop {
         let tick = runner.process_pending_once().await?;

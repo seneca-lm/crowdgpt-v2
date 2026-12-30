@@ -129,6 +129,18 @@ impl AggRunner {
         })
     }
 
+    /// Configures the verifier engine's inner optimizer family (`AdamW`, `Muon`, `NorMuon`) so
+    /// Layer-3 deterministic Spot-Audit replay matches volunteers running local Muon/NorMuon.
+    pub fn set_optimizer_mode(
+        &mut self,
+        mode: cg_engine::HostOptimMode,
+        muon_lr: Option<f32>,
+        muon_weight_decay: Option<f32>,
+    ) {
+        self.engine
+            .set_optimizer_mode(mode, muon_lr, muon_weight_decay);
+    }
+
     pub fn evaluate_heldout(&mut self) -> Result<(f64, f64)> {
         self.engine.reload_weights(&self.outer.master)?;
         let mut sum = 0.0_f64;

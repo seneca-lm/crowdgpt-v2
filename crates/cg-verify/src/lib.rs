@@ -969,4 +969,100 @@ mod tests {
         state.apply_outer_nesterov(&[(&d4, 0, 1.0)], &cfg).unwrap();
         assert_ne!(*state.master[&k_e], w_e1, "Reactivated expert E failed to update!");
     }
+
+    #[test]
+    fn layer3_spot_audit_muon_normuon_parity_and_mismatch_falsifier() {
+        // Real R9700 bug falsifier: if a volunteer trains with local Muon/NorMuon while the
+        // verifier runs default AdamW, Layer-3 Spot-Audit rejects honest work (cos ~0.51 < 0.95).
+        // When both worker and verifier share the same inner optimizer family, cos >= 0.9999!
+        use cg_engine::{BackendChoice, HostOptimMode, PrecisionMode, VramBudgetPlanner};
+        use cg_model_burn::open_device;
+        use cg_proto::JobTicket;
+
+        let spec = ModelSpec::tiny_v2_option_a_oracle();
+        let (dev_w, caps_w) = open_device(BackendChoice::Cpu, PrecisionMode::F32, None).unwrap();
+        let budget_w = VramBudgetPlanner::plan(&spec, 4 * 1024 * 1024 * 1024, caps_w.active_precision, 2, 16);
+        let mut worker = BurnComputeEngine::new(spec.clone(), dev_w, caps_w, budget_w, 42).unwrap();
+        let base_weights = worker.export_master_weights();
+
+        let (dev_v, caps_v) = open_device(BackendChoice::Cpu, PrecisionMode::F32, None).unwrap();
+        let budget_v = VramBudgetPlanner::plan(&spec, 4 * 1024 * 1024 * 1024, caps_v.active_precision, 2, 16);
+        let mut verifier = BurnComputeEngine::new(spec.clone(), dev_v, caps_v, budget_v, 99).unwrap();
+
+        let shard = TokenShard::synthetic_structured(spec.vocab_size as u32, 1024, 137, "spot-muon").unwrap();
+        let ticket = JobTicket {
+            ticket_id: "t-muon-audit".into(),
+            volunteer_id: "vol-muon".into(),
+            base_step: 0,
+            model_spec_sha256: spec.spec_sha256(),
+            shard_key: "shards/t.cgs1".into(),
+            shard_offset_tokens: 0,
+            local_steps: 2,
+            micro_batch: 2,
+            seq_len: 16,
+            tokens_per_step: 64,
+            issued_at_unix: 1,
+            expires_at_unix: 999999,
+        };
+        let cfg = VerifyConfig::default();
+
+        for mode in [HostOptimMode::Muon, HostOptimMode::NorMuon] {
+            worker.set_optimizer_mode(mode, None, None);
+            worker.reload_weights(&base_weights).unwrap();
+            let mut offset = ticket.shard_offset_tokens;
+            for _ in 0..ticket.local_steps {
+                worker.zero_grads();
+                for _ in 0..2 {
+                    let batch = shard.sample_microbatch(offset, 2, 16);
+                    offset += 32;
+                    worker.forward_backward_microbatch(&batch, 2, 16).unwrap();
+                }
+                worker.optimizer_step(0.5).unwrap();
+            }
+            let end_w = worker.export_master_weights();
+            let delta = compute_pseudo_gradient(&base_weights, &end_w).unwrap();
+
+            // Mismatched verifier (AdamW) MUST reject with low cosine!
+            verifier.set_optimizer_mode(HostOptimMode::AdamW, None, None);
+            let bad = layer3_spot_audit(
+                &mut verifier,
+                "sub-mismatch",
+                &ticket,
+                &delta,
+                &base_weights,
+                &shard,
+                1.0,
+                None,
+                None,
+                None,
+                0,
+                &cfg,
+            )
+            .expect_err("AdamW verifier must not match Muon/NorMuon delta");
+            assert!(
+                bad.spot_audit_cosine.unwrap_or(1.0) < 0.95,
+                "expected low cosine on AdamW vs {mode:?}, got {:?}",
+                bad.spot_audit_cosine
+            );
+
+            // Matched verifier (same Muon/NorMuon mode) MUST pass with cos >= 0.9999!
+            verifier.set_optimizer_mode(mode, None, None);
+            let cos = layer3_spot_audit(
+                &mut verifier,
+                "sub-match",
+                &ticket,
+                &delta,
+                &base_weights,
+                &shard,
+                1.0,
+                None,
+                None,
+                None,
+                0,
+                &cfg,
+            )
+            .expect("matched Muon/NorMuon verifier must pass Layer-3 Spot-Audit");
+            assert!(cos >= 0.9999, "expected cos >= 0.9999 for {mode:?}, got {cos}");
+        }
+    }
 }

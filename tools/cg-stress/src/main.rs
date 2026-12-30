@@ -885,9 +885,18 @@ async fn main() -> Result<()> {
             };
             if opt_mode != cg_engine::HostOptimMode::AdamW {
                 worker.engine.set_optimizer_mode(opt_mode, None, None);
+                // Critical production invariant: verifier Layer-3 Spot-Audit MUST replay with the
+                // same inner optimizer family as volunteers, otherwise honest Muon/NorMuon deltas
+                // have cosine ~0.51 against AdamW replay and get false-positive banned!
+                cluster.agg.set_optimizer_mode(opt_mode, None, None);
+            }
+            if option_a {
+                // Force Layer-3 deterministic Spot-Audit on every Option-A round to prove parity.
+                cluster.agg.verify_cfg.force_spot_audit = true;
             }
             worker.sparse_keep_ratio = sparse_keep_ratio;
             let resolved_optim_mode = worker.engine.optimizer_mode_label().to_owned();
+            let agg_optim_mode = cluster.agg.engine.optimizer_mode_label().to_owned();
             let ns_calls_before = worker.engine.optimizer_ns_calls();
 
             let n_rounds = if option_a { 2usize } else { 1usize };
@@ -957,6 +966,9 @@ async fn main() -> Result<()> {
                 .map(|(_, v)| v.len() * 2)
                 .sum();
             let v = &tick.verdicts[0];
+            if option_a && v.spot_audit_cosine.is_none() {
+                bail!("Expected forced Layer-3 Spot-Audit cosine on Option-A round, got None");
+            }
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
@@ -964,6 +976,7 @@ async fn main() -> Result<()> {
                     "preset": spec.name,
                     "option_a": option_a,
                     "optim_mode": resolved_optim_mode,
+                    "agg_optim_mode": agg_optim_mode,
                     "ns_calls_delta": ns_calls_delta,
                     "rounds": n_rounds,
                     "device": format!("{device:?}"),

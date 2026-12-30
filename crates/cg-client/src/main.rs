@@ -118,6 +118,9 @@ enum Command {
         /// Disable automatic Gaming/Activity pause detection.
         #[arg(long)]
         no_gaming_pause: bool,
+        /// Inner optimizer family (`adamw|muon|normuon`); must match `crowdgpt-agg --optim` for Layer-3 Spot-Audit parity.
+        #[arg(long, default_value = "adamw")]
+        optim: String,
         /// Extra process names that should trigger auto-pause (may be repeated).
         #[arg(long = "pause-on-proc")]
         pause_on_proc: Vec<String>,
@@ -397,6 +400,7 @@ async fn async_main() -> Result<()> {
             web_listen,
             no_web,
             no_gaming_pause,
+            optim,
             pause_on_proc,
         } => {
             let device = resolve_device_choice(device, device_index);
@@ -417,6 +421,15 @@ async fn async_main() -> Result<()> {
                 calibrated_tok_s,
                 false,
             )?;
+            let opt_mode = match optim.to_ascii_lowercase().as_str() {
+                "adamw" => cg_engine::HostOptimMode::AdamW,
+                "muon" => cg_engine::HostOptimMode::Muon,
+                "normuon" => cg_engine::HostOptimMode::NorMuon,
+                other => bail!("unknown --optim '{other}'; expected adamw, muon, or normuon"),
+            };
+            if opt_mode != cg_engine::HostOptimMode::AdamW {
+                worker.engine.set_optimizer_mode(opt_mode, None, None);
+            }
             worker.sparse_keep_ratio = sparse_keep_ratio;
 
             let pause_cfg = ActivityPauseConfig {
