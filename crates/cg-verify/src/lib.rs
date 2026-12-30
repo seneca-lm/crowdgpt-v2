@@ -975,19 +975,32 @@ mod tests {
         // Real R9700 bug falsifier: if a volunteer trains with local Muon/NorMuon while the
         // verifier runs default AdamW, Layer-3 Spot-Audit rejects honest work (cos ~0.51 < 0.95).
         // When both worker and verifier share the same inner optimizer family, cos >= 0.9999!
-        use cg_engine::{BackendChoice, HostOptimMode, PrecisionMode, VramBudgetPlanner};
-        use cg_model_burn::open_device;
+        use cg_engine::{BackendChoice, HostOptimMode, PrecisionMode};
         use cg_proto::JobTicket;
 
         let spec = ModelSpec::tiny_v2_option_a_oracle();
-        let (dev_w, caps_w) = open_device(BackendChoice::Cpu, PrecisionMode::F32, None).unwrap();
-        let budget_w = VramBudgetPlanner::plan(&spec, 4 * 1024 * 1024 * 1024, caps_w.active_precision, 2, 16);
-        let mut worker = BurnComputeEngine::new(spec.clone(), dev_w, caps_w, budget_w, 42).unwrap();
+        let mut worker = BurnComputeEngine::new(
+            spec.clone(),
+            BackendChoice::Cpu,
+            PrecisionMode::F32,
+            4 * 1024 * 1024 * 1024,
+            2,
+            16,
+            42,
+        )
+        .unwrap();
         let base_weights = worker.export_master_weights();
 
-        let (dev_v, caps_v) = open_device(BackendChoice::Cpu, PrecisionMode::F32, None).unwrap();
-        let budget_v = VramBudgetPlanner::plan(&spec, 4 * 1024 * 1024 * 1024, caps_v.active_precision, 2, 16);
-        let mut verifier = BurnComputeEngine::new(spec.clone(), dev_v, caps_v, budget_v, 99).unwrap();
+        let mut verifier = BurnComputeEngine::new(
+            spec.clone(),
+            BackendChoice::Cpu,
+            PrecisionMode::F32,
+            4 * 1024 * 1024 * 1024,
+            2,
+            16,
+            99,
+        )
+        .unwrap();
 
         let shard = TokenShard::synthetic_structured(spec.vocab_size as u32, 1024, 137, "spot-muon").unwrap();
         let ticket = JobTicket {
@@ -1001,6 +1014,8 @@ mod tests {
             micro_batch: 2,
             seq_len: 16,
             tokens_per_step: 64,
+            seed: 42,
+            upload_key: "deltas/t-muon-audit.cgpt2".into(),
             issued_at_unix: 1,
             expires_at_unix: 999999,
         };
