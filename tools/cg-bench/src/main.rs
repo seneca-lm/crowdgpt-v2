@@ -934,7 +934,7 @@ fn main() -> Result<()> {
                     let rv0: Vec<f32> = (0..r).map(|i| ((i % 7) as f32) * 1e-5).collect();
                     let rms_scale = 0.2_f32 * (r.max(c) as f32).sqrt();
 
-                    // Exact FP64 reference
+                    // Exact FP64 reference matching `normuon_row_stats_kernel` & `[3/4]`
                     let mut rv_ref = vec![0.0_f64; r];
                     let mut row_scale = vec![0.0_f64; r];
                     let mut before_sq = 0.0_f64;
@@ -942,7 +942,7 @@ fn main() -> Result<()> {
                     for ri in 0..r {
                         let mut sq = 0.0_f64;
                         for ci in 0..c {
-                            let x = f64::from(orth[ri * c + ci]);
+                            let x = f64::from(orth[ri * c + ci]) * f64::from(rms_scale);
                             sq += x * x;
                         }
                         before_sq += sq;
@@ -954,11 +954,8 @@ fn main() -> Result<()> {
                         row_scale[ri] = rs;
                         after_sq += sq * rs * rs;
                     }
-                    let ratio = if after_sq > 0.0 {
-                        (before_sq / after_sq).sqrt()
-                    } else {
-                        1.0
-                    };
+                    let ratio = before_sq.sqrt().max(f64::from(eps))
+                        / after_sq.sqrt().max(f64::from(eps));
                     let mut w_ref = vec![0.0_f64; n];
                     for ri in 0..r {
                         let mult = f64::from(lr) * f64::from(rms_scale) * ratio * row_scale[ri];

@@ -204,6 +204,27 @@ async fn launch_cluster(
     ckpt_dtype: SaveDType,
     canary_max_increase: f64,
 ) -> Result<LiveCluster> {
+    launch_cluster_with_profile(
+        tag, spec, scheduler, micro_batch, seq_len, device, dtype, vram_limit_gb, ckpt_dtype,
+        canary_max_increase, None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn launch_cluster_with_profile(
+    tag: &str,
+    spec: ModelSpec,
+    scheduler: WallClockSchedulerConfig,
+    micro_batch: usize,
+    seq_len: usize,
+    device: BackendChoice,
+    dtype: PrecisionMode,
+    vram_limit_gb: f64,
+    ckpt_dtype: SaveDType,
+    canary_max_increase: f64,
+    inner_optim_profile: Option<&str>,
+) -> Result<LiveCluster> {
     let workdir = temp_workdir(tag);
     let store_dir = workdir.join("store");
     let db_path = workdir.join("coord.db");
@@ -255,7 +276,7 @@ async fn launch_cluster(
         lease_ttl_secs: 1800,
         max_diff_hops: 8,
         internal_token: Some("stress-secret".into()),
-        inner_optim_profile: None,
+        inner_optim_profile: inner_optim_profile.map(str::to_owned),
     };
 
     let store = DataPlaneStore::Local(local_store);
@@ -938,7 +959,7 @@ async fn main() -> Result<()> {
                 spec.clone(),
                 device,
                 dtype,
-                20 * 1024 * 1024 * 1024,
+                28 * 1024 * 1024 * 1024,
                 micro_batch,
                 seq_len,
                 2000.0,
@@ -1139,7 +1160,12 @@ async fn main() -> Result<()> {
                 "[audit-chain] Building {hops}-hop BF16+INT4 checkpoint-diff chain on {} ({device:?}, {dtype:?}, optim={optim}, probe H={local_steps})...",
                 spec.name
             );
-            let mut cluster = launch_cluster(
+            let profile_id = match opt_mode {
+                cg_engine::HostOptimMode::AdamW => "adamw_v1",
+                cg_engine::HostOptimMode::Muon => "muon_ns5_fresh_v1",
+                cg_engine::HostOptimMode::NorMuon => "normuon_ns5_fresh_v1",
+            };
+            let mut cluster = launch_cluster_with_profile(
                 "audit_chain_opt_a",
                 spec.clone(),
                 scheduler,
@@ -1147,9 +1173,10 @@ async fn main() -> Result<()> {
                 seq_len,
                 device,
                 dtype,
-                20.0,
+                28.0,
                 SaveDType::Bf16,
                 0.05,
+                Some(profile_id),
             )
             .await?;
             cluster.agg.verify_cfg.force_spot_audit = false;
@@ -1163,7 +1190,7 @@ async fn main() -> Result<()> {
                 spec.clone(),
                 device,
                 dtype,
-                20 * 1024 * 1024 * 1024,
+                28 * 1024 * 1024 * 1024,
                 micro_batch,
                 seq_len,
                 2000.0,

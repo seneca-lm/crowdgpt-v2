@@ -1081,7 +1081,7 @@ async fn astra012_partial_overlap_commit_conflict_and_altered_hparam_profile_fai
     };
     let resp = reqwest::Client::new()
         .post(format!("{}/v2/internal/commit", c.coord_url))
-        .header("x-internal-token", "s2-secret")
+        .header("x-cg-internal-token", "s2-secret")
         .json(&req)
         .send()
         .await
