@@ -3352,6 +3352,18 @@ pub fn hip_device_vram_bytes(dev_idx: usize) -> Option<u64> {
 }
 
 #[inline]
+pub fn native_blas_any_loaded() -> bool {
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
+    {
+        native_blas_mode() == NativeBlasMode::All && any_native_blas_loaded()
+    }
+    #[cfg(not(any(feature = "rocm", feature = "cuda")))]
+    {
+        false
+    }
+}
+
+#[inline]
 pub fn native_blas_available_for_device(dev: &cubecl::Device) -> bool {
     match dev {
         #[cfg(feature = "rocm")]
@@ -3622,8 +3634,8 @@ pub fn fast_matmul_2d_mixed_f32_out(a: BurnTensor<2>, b: BurnTensor<2>) -> BurnT
                     match res {
                         Ok(()) => handles.register_float_tensor::<CubeBackend>(&out_id, out_c),
                         Err(_) => {
-                            let a32 = CubeBackend::float_cast(a_c, DType::F32);
-                            let b32 = CubeBackend::float_cast(b_c, DType::F32);
+                            let a32 = CubeBackend::float_cast(a_c, burn_backend::FloatDType::F32);
+                            let b32 = CubeBackend::float_cast(b_c, burn_backend::FloatDType::F32);
                             let fb = burn_cubecl::kernel::matmul::matmul(
                                 a32, b32, Some(out_c),
                                 burn_cubecl::kernel::matmul::MatmulStrategy::default(),
@@ -3715,8 +3727,8 @@ pub fn fast_matmul_2d_mixed_f32_axpby(
                             if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                                 eprintln!("[native_blas] mixed_f32_axpby fallback: {err}");
                             }
-                            let a32 = CubeBackend::float_cast(a_c, DType::F32);
-                            let b32 = CubeBackend::float_cast(b_c, DType::F32);
+                            let a32 = CubeBackend::float_cast(a_c, burn_backend::FloatDType::F32);
+                            let b32 = CubeBackend::float_cast(b_c, burn_backend::FloatDType::F32);
                             let y = burn_cubecl::kernel::matmul::matmul(
                                 a32, b32, None,
                                 burn_cubecl::kernel::matmul::MatmulStrategy::default(),

@@ -10,7 +10,7 @@
 //!   guard, decoupled weight decay matching `HostAdamW::should_decay`).
 
 use crate::kernels::native_blas::{
-    fast_matmul_2d, fast_matmul_2d_mixed_f32_axpby, native_blas_available_for_device,
+    fast_matmul_2d, fast_matmul_2d_mixed_f32_axpby, native_blas_any_loaded,
 };
 use burn::tensor::{DType, Int, Shape, Tensor as BurnTensor, TensorData, Transaction};
 use burn_backend::cubecl::dtype_to_storage_type;
@@ -2885,11 +2885,8 @@ impl GpuAdamW {
                         );
                         let use_mixed_bf16_ns5 = !force_fp32_ns5
                             && p.dtype() == DType::BF16
-                            && upd_in
-                                .clone()
-                                .try_into_primitive::<Cube>()
-                                .map(|c| native_blas_available_for_device(&c.device))
-                                .unwrap_or(false);
+                            && upd_in.clone().try_into_primitive::<Cube>().is_ok()
+                            && native_blas_any_loaded();
                         let mut orth = if use_mixed_bf16_ns5 {
                             gpu_zeropower_ns5_mixed_f32_dest(
                                 upd_in.reshape([rows, cols]),
