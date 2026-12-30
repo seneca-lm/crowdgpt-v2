@@ -80,7 +80,22 @@ enum Command {
         local_steps: u32,
         #[arg(long)]
         sparse_keep_ratio: Option<f32>,
+        /// Use full Crowd-v1.8 Option-A MoE contract (FullAnchor incl. Engram, CosineSigmoid,
+        /// ZeroDown, CoreAndExit, per_loop_alpha, load_bias) and run 2 rounds to verify CoW RAM!
+        #[arg(long)]
+        option_a: bool,
     },
+}
+
+fn read_proc_vm_hwm_mib() -> Option<f64> {
+    let txt = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in txt.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            let kb: f64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some((kb / 1024.0 * 100.0).round() / 100.0);
+        }
+    }
+    None
 }
 
 fn temp_workdir(tag: &str) -> PathBuf {
@@ -733,18 +748,38 @@ async fn main() -> Result<()> {
             micro_batch,
             local_steps,
             sparse_keep_ratio,
+            option_a,
         } => {
-            let spec = ModelSpec::moe_100m_smoke();
-            let expert_params = spec.physical_layers()
+            let mut spec = ModelSpec::moe_100m_smoke();
+            if option_a {
+                use cg_proto::{AnchorFreezePolicy, MoeInitMode, MoeRouterMode, MoeTargetSections};
+                spec.name = "crowd-v2-moe-100m-option-a-smoke".into();
+                if let Some(m) = spec.moe.as_mut() {
+                    m.anchor_freeze_policy = Some(AnchorFreezePolicy::FullAnchor);
+                    m.router_mode = MoeRouterMode::CosineSigmoid;
+                    m.init_mode = MoeInitMode::ZeroDown;
+                    m.target_sections = MoeTargetSections::CoreAndExit;
+                    m.per_loop_alpha = true;
+                    m.use_load_bias = true;
+                    m.max_gate_sum = Some(1.0);
+                }
+            }
+            let moe_blocks = if option_a {
+                spec.num_core_layers + spec.num_exit_layers
+            } else {
+                spec.physical_layers()
+            };
+            let expert_params = moe_blocks
                 * spec.moe.as_ref().unwrap().num_experts
                 * 3
                 * spec.hidden_size
                 * spec.moe.as_ref().unwrap().expert_intermediate_size;
             eprintln!(
-                "[stress-moe100m] Launching {} (total_core={}, moe_expert_params={}, freeze_anchor=true) on {device:?} ({dtype:?})...",
+                "[stress-moe100m] Launching {} (total_core={}, moe_expert_params={}, option_a={}) on {device:?} ({dtype:?})...",
                 spec.name,
                 spec.core_param_count(),
-                expert_params
+                expert_params,
+                option_a
             );
 
             let tokens_per_step = (micro_batch * seq_len * 2) as u32;
@@ -760,7 +795,7 @@ async fn main() -> Result<()> {
 
             let t0 = Instant::now();
             let mut cluster = launch_cluster(
-                "moe_100m_gpu",
+                if option_a { "moe_100m_opt_a_gpu" } else { "moe_100m_gpu" },
                 spec.clone(),
                 scheduler,
                 micro_batch,
@@ -773,9 +808,17 @@ async fn main() -> Result<()> {
             )
             .await?;
 
-            // Snapshot one frozen anchor weight BEFORE round to verify bit-exact anchor preservation!
+            // Snapshot frozen anchor weights BEFORE rounds to verify bit-exact anchor preservation!
             let anchor_before = cluster.agg.outer.master["entry_blocks.0.gate_proj.weight"].clone();
-            let router_before = cluster.agg.outer.master["entry_blocks.0.moe.router.weight"].clone();
+            let embed_before = cluster.agg.outer.master["embed_tokens.weight"].clone();
+            let engram_before = cluster.agg.outer.master.get("engram.table.weight").cloned();
+            let router_key = if option_a {
+                "core_blocks.0.moe.router.keys"
+            } else {
+                "entry_blocks.0.moe.router.weight"
+            };
+            let router_before = cluster.agg.outer.master[router_key].clone();
+            let unique_snap_before = cluster.agg.outer.unique_snapshot_bytes();
 
             let mut worker = VolunteerWorker::new(
                 "vol-r9700-moe100m",
@@ -791,39 +834,69 @@ async fn main() -> Result<()> {
             )?;
             worker.sparse_keep_ratio = sparse_keep_ratio;
 
-            let rep = worker.run_one_round(None).await?;
-            let tick = cluster.agg.process_pending_once().await?;
-            if tick.accepted != 1 {
-                bail!("MoE-100M round rejected: {:?}", tick.verdicts);
+            let n_rounds = if option_a { 2usize } else { 1usize };
+            let mut last_rep = None;
+            let mut last_tick = None;
+            for r_i in 0..n_rounds {
+                let rep = worker.run_one_round(None).await?;
+                let tick = cluster.agg.process_pending_once().await?;
+                if tick.accepted != 1 {
+                    bail!("MoE-100M round {} rejected: {:?}", r_i + 1, tick.verdicts);
+                }
+                last_rep = Some(rep);
+                last_tick = Some(tick);
             }
+            let rep = last_rep.unwrap();
+            let tick = last_tick.unwrap();
 
-            let anchor_after = &cluster.agg.outer.master["entry_blocks.0.gate_proj.weight"];
-            let router_after = &cluster.agg.outer.master["entry_blocks.0.moe.router.weight"];
-            let anchor_max_diff = anchor_before
-                .iter()
-                .zip(anchor_after.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0_f32, f32::max);
-            let router_max_diff = router_before
-                .iter()
-                .zip(router_after.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0_f32, f32::max);
+            let max_diff_slice = |a: &[f32], b: &[f32]| -> f32 {
+                a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0_f32, f32::max)
+            };
+            let anchor_max_diff =
+                max_diff_slice(&anchor_before, &cluster.agg.outer.master["entry_blocks.0.gate_proj.weight"]);
+            let embed_max_diff =
+                max_diff_slice(&embed_before, &cluster.agg.outer.master["embed_tokens.weight"]);
+            let engram_max_diff = engram_before.as_ref().map(|eb| {
+                max_diff_slice(eb, &cluster.agg.outer.master["engram.table.weight"])
+            });
+            let router_max_diff =
+                max_diff_slice(&router_before, &cluster.agg.outer.master[router_key]);
+            let unique_snap_after = cluster.agg.outer.unique_snapshot_bytes();
+            let naive_full_snap_bytes = unique_snap_before * (n_rounds + 1);
+            let cow_savings_ratio =
+                (naive_full_snap_bytes as f64) / (unique_snap_after.max(1) as f64);
+
+            if anchor_max_diff > 0.0 {
+                bail!("Frozen anchor FFN drifted: {anchor_max_diff}");
+            }
+            if option_a && (embed_max_diff > 0.0 || engram_max_diff.unwrap_or(0.0) > 0.0) {
+                bail!(
+                    "Option-A FullAnchor freeze violated: embed={embed_max_diff} engram={engram_max_diff:?}"
+                );
+            }
 
             let raw_bf16_bytes = (spec.core_param_count() + spec.engram_table_param_count()) * 2;
             let v = &tick.verdicts[0];
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
-                    "experiment": "phase3_moe_100m_expert_smoke_gpu",
+                    "experiment": if option_a { "phase3_moe_100m_option_a_gpu" } else { "phase3_moe_100m_expert_smoke_gpu" },
                     "preset": spec.name,
+                    "option_a": option_a,
+                    "rounds": n_rounds,
                     "device": format!("{device:?}"),
                     "dtype": format!("{dtype:?}"),
                     "total_core_params": spec.core_param_count(),
                     "moe_expert_params": expert_params,
                     "freeze_anchor": true,
                     "anchor_max_diff": anchor_max_diff,
+                    "embed_max_diff": embed_max_diff,
+                    "engram_max_diff": engram_max_diff,
                     "router_max_diff": router_max_diff,
+                    "unique_snapshot_bytes_before": unique_snap_before,
+                    "unique_snapshot_bytes_after": unique_snap_after,
+                    "cow_ram_savings_vs_naive_x": (cow_savings_ratio * 100.0).round() / 100.0,
+                    "peak_rss_vmhwm_mib": read_proc_vm_hwm_mib(),
                     "local_steps": rep.local_steps,
                     "cgpt2_upload_bytes": rep.uploaded_delta_bytes,
                     "cgpt2_upload_mib": ((rep.uploaded_delta_bytes as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0,
