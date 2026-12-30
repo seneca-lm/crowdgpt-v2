@@ -658,9 +658,156 @@ pub fn layer2_canary_loss_gate(
     Ok((loss_before, loss_after))
 }
 
-/// Evaluates Layer-3 Deterministic Spot-Audit Replay on Verifier GPU/CPU.
-/// Replays the volunteer's exact `(base_weights, shard, offset, local_steps, micro_batch, seq_len)`
-/// and checks hardware-tolerant cosine similarity `>= cfg.spot_audit_min_cosine`.
+/// Outcome of a Layer-3 deterministic Spot-Audit replay (Astra `idea_016`).
+#[derive(Debug, Clone)]
+pub enum Layer3AuditOutcome {
+    /// Completed `H` committed updates with finite cosine `>= spot_audit_min_cosine`.
+    Passed(f64),
+    /// Completed `H` committed updates, but cosine failed `< spot_audit_min_cosine` (severe attack).
+    Rejected(DeltaVerdict),
+    /// Infrastructure or comparability failure (missing shard/snapshot, reload/compute error, or
+    /// exhausted overflow retries). MUST NEVER accept and MUST NEVER penalize volunteer trust.
+    Deferred(String),
+}
+
+/// Outcome of the complete 3-layer submission verification pipeline (Astra `idea_016`).
+#[derive(Debug, Clone)]
+pub enum VerifySubmissionOutcome {
+    /// Terminal verdict (accepted or rejected) ready to commit to `cg-coord`.
+    Verdict(DeltaVerdict),
+    /// Non-terminal audit deferral: do NOT merge, do NOT credit tokens, do NOT alter volunteer
+    /// trust or rejection counters; leave pending for retry on recovery.
+    Deferred {
+        submission_id: String,
+        volunteer_id: String,
+        reason: String,
+    },
+}
+
+/// Evaluates Layer-3 Deterministic Spot-Audit Replay on Verifier GPU/CPU (Astra `idea_016` hardened).
+/// Replays the volunteer's exact `(base_weights, shard, offset, local_steps, micro_batch, seq_len)`,
+/// enforces `H` committed updates with the same bounded overflow-rewind policy as `cg-client`,
+/// separates infrastructure/incomparability failures into `Layer3AuditOutcome::Deferred`, and checks
+/// hardware-tolerant cosine similarity `>= cfg.spot_audit_min_cosine`.
+#[allow(clippy::too_many_arguments)]
+pub fn layer3_spot_audit_checked<V: Borrow<Vec<f32>> + Sync>(
+    engine: &mut BurnComputeEngine,
+    submission_id: &str,
+    ticket: &JobTicket,
+    delta: &BTreeMap<String, Vec<f32>>,
+    base_weights: &BTreeMap<String, V>,
+    shard: &TokenShard,
+    delta_l2_norm: f64,
+    cos_mom: Option<f64>,
+    canary_before: Option<f64>,
+    canary_after: Option<f64>,
+    lag: u64,
+    cfg: &VerifyConfig,
+) -> Layer3AuditOutcome {
+    let reject_severe = |reason: String, audit_cos: Option<f64>| {
+        Layer3AuditOutcome::Rejected(DeltaVerdict {
+            submission_id: submission_id.to_owned(),
+            volunteer_id: ticket.volunteer_id.clone(),
+            accepted: false,
+            severe_attack: true,
+            stage: VerificationLayer::Layer3SpotAudit,
+            reason,
+            lag,
+            effective_weight: 0.0,
+            delta_l2_norm,
+            cosine_with_momentum: cos_mom,
+            canary_loss_before: canary_before,
+            canary_loss_after: canary_after,
+            spot_audit_cosine: audit_cos,
+        })
+    };
+
+    if let Err(e) = engine.reload_weights(base_weights) {
+        return Layer3AuditOutcome::Deferred(format!("spot audit reload base weights failed: {e}"));
+    }
+
+    let mb = ticket.micro_batch as usize;
+    let sl = ticket.seq_len as usize;
+    let tokens_per_micro = (mb * sl).max(1);
+    let grad_accum = ((ticket.tokens_per_step as usize) / tokens_per_micro).max(1);
+    let mut offset = ticket.shard_offset_tokens;
+    let mut committed_updates = 0u32;
+    const MAX_OVERFLOW_RETRIES: usize = 4;
+
+    for step_i in 0..ticket.local_steps {
+        let step_start_offset = offset;
+        let mut retries = 0usize;
+        loop {
+            offset = step_start_offset;
+            engine.zero_grads();
+            for _ga in 0..grad_accum {
+                let batch_toks = shard.sample_microbatch(offset, mb, sl);
+                offset = offset.wrapping_add(tokens_per_micro as u64);
+                if let Err(e) = engine.forward_backward_microbatch(&batch_toks, mb, sl) {
+                    return Layer3AuditOutcome::Deferred(format!(
+                        "spot audit microbatch failed on step {}: {e}",
+                        step_i + 1
+                    ));
+                }
+            }
+            match engine.optimizer_step(1.0 / (grad_accum as f32)) {
+                Ok(rep) if !rep.skipped_overflow => {
+                    committed_updates += 1;
+                    break;
+                }
+                Ok(_) => {
+                    retries += 1;
+                    if retries > MAX_OVERFLOW_RETRIES {
+                        return Layer3AuditOutcome::Deferred(format!(
+                            "spot audit step {}/{} skipped optimizer update on overflow {} times (incomparable replay)",
+                            step_i + 1,
+                            ticket.local_steps,
+                            retries
+                        ));
+                    }
+                }
+                Err(e) => {
+                    return Layer3AuditOutcome::Deferred(format!(
+                        "spot audit optimizer step failed on step {}: {e}",
+                        step_i + 1
+                    ));
+                }
+            }
+        }
+    }
+
+    if committed_updates != ticket.local_steps {
+        return Layer3AuditOutcome::Deferred(format!(
+            "spot audit committed {committed_updates} updates != expected {}",
+            ticket.local_steps
+        ));
+    }
+
+    let ref_end = engine.export_master_weights();
+    let ref_delta = match compute_pseudo_gradient(base_weights, &ref_end) {
+        Ok(d) => d,
+        Err(e) => return Layer3AuditOutcome::Deferred(format!("spot audit diff failed: {e}")),
+    };
+    let cos = match global_cosine(delta, &ref_delta) {
+        Ok(c) => c,
+        Err(e) => return Layer3AuditOutcome::Deferred(format!("spot audit cosine failed: {e}")),
+    };
+
+    if !cos.is_finite() || cos < cfg.spot_audit_min_cosine {
+        return reject_severe(
+            format!(
+                "spot audit cosine {cos:.5} < min {:.5} (fabricated or poisoned delta)",
+                cfg.spot_audit_min_cosine
+            ),
+            Some(cos),
+        );
+    }
+
+    Layer3AuditOutcome::Passed(cos)
+}
+
+/// Backward-compatible wrapper over [`layer3_spot_audit_checked`].
+/// Maps infrastructure deferrals to a non-accepted, non-severe verdict (`severe_attack: false`).
 #[allow(clippy::too_many_arguments)]
 pub fn layer3_spot_audit<V: Borrow<Vec<f32>> + Sync>(
     engine: &mut BurnComputeEngine,
@@ -676,72 +823,45 @@ pub fn layer3_spot_audit<V: Borrow<Vec<f32>> + Sync>(
     lag: u64,
     cfg: &VerifyConfig,
 ) -> Result<f64, DeltaVerdict> {
-    let reject = |reason: String, audit_cos: Option<f64>| DeltaVerdict {
-        submission_id: submission_id.to_owned(),
-        volunteer_id: ticket.volunteer_id.clone(),
-        accepted: false,
-        severe_attack: true,
-        stage: VerificationLayer::Layer3SpotAudit,
-        reason,
-        lag,
-        effective_weight: 0.0,
+    match layer3_spot_audit_checked(
+        engine,
+        submission_id,
+        ticket,
+        delta,
+        base_weights,
+        shard,
         delta_l2_norm,
-        cosine_with_momentum: cos_mom,
-        canary_loss_before: canary_before,
-        canary_loss_after: canary_after,
-        spot_audit_cosine: audit_cos,
-    };
-
-    if let Err(e) = engine.reload_weights(base_weights) {
-        return Err(reject(format!("spot audit reload base weights failed: {e}"), None));
+        cos_mom,
+        canary_before,
+        canary_after,
+        lag,
+        cfg,
+    ) {
+        Layer3AuditOutcome::Passed(cos) => Ok(cos),
+        Layer3AuditOutcome::Rejected(v) => Err(v),
+        Layer3AuditOutcome::Deferred(reason) => Err(DeltaVerdict {
+            submission_id: submission_id.to_owned(),
+            volunteer_id: ticket.volunteer_id.clone(),
+            accepted: false,
+            severe_attack: false,
+            stage: VerificationLayer::Layer3SpotAudit,
+            reason,
+            lag,
+            effective_weight: 0.0,
+            delta_l2_norm,
+            cosine_with_momentum: cos_mom,
+            canary_loss_before: canary_before,
+            canary_loss_after: canary_after,
+            spot_audit_cosine: None,
+        }),
     }
-
-    let mb = ticket.micro_batch as usize;
-    let sl = ticket.seq_len as usize;
-    let tokens_per_micro = (mb * sl).max(1);
-    let grad_accum = ((ticket.tokens_per_step as usize) / tokens_per_micro).max(1);
-    let mut offset = ticket.shard_offset_tokens;
-
-    for _step in 0..ticket.local_steps {
-        engine.zero_grads();
-        for _ga in 0..grad_accum {
-            let batch_toks = shard.sample_microbatch(offset, mb, sl);
-            offset = offset.wrapping_add(tokens_per_micro as u64);
-            if let Err(e) = engine.forward_backward_microbatch(&batch_toks, mb, sl) {
-                return Err(reject(format!("spot audit microbatch failed: {e}"), None));
-            }
-        }
-        if let Err(e) = engine.optimizer_step(1.0 / (grad_accum as f32)) {
-            return Err(reject(format!("spot audit optimizer step failed: {e}"), None));
-        }
-    }
-
-    let ref_end = engine.export_master_weights();
-    let ref_delta = match compute_pseudo_gradient(base_weights, &ref_end) {
-        Ok(d) => d,
-        Err(e) => return Err(reject(format!("spot audit diff failed: {e}"), None)),
-    };
-    let cos = match global_cosine(delta, &ref_delta) {
-        Ok(c) => c,
-        Err(e) => return Err(reject(format!("spot audit cosine failed: {e}"), None)),
-    };
-
-    if !cos.is_finite() || cos < cfg.spot_audit_min_cosine {
-        return Err(reject(
-            format!(
-                "spot audit cosine {cos:.5} < min {:.5} (fabricated or poisoned delta)",
-                cfg.spot_audit_min_cosine
-            ),
-            Some(cos),
-        ));
-    }
-
-    Ok(cos)
 }
 
-/// Complete 3-Layer verification orchestrator for a single pending submission.
+/// Complete 3-Layer verification orchestrator with fail-closed selected Layer-3 deferral
+/// (Astra `idea_016`): if a submission is selected for Layer-3 Spot-Audit, it CANNOT reach
+/// `accepted: true` without a completed, comparable replay and finite passing cosine.
 #[allow(clippy::too_many_arguments)]
-pub fn verify_submission_3layer(
+pub fn verify_submission_3layer_checked(
     engine: &mut BurnComputeEngine,
     submission_id: &str,
     signed_ticket: &SignedTicket,
@@ -755,7 +875,7 @@ pub fn verify_submission_3layer(
     volunteer_trust: f64,
     volunteer_accepted_rounds: u64,
     cfg: &VerifyConfig,
-) -> DeltaVerdict {
+) -> VerifySubmissionOutcome {
     // Layer 1: CPU cryptographic + norm + staleness + momentum cosine filter
     let (eff_weight, delta_norm, cos_mom, lag) = match layer1_cpu_filter(
         submission_id,
@@ -767,7 +887,7 @@ pub fn verify_submission_3layer(
         cfg,
     ) {
         Ok(v) => v,
-        Err(verdict) => return verdict,
+        Err(verdict) => return VerifySubmissionOutcome::Verdict(verdict),
     };
 
     // Layer 2: Secret Holdout-Canary Loss-Gate on Verifier GPU/CPU
@@ -786,42 +906,68 @@ pub fn verify_submission_3layer(
         cfg,
     ) {
         Ok(v) => v,
-        Err(verdict) => return verdict,
+        Err(verdict) => return VerifySubmissionOutcome::Verdict(verdict),
     };
 
-    // Layer 3: Probabilistic (or forced) Spot-Audit deterministic replay
+    // Layer 3: Probabilistic (or forced) Spot-Audit deterministic replay — strictly fail-closed!
     let mut spot_cos = None;
-    if should_spot_audit(
+    let selected_audit = should_spot_audit(
         submission_id,
         volunteer_trust,
         volunteer_accepted_rounds,
         cfg.force_spot_audit,
-    ) {
-        if let (Some(base_w), Some(shard)) = (
-            state.snapshot_for_step(signed_ticket.ticket.base_step),
-            audit_shard,
+    );
+    if selected_audit {
+        let Some(base_w) = state.snapshot_for_step(signed_ticket.ticket.base_step) else {
+            return VerifySubmissionOutcome::Deferred {
+                submission_id: submission_id.to_owned(),
+                volunteer_id: signed_ticket.ticket.volunteer_id.clone(),
+                reason: format!(
+                    "selected Layer-3 spot audit missing base_step {} snapshot (deferred fail-closed)",
+                    signed_ticket.ticket.base_step
+                ),
+            };
+        };
+        let Some(shard) = audit_shard else {
+            return VerifySubmissionOutcome::Deferred {
+                submission_id: submission_id.to_owned(),
+                volunteer_id: signed_ticket.ticket.volunteer_id.clone(),
+                reason: format!(
+                    "selected Layer-3 spot audit missing/unreadable shard '{}' (deferred fail-closed)",
+                    signed_ticket.ticket.shard_key
+                ),
+            };
+        };
+        match layer3_spot_audit_checked(
+            engine,
+            submission_id,
+            &signed_ticket.ticket,
+            &decoded.tensors,
+            base_w,
+            shard,
+            delta_norm,
+            cos_mom,
+            Some(canary_before),
+            Some(canary_after),
+            lag,
+            cfg,
         ) {
-            match layer3_spot_audit(
-                engine,
-                submission_id,
-                &signed_ticket.ticket,
-                &decoded.tensors,
-                base_w,
-                shard,
-                delta_norm,
-                cos_mom,
-                Some(canary_before),
-                Some(canary_after),
-                lag,
-                cfg,
-            ) {
-                Ok(c) => spot_cos = Some(c),
-                Err(verdict) => return verdict,
+            Layer3AuditOutcome::Passed(c) => spot_cos = Some(c),
+            Layer3AuditOutcome::Rejected(verdict) => {
+                return VerifySubmissionOutcome::Verdict(verdict);
+            }
+            Layer3AuditOutcome::Deferred(reason) => {
+                return VerifySubmissionOutcome::Deferred {
+                    submission_id: submission_id.to_owned(),
+                    volunteer_id: signed_ticket.ticket.volunteer_id.clone(),
+                    reason,
+                };
             }
         }
     }
 
-    DeltaVerdict {
+    debug_assert!(!selected_audit || spot_cos.is_some());
+    VerifySubmissionOutcome::Verdict(DeltaVerdict {
         submission_id: submission_id.to_owned(),
         volunteer_id: signed_ticket.ticket.volunteer_id.clone(),
         accepted: true,
@@ -835,6 +981,63 @@ pub fn verify_submission_3layer(
         canary_loss_before: Some(canary_before),
         canary_loss_after: Some(canary_after),
         spot_audit_cosine: spot_cos,
+    })
+}
+
+/// Complete 3-Layer verification orchestrator (fail-closed wrapper over [`verify_submission_3layer_checked`]).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_submission_3layer(
+    engine: &mut BurnComputeEngine,
+    submission_id: &str,
+    signed_ticket: &SignedTicket,
+    decoded: &DecodedCgpt2,
+    ticket_verifier: &TicketVerifier,
+    state: &OuterNesterovState,
+    canary_batches: &[Vec<i64>],
+    canary_batch: usize,
+    canary_seq_len: usize,
+    audit_shard: Option<&TokenShard>,
+    volunteer_trust: f64,
+    volunteer_accepted_rounds: u64,
+    cfg: &VerifyConfig,
+) -> DeltaVerdict {
+    match verify_submission_3layer_checked(
+        engine,
+        submission_id,
+        signed_ticket,
+        decoded,
+        ticket_verifier,
+        state,
+        canary_batches,
+        canary_batch,
+        canary_seq_len,
+        audit_shard,
+        volunteer_trust,
+        volunteer_accepted_rounds,
+        cfg,
+    ) {
+        VerifySubmissionOutcome::Verdict(v) => v,
+        VerifySubmissionOutcome::Deferred {
+            submission_id,
+            volunteer_id,
+            reason,
+        } => DeltaVerdict {
+            submission_id,
+            volunteer_id,
+            accepted: false,
+            severe_attack: false,
+            stage: VerificationLayer::Layer3SpotAudit,
+            reason,
+            lag: state
+                .global_step
+                .saturating_sub(signed_ticket.ticket.base_step),
+            effective_weight: 0.0,
+            delta_l2_norm: 0.0,
+            cosine_with_momentum: None,
+            canary_loss_before: None,
+            canary_loss_after: None,
+            spot_audit_cosine: None,
+        },
     }
 }
 
@@ -1078,6 +1281,272 @@ mod tests {
             )
             .expect("matched Muon/NorMuon verifier must pass Layer-3 Spot-Audit");
             assert!(cos >= 0.9999, "expected cos >= 0.9999 for {mode:?}, got {cos}");
+        }
+    }
+
+    #[test]
+    fn idea016_selected_audit_missing_inputs_defer_fail_closed_and_unselected_accepts() {
+        use cg_codec::{Cgpt2EncodeConfig, decode_cgpt2, encode_cgpt2};
+        use cg_engine::{BackendChoice, HostOptimMode, PrecisionMode};
+        use cg_proto::{JobTicket, TicketSigner};
+
+        let spec = ModelSpec::tiny_v2_option_a_oracle();
+        let mut worker = BurnComputeEngine::new(
+            spec.clone(),
+            BackendChoice::Cpu,
+            PrecisionMode::F32,
+            4 * 1024 * 1024 * 1024,
+            2,
+            16,
+            42,
+        )
+        .unwrap();
+        worker.set_optimizer_mode(HostOptimMode::NorMuon, None, None);
+        let base_weights = worker.export_master_weights();
+
+        let mut verifier = BurnComputeEngine::new(
+            spec.clone(),
+            BackendChoice::Cpu,
+            PrecisionMode::F32,
+            4 * 1024 * 1024 * 1024,
+            2,
+            16,
+            99,
+        )
+        .unwrap();
+        verifier.set_optimizer_mode(HostOptimMode::NorMuon, None, None);
+
+        let shard = TokenShard::synthetic_structured(spec.vocab_size as u32, 1024, 137, "i16-train").unwrap();
+        let canary = TokenShard::synthetic_structured(spec.vocab_size as u32, 256, 999, "i16-canary").unwrap();
+        let canary_batches = vec![canary.sample_microbatch(0, 2, 16)];
+
+        let signer = TicketSigner::generate();
+        let ticket_verifier = signer.verifier();
+        let ticket = JobTicket {
+            ticket_id: "t-i16".into(),
+            volunteer_id: "vol-i16".into(),
+            base_step: 0,
+            model_spec_sha256: spec.spec_sha256(),
+            shard_key: "shards/i16.cgs1".into(),
+            shard_offset_tokens: 0,
+            local_steps: 2,
+            micro_batch: 2,
+            seq_len: 16,
+            tokens_per_step: 64,
+            seed: 42,
+            upload_key: "deltas/t-i16.cgpt2".into(),
+            issued_at_unix: 1,
+            expires_at_unix: 9999999999,
+        };
+        let signed = signer.sign_ticket(ticket.clone()).unwrap();
+
+        worker.reload_weights(&base_weights).unwrap();
+        let mut offset = 0u64;
+        for _ in 0..ticket.local_steps {
+            worker.zero_grads();
+            for _ in 0..2 {
+                let b = shard.sample_microbatch(offset, 2, 16);
+                offset += 32;
+                worker.forward_backward_microbatch(&b, 2, 16).unwrap();
+            }
+            worker.optimizer_step(0.5).unwrap();
+        }
+        let end_w = worker.export_master_weights();
+        let delta = compute_pseudo_gradient(&base_weights, &end_w).unwrap();
+        let blob = encode_cgpt2(
+            &delta,
+            0,
+            &spec.spec_sha256(),
+            2,
+            128,
+            &Cgpt2EncodeConfig::default(),
+        )
+        .unwrap();
+        let decoded = decode_cgpt2(&blob).unwrap();
+
+        let state = OuterNesterovState::new_with_spec(0, &spec, base_weights.clone(), 4);
+        let mut cfg = VerifyConfig::default();
+        cfg.canary_max_loss_increase = 1.0;
+        cfg.force_spot_audit = true;
+
+        // 1. Forced audit + missing shard => MUST defer fail-closed (NEVER accept, NEVER severe!)
+        match verify_submission_3layer_checked(
+            &mut verifier,
+            "sub-missing-shard",
+            &signed,
+            &decoded,
+            &ticket_verifier,
+            &state,
+            &canary_batches,
+            2,
+            16,
+            None,
+            1.0,
+            50,
+            &cfg,
+        ) {
+            VerifySubmissionOutcome::Deferred { reason, .. } => {
+                assert!(reason.contains("missing/unreadable shard"), "got {reason}");
+            }
+            VerifySubmissionOutcome::Verdict(v) => {
+                panic!("selected audit without shard must defer fail-closed, got verdict: {v:?}");
+            }
+        }
+
+        // 2. Forced audit + missing base_step snapshot => MUST defer fail-closed!
+        let mut evicted_state = state.clone();
+        evicted_state.snapshots.clear();
+        match verify_submission_3layer_checked(
+            &mut verifier,
+            "sub-missing-snap",
+            &signed,
+            &decoded,
+            &ticket_verifier,
+            &evicted_state,
+            &canary_batches,
+            2,
+            16,
+            Some(&shard),
+            1.0,
+            50,
+            &cfg,
+        ) {
+            VerifySubmissionOutcome::Deferred { reason, .. } => {
+                assert!(reason.contains("missing base_step"), "got {reason}");
+            }
+            VerifySubmissionOutcome::Verdict(v) => {
+                panic!("selected audit without snapshot must defer fail-closed, got verdict: {v:?}");
+            }
+        }
+
+        // 3. Recovery: provide shard + snapshot => MUST complete with finite passing cosine!
+        match verify_submission_3layer_checked(
+            &mut verifier,
+            "sub-recovered",
+            &signed,
+            &decoded,
+            &ticket_verifier,
+            &state,
+            &canary_batches,
+            2,
+            16,
+            Some(&shard),
+            1.0,
+            50,
+            &cfg,
+        ) {
+            VerifySubmissionOutcome::Verdict(v) => {
+                assert!(v.accepted, "recovered audit must accept: {v:?}");
+                let cos = v.spot_audit_cosine.expect("forced audit must record cosine");
+                assert!(cos.is_finite() && cos >= cfg.spot_audit_min_cosine, "cos={cos}");
+            }
+            VerifySubmissionOutcome::Deferred { reason, .. } => {
+                panic!("recovered valid audit unexpectedly deferred: {reason}");
+            }
+        }
+
+        // 4. Unselected control (force=false, find an unselected submission_id) => accepts with None cosine!
+        cfg.force_spot_audit = false;
+        let unselected_id = (0..1000)
+            .map(|i| format!("sub-unsel-{i}"))
+            .find(|id| !should_spot_audit(id, 1.0, 50, false))
+            .expect("must find unselected submission id");
+        match verify_submission_3layer_checked(
+            &mut verifier,
+            &unselected_id,
+            &signed,
+            &decoded,
+            &ticket_verifier,
+            &state,
+            &canary_batches,
+            2,
+            16,
+            None,
+            1.0,
+            50,
+            &cfg,
+        ) {
+            VerifySubmissionOutcome::Verdict(v) => {
+                assert!(v.accepted, "unselected valid submission must accept");
+                assert!(v.spot_audit_cosine.is_none(), "unselected submission must not audit");
+            }
+            VerifySubmissionOutcome::Deferred { reason, .. } => {
+                panic!("unselected control unexpectedly deferred: {reason}");
+            }
+        }
+    }
+
+    #[test]
+    fn idea016_spot_audit_defers_on_repeated_skipped_overflow_instead_of_partial_h() {
+        use cg_engine::{BackendChoice, GradScaler, PrecisionMode};
+        use cg_proto::JobTicket;
+
+        let spec = ModelSpec::tiny_v2_option_a_oracle();
+        let mut verifier = BurnComputeEngine::new(
+            spec.clone(),
+            BackendChoice::Cpu,
+            PrecisionMode::F32,
+            4 * 1024 * 1024 * 1024,
+            2,
+            16,
+            77,
+        )
+        .unwrap();
+        let base_weights = verifier.export_master_weights();
+        // Force a non-finite weight in base_weights so every microbatch gradient overflows GradScaler!
+        let mut bad_base = base_weights.clone();
+        bad_base
+            .get_mut("core_blocks.0.moe.experts.0.down_proj.weight")
+            .unwrap()[0] = f32::NAN;
+        verifier.set_grad_scaler(GradScaler::for_precision(PrecisionMode::F16));
+
+        let shard = TokenShard::synthetic_structured(spec.vocab_size as u32, 512, 137, "i16-ovf").unwrap();
+        let ticket = JobTicket {
+            ticket_id: "t-ovf".into(),
+            volunteer_id: "vol-ovf".into(),
+            base_step: 0,
+            model_spec_sha256: spec.spec_sha256(),
+            shard_key: "shards/ovf.cgs1".into(),
+            shard_offset_tokens: 0,
+            local_steps: 2,
+            micro_batch: 2,
+            seq_len: 16,
+            tokens_per_step: 64,
+            seed: 42,
+            upload_key: "deltas/t-ovf.cgpt2".into(),
+            issued_at_unix: 1,
+            expires_at_unix: 9999999999,
+        };
+        let zero_delta: BTreeMap<String, Vec<f32>> = base_weights
+            .iter()
+            .map(|(k, v)| (k.clone(), vec![0.0_f32; v.len()]))
+            .collect();
+        let cfg = VerifyConfig::default();
+
+        match layer3_spot_audit_checked(
+            &mut verifier,
+            "sub-ovf",
+            &ticket,
+            &zero_delta,
+            &bad_base,
+            &shard,
+            1.0,
+            None,
+            None,
+            None,
+            0,
+            &cfg,
+        ) {
+            Layer3AuditOutcome::Deferred(reason) => {
+                assert!(
+                    reason.contains("skipped optimizer update on overflow")
+                        || reason.contains("failed"),
+                    "unexpected deferral reason: {reason}"
+                );
+            }
+            other => {
+                panic!("repeated overflow in spot audit must Defer without punishing volunteer, got {other:?}");
+            }
         }
     }
 }

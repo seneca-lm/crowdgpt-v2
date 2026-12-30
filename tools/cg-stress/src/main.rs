@@ -14,15 +14,20 @@
 use anyhow::{Result, bail};
 use cg_agg::AggRunner;
 use cg_client::{DeltaAttack, VolunteerWorker};
+use cg_codec::{
+    Cgpt2EncodeConfig, apply_checkpoint_diff, compute_pseudo_gradient, decode_cgpt2, encode_cgpt2,
+};
 use cg_coord::{CoordConfig, CoordState, spawn_coord_server};
 use cg_data::TokenShard;
 use cg_engine::{BackendChoice, PrecisionMode};
-use cg_model_burn::{SaveDType, encode_hf_safetensors_bytes, weights::init_deterministic};
+use cg_model_burn::{
+    SaveDType, decode_hf_safetensors_bytes, encode_hf_safetensors_bytes, weights::init_deterministic,
+};
 use cg_proto::{
     ClusterStatusResponse, LeaseResponse, ModelSpec, TicketSigner, WallClockSchedulerConfig,
 };
 use cg_storage::{DataPlaneStore, LocalObjectStore};
-use cg_verify::VerifyConfig;
+use cg_verify::{VerifyConfig, global_cosine};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 use serde_json::json;
@@ -86,6 +91,25 @@ enum Command {
         option_a: bool,
         /// Local optimizer family (`adamw`, `muon`, `normuon`).
         #[arg(long, default_value = "adamw")]
+        optim: String,
+    },
+    /// Astra #009 Sec 3: Forced honest Layer-3 Spot-Audit replay at `H=8` under fresh NorMuon
+    /// on Option-A 100M comparing full BF16 checkout vs deepest `CGPT2` INT4 diff chain (`--hops 8`)
+    /// against the exact same frozen target server master!
+    AuditChain {
+        #[arg(long, default_value = "rocm:0")]
+        device: BackendChoice,
+        #[arg(long, default_value = "bf16")]
+        dtype: PrecisionMode,
+        #[arg(long, default_value_t = 64)]
+        seq_len: usize,
+        #[arg(long, default_value_t = 2)]
+        micro_batch: usize,
+        #[arg(long, default_value_t = 8)]
+        local_steps: u32,
+        #[arg(long, default_value_t = 8)]
+        hops: u64,
+        #[arg(long, default_value = "normuon")]
         optim: String,
     },
 }
@@ -902,12 +926,26 @@ async fn main() -> Result<()> {
             let n_rounds = if option_a { 2usize } else { 1usize };
             let mut last_rep = None;
             let mut last_tick = None;
+            let mut spot_audit_cosines: Vec<Option<f64>> = Vec::with_capacity(n_rounds);
             for r_i in 0..n_rounds {
                 let rep = worker.run_one_round(None).await?;
                 let tick = cluster.agg.process_pending_once().await?;
                 if tick.accepted != 1 {
                     bail!("MoE-100M round {} rejected: {:?}", r_i + 1, tick.verdicts);
                 }
+                let round_cos = tick.verdicts[0].spot_audit_cosine;
+                if option_a {
+                    let c = round_cos.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Expected forced Layer-3 Spot-Audit cosine on Option-A round {}, got None",
+                            r_i + 1
+                        )
+                    })?;
+                    if !c.is_finite() || c < cluster.agg.verify_cfg.spot_audit_min_cosine {
+                        bail!("Option-A round {} spot_audit_cosine {c} invalid", r_i + 1);
+                    }
+                }
+                spot_audit_cosines.push(round_cos);
                 last_rep = Some(rep);
                 last_tick = Some(tick);
             }
@@ -1007,6 +1045,286 @@ async fn main() -> Result<()> {
                     "heldout_ppl_before": cluster.initial_ppl,
                     "heldout_ppl_after": tick.heldout_ppl,
                     "verdict": v,
+                    "spot_audit_cosines": spot_audit_cosines,
+                    "total_wall_secs": (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0,
+                }))?
+            );
+        }
+        Command::AuditChain {
+            device,
+            dtype,
+            seq_len,
+            micro_batch,
+            local_steps,
+            hops,
+            optim,
+        } => {
+            use cg_proto::{AnchorFreezePolicy, MoeInitMode, MoeRouterMode, MoeTargetSections};
+            use std::collections::BTreeMap;
+
+            let mut spec = ModelSpec::moe_100m_smoke();
+            spec.name = "crowd-v2-moe-100m-option-a-audit-chain".into();
+            if let Some(m) = spec.moe.as_mut() {
+                m.anchor_freeze_policy = Some(AnchorFreezePolicy::FullAnchor);
+                m.router_mode = MoeRouterMode::CosineSigmoid;
+                m.init_mode = MoeInitMode::ZeroDown;
+                m.target_sections = MoeTargetSections::CoreAndExit;
+                m.per_loop_alpha = true;
+                m.use_load_bias = true;
+                m.max_gate_sum = Some(1.0);
+            }
+            let spec_sha = spec.spec_sha256();
+            let opt_mode = match optim.to_ascii_lowercase().as_str() {
+                "adamw" => cg_engine::HostOptimMode::AdamW,
+                "muon" => cg_engine::HostOptimMode::Muon,
+                "normuon" => cg_engine::HostOptimMode::NorMuon,
+                other => bail!("unknown --optim '{other}'; expected adamw, muon, or normuon"),
+            };
+
+            let t0 = Instant::now();
+            let tokens_per_step = (micro_batch * seq_len * 2) as u32;
+            let scheduler = WallClockSchedulerConfig {
+                target_job_secs: 5.0,
+                tokens_per_step,
+                h_min: 1,
+                h_max: 1,
+                staleness_half_life: 3.0,
+                max_lag: hops.max(4) + 4,
+                ref_tokens: u64::from(tokens_per_step),
+            };
+            eprintln!(
+                "[audit-chain] Building {hops}-hop BF16+INT4 checkpoint-diff chain on {} ({device:?}, {dtype:?}, optim={optim}, probe H={local_steps})...",
+                spec.name
+            );
+            let mut cluster = launch_cluster(
+                "audit_chain_opt_a",
+                spec.clone(),
+                scheduler,
+                micro_batch,
+                seq_len,
+                device,
+                dtype,
+                20.0,
+                SaveDType::Bf16,
+                0.05,
+            )
+            .await?;
+            cluster.agg.verify_cfg.force_spot_audit = false;
+            if opt_mode != cg_engine::HostOptimMode::AdamW {
+                cluster.agg.set_optimizer_mode(opt_mode, None, None);
+            }
+
+            let mut worker = VolunteerWorker::new(
+                "vol-audit-chain",
+                &cluster.coord_url,
+                spec.clone(),
+                device,
+                dtype,
+                20 * 1024 * 1024 * 1024,
+                micro_batch,
+                seq_len,
+                2000.0,
+                false,
+            )?;
+            if opt_mode != cg_engine::HostOptimMode::AdamW {
+                worker.engine.set_optimizer_mode(opt_mode, None, None);
+            }
+
+            // Advance server from step 0 -> step `hops` via real accepted rounds so the store
+            // contains both checkpoints/step_{hops}/model.safetensors (BF16) and every real
+            // CGPT2 INT4 diff edge diffs/step_{k}_to_{k+1}.cgpt2!
+            for r in 0..hops {
+                let _ = worker.run_one_round(None).await?;
+                let tick = cluster.agg.process_pending_once().await?;
+                if tick.accepted != 1 {
+                    bail!("audit-chain setup round {} rejected: {:?}", r + 1, tick.verdicts);
+                }
+            }
+            let target_step = cluster.agg.outer.global_step;
+            if target_step != hops {
+                bail!("expected global_step={hops}, got {target_step}");
+            }
+
+            // Freeze server at target_step (no intervening merges!) and snapshot exact FP32 master.
+            let target_master: BTreeMap<String, Vec<f32>> = cluster
+                .agg
+                .outer
+                .master
+                .iter()
+                .map(|(k, v)| (k.clone(), (**v).clone()))
+                .collect();
+
+            // Path A: Full BF16 checkpoint at target_step (0 diff hops)
+            let full_ckpt_bytes = cluster
+                .agg
+                .store
+                .get_bytes(&format!("checkpoints/step_{target_step}/model.safetensors"))
+                .await?;
+            let path_a_weights = decode_hf_safetensors_bytes(&full_ckpt_bytes, &spec)?;
+
+            // Path B: BF16 checkpoint at step 0 + exact `hops` sequential CGPT2 INT4 diffs!
+            let base0_bytes = cluster
+                .agg
+                .store
+                .get_bytes("checkpoints/step_0/model.safetensors")
+                .await?;
+            let mut path_b_weights = decode_hf_safetensors_bytes(&base0_bytes, &spec)?;
+            let mut applied_hops = 0u64;
+            for h in 0..target_step {
+                let diff_bytes = cluster
+                    .agg
+                    .store
+                    .get_bytes(&format!("diffs/step_{h}_to_{}.cgpt2", h + 1))
+                    .await?;
+                let next_s = apply_checkpoint_diff(&mut path_b_weights, &diff_bytes, h, &spec_sha)?;
+                if next_s != h + 1 {
+                    bail!("diff hop {h} landed on step {next_s}");
+                }
+                applied_hops += 1;
+            }
+
+            let probe_shard = TokenShard::synthetic_structured(
+                spec.vocab_size as u32,
+                32768,
+                7777,
+                "audit-chain-probe",
+            )?;
+            let grad_accum = 2usize;
+            let tokens_per_micro = (micro_batch * seq_len) as u64;
+
+            let run_local_h = |eng: &mut cg_model_burn::BurnComputeEngine,
+                               start_w: &BTreeMap<String, Vec<f32>>|
+             -> Result<(BTreeMap<String, Vec<f32>>, u32, u64)> {
+                let ns0 = eng.optimizer_ns_calls();
+                eng.reload_weights(start_w)?;
+                let mut offset = 0u64;
+                let mut committed = 0u32;
+                for _ in 0..local_steps {
+                    eng.zero_grads();
+                    for _ in 0..grad_accum {
+                        let b = probe_shard.sample_microbatch(offset, micro_batch, seq_len);
+                        offset = offset.wrapping_add(tokens_per_micro);
+                        let _ = eng.forward_backward_microbatch(&b, micro_batch, seq_len)?;
+                    }
+                    let orep = eng.optimizer_step(1.0 / (grad_accum as f32))?;
+                    if orep.skipped_overflow {
+                        bail!("unexpected skipped_overflow in audit-chain probe");
+                    }
+                    committed += 1;
+                }
+                let end_w = eng.export_master_weights();
+                let delta = compute_pseudo_gradient(start_w, &end_w)?;
+                let ns_d = eng.optimizer_ns_calls().saturating_sub(ns0);
+                Ok((delta, committed, ns_d))
+            };
+
+            // Precompute canonical server-master replay ONCE from frozen FP32 target_master!
+            let (server_master_replay_delta, server_committed, server_ns_delta) =
+                run_local_h(&mut cluster.agg.engine, &target_master)?;
+
+            let eval_path = |label: &str,
+                             hop_count: u64,
+                             start_w: &BTreeMap<String, Vec<f32>>,
+                             w_eng: &mut cg_model_burn::BurnComputeEngine,
+                             v_eng: &mut cg_model_burn::BurnComputeEngine|
+             -> Result<serde_json::Value> {
+                let mut diff_sq = 0.0_f64;
+                let mut ref_sq = 0.0_f64;
+                let mut train_diff_sq = 0.0_f64;
+                let mut train_ref_sq = 0.0_f64;
+                let mut max_abs = 0.0_f32;
+                for (k, rv) in &target_master {
+                    let sv = &start_w[k];
+                    let is_train = !spec.is_param_frozen(k);
+                    for (&a, &b) in sv.iter().zip(rv.iter()) {
+                        let d = (a - b) as f64;
+                        let r = b as f64;
+                        diff_sq += d * d;
+                        ref_sq += r * r;
+                        if is_train {
+                            train_diff_sq += d * d;
+                            train_ref_sq += r * r;
+                        }
+                        max_abs = max_abs.max((a - b).abs());
+                    }
+                }
+                let base_rel_err = diff_sq.sqrt() / ref_sq.sqrt().max(1e-12);
+                let base_rel_err_trainable =
+                    train_diff_sq.sqrt() / train_ref_sq.sqrt().max(1e-12);
+
+                let (raw_worker_delta, worker_committed, worker_ns_delta) =
+                    run_local_h(w_eng, start_w)?;
+                let (same_start_replay_delta, same_committed, _) = run_local_h(v_eng, start_w)?;
+
+                let blob = encode_cgpt2(
+                    &raw_worker_delta,
+                    target_step,
+                    &spec_sha,
+                    local_steps,
+                    u64::from(local_steps) * u64::from(tokens_per_step),
+                    &Cgpt2EncodeConfig::default(),
+                )?;
+                let decoded_packet = decode_cgpt2(&blob)?.tensors;
+
+                let cos1_raw_vs_same_start =
+                    global_cosine(&raw_worker_delta, &same_start_replay_delta)?;
+                let cos2_packet_vs_raw = global_cosine(&decoded_packet, &raw_worker_delta)?;
+                let cos3_packet_vs_server_master =
+                    global_cosine(&decoded_packet, &server_master_replay_delta)?;
+                let cos_raw_vs_server_master =
+                    global_cosine(&raw_worker_delta, &server_master_replay_delta)?;
+
+                Ok(json!({
+                    "path": label,
+                    "diff_hops": hop_count,
+                    "base_rel_err": base_rel_err,
+                    "base_rel_err_trainable": base_rel_err_trainable,
+                    "base_max_abs_diff": max_abs,
+                    "worker_committed_updates": worker_committed,
+                    "same_start_committed_updates": same_committed,
+                    "worker_ns_calls_delta": worker_ns_delta,
+                    "cgpt2_packet_bytes": blob.len(),
+                    "cos1_raw_vs_same_start_replay": cos1_raw_vs_same_start,
+                    "cos2_packet_vs_raw_worker": cos2_packet_vs_raw,
+                    "cos_raw_vs_server_master_replay": cos_raw_vs_server_master,
+                    "cos3_packet_vs_server_master_replay": cos3_packet_vs_server_master,
+                    "passes_095_gate": cos3_packet_vs_server_master.is_finite()
+                        && cos3_packet_vs_server_master >= 0.95,
+                }))
+            };
+
+            let res_full = eval_path(
+                "full_bf16_ckpt",
+                0,
+                &path_a_weights,
+                &mut worker.engine,
+                &mut cluster.agg.engine,
+            )?;
+            let res_diff = eval_path(
+                "diff_chain_int4",
+                applied_hops,
+                &path_b_weights,
+                &mut worker.engine,
+                &mut cluster.agg.engine,
+            )?;
+
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "experiment": "astra_009_sec3_audit_chain_replay_integrity",
+                    "preset": spec.name,
+                    "device": format!("{device:?}"),
+                    "dtype": format!("{dtype:?}"),
+                    "checkpoint_dtype": "Bf16",
+                    "worker_optim_mode": worker.engine.optimizer_mode_label(),
+                    "verifier_optim_mode": cluster.agg.engine.optimizer_mode_label(),
+                    "target_step": target_step,
+                    "hops": applied_hops,
+                    "probe_local_steps_H": local_steps,
+                    "grad_accum": grad_accum,
+                    "server_master_committed_updates": server_committed,
+                    "server_master_ns_calls_delta": server_ns_delta,
+                    "paths": [res_full, res_diff],
                     "total_wall_secs": (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0,
                 }))?
             );

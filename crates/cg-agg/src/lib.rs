@@ -13,7 +13,10 @@ use cg_proto::{
     PendingDeltaJob, TicketVerifier, VerificationLayer, unix_now_secs,
 };
 use cg_storage::{DataPlaneStore, http_get_bytes};
-use cg_verify::{OuterNesterovState, VerifyConfig, should_spot_audit, verify_submission_3layer};
+use cg_verify::{
+    OuterNesterovState, VerifyConfig, VerifySubmissionOutcome, should_spot_audit,
+    verify_submission_3layer_checked,
+};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone)]
@@ -21,6 +24,10 @@ pub struct AggTickReport {
     pub processed: usize,
     pub accepted: usize,
     pub rejected: usize,
+    pub deferred: usize,
+    pub audit_selected: usize,
+    pub audit_completed: usize,
+    pub deferred_reasons: Vec<(String, String)>,
     pub verdicts: Vec<DeltaVerdict>,
     pub new_global_step: u64,
     pub heldout_loss: Option<f64>,
@@ -44,6 +51,9 @@ pub struct AggRunner {
     pub total_tokens_trained: u64,
     pub total_accepted: u64,
     pub total_rejected: u64,
+    pub total_deferred: u64,
+    pub total_audits_selected: u64,
+    pub total_audits_completed: u64,
 }
 
 impl AggRunner {
@@ -126,6 +136,9 @@ impl AggRunner {
             total_tokens_trained: 0,
             total_accepted: 0,
             total_rejected: 0,
+            total_deferred: 0,
+            total_audits_selected: 0,
+            total_audits_completed: 0,
         })
     }
 
@@ -174,6 +187,10 @@ impl AggRunner {
                 processed: 0,
                 accepted: 0,
                 rejected: 0,
+                deferred: 0,
+                audit_selected: 0,
+                audit_completed: 0,
+                deferred_reasons: Vec::new(),
                 verdicts: Vec::new(),
                 new_global_step: self.outer.global_step,
                 heldout_loss: None,
@@ -182,6 +199,9 @@ impl AggRunner {
         }
 
         let mut verdicts = Vec::with_capacity(jobs.len());
+        let mut deferred_reasons: Vec<(String, String)> = Vec::new();
+        let mut audit_selected = 0usize;
+        let mut audit_completed = 0usize;
         let mut accepted_payloads: Vec<(BTreeMap<String, Vec<f32>>, u64, f64, u64)> = Vec::new();
         let mut shard_cache: BTreeMap<String, TokenShard> = BTreeMap::new();
 
@@ -269,6 +289,9 @@ impl AggRunner {
                 job.volunteer_accepted_rounds,
                 self.verify_cfg.force_spot_audit,
             );
+            if will_audit {
+                audit_selected += 1;
+            }
             if will_audit && !shard_cache.contains_key(&job.signed_ticket.ticket.shard_key) {
                 if let Ok(sbytes) = http_get_bytes(&self.http, &job.shard_download_url).await {
                     if let Ok(shard) = TokenShard::decode_bytes(&sbytes) {
@@ -278,7 +301,7 @@ impl AggRunner {
             }
             let audit_shard = shard_cache.get(&job.signed_ticket.ticket.shard_key);
 
-            let verdict = verify_submission_3layer(
+            match verify_submission_3layer_checked(
                 &mut self.engine,
                 &job.submission_id,
                 &job.signed_ticket,
@@ -292,23 +315,57 @@ impl AggRunner {
                 job.volunteer_trust,
                 job.volunteer_accepted_rounds,
                 &self.verify_cfg,
-            );
-
-            if verdict.accepted {
-                accepted_payloads.push((
-                    decoded.tensors,
-                    job.signed_ticket.ticket.base_step,
-                    verdict.effective_weight,
-                    job.signed_ticket.ticket.total_tokens(),
-                ));
+            ) {
+                VerifySubmissionOutcome::Verdict(verdict) => {
+                    if will_audit && verdict.spot_audit_cosine.is_some() {
+                        audit_completed += 1;
+                    }
+                    if verdict.accepted {
+                        accepted_payloads.push((
+                            decoded.tensors,
+                            job.signed_ticket.ticket.base_step,
+                            verdict.effective_weight,
+                            job.signed_ticket.ticket.total_tokens(),
+                        ));
+                    }
+                    verdicts.push(verdict);
+                }
+                VerifySubmissionOutcome::Deferred {
+                    submission_id,
+                    reason,
+                    ..
+                } => {
+                    // Astra idea_016: leave pending on cg-coord; zero merge, zero token credit,
+                    // zero rejection count or trust penalty.
+                    deferred_reasons.push((submission_id, reason));
+                }
             }
-            verdicts.push(verdict);
         }
 
         let n_acc = accepted_payloads.len();
         let n_rej = verdicts.len() - n_acc;
+        let n_def = deferred_reasons.len();
         self.total_accepted += n_acc as u64;
         self.total_rejected += n_rej as u64;
+        self.total_deferred += n_def as u64;
+        self.total_audits_selected += audit_selected as u64;
+        self.total_audits_completed += audit_completed as u64;
+
+        if verdicts.is_empty() {
+            return Ok(AggTickReport {
+                processed: 0,
+                accepted: 0,
+                rejected: 0,
+                deferred: n_def,
+                audit_selected,
+                audit_completed,
+                deferred_reasons,
+                verdicts,
+                new_global_step: self.outer.global_step,
+                heldout_loss: None,
+                heldout_ppl: None,
+            });
+        }
 
         let mut new_ckpt_key = None;
         let mut new_ckpt_sha = None;
@@ -407,6 +464,10 @@ impl AggRunner {
             processed: verdicts.len(),
             accepted: n_acc,
             rejected: n_rej,
+            deferred: n_def,
+            audit_selected,
+            audit_completed,
+            deferred_reasons,
             verdicts,
             new_global_step: self.outer.global_step,
             heldout_loss,

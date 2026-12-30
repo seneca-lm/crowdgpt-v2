@@ -3582,7 +3582,9 @@ pub fn fast_matmul_2d(a: BurnTensor<2>, b: BurnTensor<2>) -> BurnTensor<2> {
 /// Mixed-precision 2D GEMM with FP32 destination: `out_f32 = a @ b` (`a, b` in `BF16`/`F16`/`F32`).
 /// Runs on BF16/F16 Tensor Cores (`hipblasGemmEx` / `cublasGemmEx`) while writing exact FP32 output.
 pub fn fast_matmul_2d_mixed_f32_out(a: BurnTensor<2>, b: BurnTensor<2>) -> BurnTensor<2> {
+    #[cfg_attr(not(any(feature = "rocm", feature = "cuda")), allow(unused_variables))]
     let [m, k] = a.dims();
+    #[cfg_attr(not(any(feature = "rocm", feature = "cuda")), allow(unused_variables))]
     let [bk, n] = b.dims();
     debug_assert_eq!(k, bk);
     #[cfg(any(feature = "rocm", feature = "cuda"))]

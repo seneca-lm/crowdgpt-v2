@@ -20,6 +20,7 @@ metal = ["cg-agg/metal", "cg-client/metal", "cg-model-burn/metal"]
 anyhow.workspace = true
 cg-agg = { path = "../../crates/cg-agg", default-features = false }
 cg-client = { path = "../../crates/cg-client", default-features = false }
+cg-codec = { path = "../../crates/cg-codec" }
 cg-coord = { path = "../../crates/cg-coord" }
 cg-data = { path = "../../crates/cg-data" }
 cg-engine = { path = "../../crates/cg-engine" }
