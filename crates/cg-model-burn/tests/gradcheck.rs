@@ -800,7 +800,7 @@ fn test_v18_gqa_output_gate_step0_identity_and_fp64_gradcheck() {
         }
     }
     let mut eng_g = build_cpu_engine(&gate_spec, gate_core.clone(), base_engram.clone(), batch, seq_len);
-    eng_g.forward_backward_microbatch(&tokens, batch, seq_len).unwrap();
+    let rep_full = eng_g.forward_backward_microbatch(&tokens, batch, seq_len).unwrap();
     let g_map = eng_g.download_gpu_grads_f32();
     let argmax_abs = |v: &[f32]| -> usize {
         v.iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).map(|(i, _)| i).unwrap_or(0)
@@ -819,13 +819,12 @@ fn test_v18_gqa_output_gate_step0_identity_and_fp64_gradcheck() {
     let exit1_key = "exit_blocks.1.o_gate_proj.weight";
     let mut eng_suf_active = build_cpu_engine(&gate_spec, gate_core.clone(), base_engram.clone(), batch, seq_len);
     eng_suf_active.set_ckpt_stages(14);
-    let loss_full = eng_g.eval_loss_only(&tokens, batch, seq_len).unwrap();
     let rep_suf = eng_suf_active.forward_backward_microbatch(&tokens, batch, seq_len).unwrap();
     assert!(
-        (rep_suf.loss - loss_full).abs() < 1e-5,
+        (rep_suf.total_loss - rep_full.total_loss).abs() < 1e-5,
         "Live-suffix gated loss diverged from full fused path: suf={} full={}",
-        rep_suf.loss,
-        loss_full
+        rep_suf.total_loss,
+        rep_full.total_loss
     );
     let g_suf = eng_suf_active.download_gpu_grads_f32();
     for check_key in [
