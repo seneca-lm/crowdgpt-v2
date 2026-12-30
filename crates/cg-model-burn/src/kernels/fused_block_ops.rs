@@ -5446,10 +5446,367 @@ pub fn fused_sum_dim0_2d(x: BurnTensor<2>) -> BurnTensor<1> {
     cast_to(x, DType::F32).sum_dim(0).reshape([c])
 }
 
+// ============================================================================
+// Fused Crowd-v1.8 Per-Head GQA Output Gate (`2 * sigmoid(z1 @ Wg^T)`)
+// Replaces 14 unfused Burn ops + 96 MiB FP32 casts per GQA block!
+// Portability: <= 5 storage buffers, <= 512 B SMEM, subgroup-free tree reduction.
+// ============================================================================
+
+#[cube(launch)]
+fn gqa_o_gate_fwd_kernel<E: Float>(
+    a_pre: &Tensor<E>,        // [N * nh * hd] flat
+    g_pre: &Tensor<f32>,      // [N * nh] flat
+    o_out: &mut Tensor<E>,    // [N * nh * hd] flat
+    g_sig_out: &mut Tensor<f32>, // [N * nh] flat
+    hd: u32,
+    #[define(E)] _dtype: ElemType,
+) {
+    let block_id = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
+    let idx = block_id * 256usize + (UNIT_POS_X as usize);
+    let total = a_pre.shape(0);
+    if idx < total {
+        let hd_u = hd as usize;
+        let pair = idx / hd_u;
+        let d = idx - pair * hd_u;
+        let s = f32::new(1.0_f32) / (f32::new(1.0_f32) + (-g_pre[pair]).exp());
+        if d == 0usize {
+            g_sig_out[pair] = s;
+        }
+        let val = f32::cast_from(a_pre[idx]) * (f32::new(2.0_f32) * s);
+        o_out[idx] = E::cast_from(val);
+    }
+}
+
+#[cube(launch)]
+fn gqa_o_gate_apply_kernel<E: Float>(
+    a_pre: &Tensor<E>,   // [N * nh * hd] flat
+    g_sig: &Tensor<f32>, // [N * nh] flat
+    o_out: &mut Tensor<E>, // [N * nh * hd] flat
+    hd: u32,
+    #[define(E)] _dtype: ElemType,
+) {
+    let block_id = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
+    let idx = block_id * 256usize + (UNIT_POS_X as usize);
+    let total = a_pre.shape(0);
+    if idx < total {
+        let pair = idx / (hd as usize);
+        let val = f32::cast_from(a_pre[idx]) * (f32::new(2.0_f32) * g_sig[pair]);
+        o_out[idx] = E::cast_from(val);
+    }
+}
+
+#[cube(launch)]
+fn gqa_o_gate_bwd_kernel<E: Float>(
+    d_o: &Tensor<E>,           // [N * nh * hd] flat
+    a_pre: &Tensor<E>,         // [N * nh * hd] flat
+    g_sig: &Tensor<f32>,       // [N * nh] flat
+    d_a_out: &mut Tensor<E>,   // [N * nh * hd] flat
+    d_g_pre: &mut Tensor<f32>, // [N * nh] flat
+    hd: u32,
+    #[define(E)] _dtype: ElemType,
+) {
+    let pair = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
+    let n_pairs = g_sig.shape(0);
+    if pair >= n_pairs {
+        terminate!();
+    }
+    let tid = UNIT_POS_X as usize;
+    let hd_u = hd as usize;
+    let base = pair * hd_u;
+    let s = g_sig[pair];
+    let g2 = f32::new(2.0_f32) * s;
+
+    let mut acc = f32::new(0.0_f32);
+    let mut d = tid;
+    while d < hd_u {
+        let do_v = f32::cast_from(d_o[base + d]);
+        let ap_v = f32::cast_from(a_pre[base + d]);
+        d_a_out[base + d] = E::cast_from(do_v * g2);
+        acc = acc + do_v * ap_v;
+        d += 128usize;
+    }
+
+    let mut smem = Shared::<[f32]>::new_slice(128usize);
+    smem[tid] = acc;
+    sync_cube();
+
+    let mut stride = 64usize;
+    while stride > 0usize {
+        if tid < stride {
+            smem[tid] = smem[tid] + smem[tid + stride];
+        }
+        sync_cube();
+        stride /= 2usize;
+    }
+    if tid == 0usize {
+        d_g_pre[pair] = smem[0usize] * (g2 * (f32::new(1.0_f32) - s));
+    }
+}
+
+/// Fused v1.8 GQA output gate forward: computes `(o_in [N, nh*hd] in dt, g_sig [N, nh] f32)`
+/// from `(a_pre [N, nh*hd] in dt, g_pre [N, nh] f32)` in ONE coalesced launch!
+pub fn fused_gqa_o_gate_fwd(
+    a_pre: BurnTensor<2>,
+    g_pre: BurnTensor<2>,
+    nh: usize,
+    hd: usize,
+) -> (BurnTensor<2>, BurnTensor<2>) {
+    let [n, d_all] = a_pre.dims();
+    debug_assert_eq!(d_all, nh * hd);
+    let dt = a_pre.dtype();
+    let a_flat = a_pre.reshape([n * d_all]);
+    let g_flat = g_pre.reshape([n * nh]);
+
+    if a_flat.clone().try_into_primitive::<Cube>().is_ok()
+        && g_flat.clone().try_into_primitive::<Cube>().is_ok()
+    {
+        let a_ft = a_flat.try_into_primitive::<Cube>().unwrap();
+        let g_ft = g_flat.try_into_primitive::<Cube>().unwrap();
+        let client = a_ft.client.clone();
+        let stream = StreamId::current();
+        let (a_ir, g_ir) = (a_ft.into_ir(), g_ft.into_ir());
+        let out_o_ir = TensorIr::uninit(client.create_empty_handle(), Shape::new([n * d_all]), dt);
+        let out_s_ir = TensorIr::uninit(client.create_empty_handle(), Shape::new([n * nh]), DType::F32);
+        let (oo_id, os_id) = (out_o_ir.id, out_s_ir.id);
+        let op_ir = OperationIr::Custom(CustomOpIr::new(
+            "cg_gqa_o_gate_fwd",
+            &[a_ir.clone(), g_ir.clone()],
+            &[out_o_ir, out_s_ir],
+        ));
+        let mut outs = client.register(
+            stream,
+            op_ir,
+            OperationFn(move |handles: &mut CubeHandleContainer| {
+                let a_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&a_ir));
+                let g_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&g_ir));
+                let c_client = a_c.client.clone();
+                let c_dev = a_c.device.clone();
+                let o_c = empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new([n * d_all]), dt);
+                let s_c = empty_device_dtype(c_client.clone(), c_dev, Shape::new([n * nh]), DType::F32);
+                let blocks = (n * d_all + 255) / 256;
+                gqa_o_gate_fwd_kernel::launch(
+                    &c_client,
+                    grid_2d(blocks),
+                    CubeDim::new_1d(256),
+                    a_c.into_tensor_arg(),
+                    g_c.into_tensor_arg(),
+                    o_c.clone().into_tensor_arg(),
+                    s_c.clone().into_tensor_arg(),
+                    hd as u32,
+                    dtype_to_storage_type(dt),
+                );
+                handles.register_float_tensor::<CubeBackend>(&oo_id, o_c);
+                handles.register_float_tensor::<CubeBackend>(&os_id, s_c);
+                Ok(())
+            }),
+        );
+        let g_sig = BurnTensor::<1>::from_primitive::<Cube>(outs.pop().unwrap()).reshape([n, nh]);
+        let o_in = BurnTensor::<1>::from_primitive::<Cube>(outs.pop().unwrap()).reshape([n, d_all]);
+        return (o_in, g_sig);
+    }
+
+    let g_sig = sigmoid(g_flat.reshape([n, nh]));
+    let g_head = g_sig.clone().mul_scalar(2.0).reshape([n, nh, 1]);
+    let o_in = cast_to(
+        cast_to(a_flat.reshape([n, nh, hd]), DType::F32)
+            .mul(g_head)
+            .reshape([n, d_all]),
+        dt,
+    );
+    (o_in, g_sig)
+}
+
+/// Fast recompute `o_in = a_pre * (2 * g_sig)` in ONE coalesced launch during GQA backward.
+pub fn fused_gqa_o_gate_apply(
+    a_pre: BurnTensor<2>,
+    g_sig: BurnTensor<2>,
+    nh: usize,
+    hd: usize,
+) -> BurnTensor<2> {
+    let [n, d_all] = a_pre.dims();
+    debug_assert_eq!(d_all, nh * hd);
+    let dt = a_pre.dtype();
+    let a_flat = a_pre.reshape([n * d_all]);
+    let s_flat = g_sig.reshape([n * nh]);
+
+    if a_flat.clone().try_into_primitive::<Cube>().is_ok()
+        && s_flat.clone().try_into_primitive::<Cube>().is_ok()
+    {
+        let a_ft = a_flat.try_into_primitive::<Cube>().unwrap();
+        let s_ft = s_flat.try_into_primitive::<Cube>().unwrap();
+        let client = a_ft.client.clone();
+        let stream = StreamId::current();
+        let (a_ir, s_ir) = (a_ft.into_ir(), s_ft.into_ir());
+        let out_o_ir = TensorIr::uninit(client.create_empty_handle(), Shape::new([n * d_all]), dt);
+        let oo_id = out_o_ir.id;
+        let op_ir = OperationIr::Custom(CustomOpIr::new(
+            "cg_gqa_o_gate_apply",
+            &[a_ir.clone(), s_ir.clone()],
+            &[out_o_ir],
+        ));
+        let mut outs = client.register(
+            stream,
+            op_ir,
+            OperationFn(move |handles: &mut CubeHandleContainer| {
+                let a_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&a_ir));
+                let s_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&s_ir));
+                let c_client = a_c.client.clone();
+                let c_dev = a_c.device.clone();
+                let o_c = empty_device_dtype(c_client.clone(), c_dev, Shape::new([n * d_all]), dt);
+                let blocks = (n * d_all + 255) / 256;
+                gqa_o_gate_apply_kernel::launch(
+                    &c_client,
+                    grid_2d(blocks),
+                    CubeDim::new_1d(256),
+                    a_c.into_tensor_arg(),
+                    s_c.into_tensor_arg(),
+                    o_c.clone().into_tensor_arg(),
+                    hd as u32,
+                    dtype_to_storage_type(dt),
+                );
+                handles.register_float_tensor::<CubeBackend>(&oo_id, o_c);
+                Ok(())
+            }),
+        );
+        return BurnTensor::<1>::from_primitive::<Cube>(outs.pop().unwrap()).reshape([n, d_all]);
+    }
+
+    let g_head = s_flat.reshape([n, nh, 1]).mul_scalar(2.0);
+    cast_to(
+        cast_to(a_flat.reshape([n, nh, hd]), DType::F32)
+            .mul(g_head)
+            .reshape([n, d_all]),
+        dt,
+    )
+}
+
+/// Fused v1.8 GQA output gate backward: computes `(d_a_pre [N, nh*hd] in dt, d_g_pre [N, nh] f32)`
+/// in ONE launch with 0 temporary 24 MiB FP32 allocations!
+pub fn fused_gqa_o_gate_bwd(
+    d_o: BurnTensor<2>,
+    a_pre: BurnTensor<2>,
+    g_sig: BurnTensor<2>,
+    nh: usize,
+    hd: usize,
+) -> (BurnTensor<2>, BurnTensor<2>) {
+    let [n, d_all] = d_o.dims();
+    debug_assert_eq!(d_all, nh * hd);
+    let dt = d_o.dtype();
+    let do_flat = d_o.reshape([n * d_all]);
+    let a_flat = a_pre.reshape([n * d_all]);
+    let s_flat = g_sig.reshape([n * nh]);
+
+    if do_flat.clone().try_into_primitive::<Cube>().is_ok()
+        && a_flat.clone().try_into_primitive::<Cube>().is_ok()
+        && s_flat.clone().try_into_primitive::<Cube>().is_ok()
+    {
+        let do_ft = do_flat.try_into_primitive::<Cube>().unwrap();
+        let a_ft = a_flat.try_into_primitive::<Cube>().unwrap();
+        let s_ft = s_flat.try_into_primitive::<Cube>().unwrap();
+        let client = do_ft.client.clone();
+        let stream = StreamId::current();
+        let (do_ir, a_ir, s_ir) = (do_ft.into_ir(), a_ft.into_ir(), s_ft.into_ir());
+        let out_da_ir = TensorIr::uninit(client.create_empty_handle(), Shape::new([n * d_all]), dt);
+        let out_dg_ir = TensorIr::uninit(client.create_empty_handle(), Shape::new([n * nh]), DType::F32);
+        let (oda_id, odg_id) = (out_da_ir.id, out_dg_ir.id);
+        let op_ir = OperationIr::Custom(CustomOpIr::new(
+            "cg_gqa_o_gate_bwd",
+            &[do_ir.clone(), a_ir.clone(), s_ir.clone()],
+            &[out_da_ir, out_dg_ir],
+        ));
+        let mut outs = client.register(
+            stream,
+            op_ir,
+            OperationFn(move |handles: &mut CubeHandleContainer| {
+                let do_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&do_ir));
+                let a_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&a_ir));
+                let s_c = into_contiguous(handles.get_float_tensor::<CubeBackend>(&s_ir));
+                let c_client = do_c.client.clone();
+                let c_dev = do_c.device.clone();
+                let da_c = empty_device_dtype(c_client.clone(), c_dev.clone(), Shape::new([n * d_all]), dt);
+                let dg_c = empty_device_dtype(c_client.clone(), c_dev, Shape::new([n * nh]), DType::F32);
+                gqa_o_gate_bwd_kernel::launch(
+                    &c_client,
+                    grid_2d(n * nh),
+                    CubeDim::new_1d(128),
+                    do_c.into_tensor_arg(),
+                    a_c.into_tensor_arg(),
+                    s_c.into_tensor_arg(),
+                    da_c.clone().into_tensor_arg(),
+                    dg_c.clone().into_tensor_arg(),
+                    hd as u32,
+                    dtype_to_storage_type(dt),
+                );
+                handles.register_float_tensor::<CubeBackend>(&oda_id, da_c);
+                handles.register_float_tensor::<CubeBackend>(&odg_id, dg_c);
+                Ok(())
+            }),
+        );
+        let d_g_pre = BurnTensor::<1>::from_primitive::<Cube>(outs.pop().unwrap()).reshape([n, nh]);
+        let d_a = BurnTensor::<1>::from_primitive::<Cube>(outs.pop().unwrap()).reshape([n, d_all]);
+        return (d_a, d_g_pre);
+    }
+
+    let g_sig_2d = s_flat.reshape([n, nh]);
+    let g_head = g_sig_2d.clone().mul_scalar(2.0).reshape([n, nh, 1]);
+    let do_3d = cast_to(do_flat.reshape([n, nh, hd]), DType::F32);
+    let a_3d = cast_to(a_flat.reshape([n, nh, hd]), DType::F32);
+    let d_a = cast_to(do_3d.clone().mul(g_head).reshape([n, d_all]), dt);
+    let d_g_head = do_3d.mul(a_3d).sum_dim(2).reshape([n, nh]);
+    let d_g_pre = d_g_head
+        .mul(g_sig_2d.clone())
+        .mul(g_sig_2d.neg().add_scalar(1.0))
+        .mul_scalar(2.0);
+    (d_a, d_g_pre)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::fused_sum_dim0_2d;
+    use super::{fused_gqa_o_gate_apply, fused_gqa_o_gate_bwd, fused_gqa_o_gate_fwd, fused_sum_dim0_2d};
     use burn::tensor::{Device, Tensor as BurnTensor, TensorData};
+
+    #[test]
+    fn fused_gqa_o_gate_matches_fp64_reference() {
+        let dev = Device::flex();
+        let (n, nh, hd) = (7usize, 5usize, 16usize);
+        let a_vals: Vec<f32> = (0..n * nh * hd).map(|i| ((i as f32) * 0.13 - 1.0).sin()).collect();
+        let g_vals: Vec<f32> = (0..n * nh).map(|i| ((i as f32) * 0.37 - 0.5).cos() * 1.4).collect();
+        let do_vals: Vec<f32> = (0..n * nh * hd).map(|i| ((i as f32) * 0.29 + 0.2).cos()).collect();
+
+        let a_t = BurnTensor::<2>::from_data(TensorData::new(a_vals.clone(), [n, nh * hd]), &dev);
+        let g_t = BurnTensor::<2>::from_data(TensorData::new(g_vals.clone(), [n, nh]), &dev);
+        let do_t = BurnTensor::<2>::from_data(TensorData::new(do_vals.clone(), [n, nh * hd]), &dev);
+
+        let (o_t, sig_t) = fused_gqa_o_gate_fwd(a_t.clone(), g_t, nh, hd);
+        let o_app = fused_gqa_o_gate_apply(a_t.clone(), sig_t.clone(), nh, hd);
+        let (da_t, dg_t) = fused_gqa_o_gate_bwd(do_t, a_t, sig_t.clone(), nh, hd);
+
+        let o_got: Vec<f32> = o_t.into_data().try_to_vec().unwrap();
+        let o_app_got: Vec<f32> = o_app.into_data().try_to_vec().unwrap();
+        let sig_got: Vec<f32> = sig_t.into_data().try_to_vec().unwrap();
+        let da_got: Vec<f32> = da_t.into_data().try_to_vec().unwrap();
+        let dg_got: Vec<f32> = dg_t.into_data().try_to_vec().unwrap();
+
+        for row in 0..n {
+            for h in 0..nh {
+                let p = row * nh + h;
+                let s = 1.0_f64 / (1.0 + (-f64::from(g_vals[p])).exp());
+                assert!((f64::from(sig_got[p]) - s).abs() < 1e-6);
+                let mut dot = 0.0_f64;
+                for d in 0..hd {
+                    let idx = p * hd + d;
+                    let exp_o = f64::from(a_vals[idx]) * 2.0 * s;
+                    let exp_da = f64::from(do_vals[idx]) * 2.0 * s;
+                    assert!((f64::from(o_got[idx]) - exp_o).abs() < 1e-5);
+                    assert!((f64::from(o_app_got[idx]) - exp_o).abs() < 1e-5);
+                    assert!((f64::from(da_got[idx]) - exp_da).abs() < 1e-5);
+                    dot += f64::from(do_vals[idx]) * f64::from(a_vals[idx]);
+                }
+                let exp_dg = dot * 2.0 * s * (1.0 - s);
+                assert!((f64::from(dg_got[p]) - exp_dg).abs() < 1e-4);
+            }
+        }
+    }
 
     #[test]
     fn fused_sum_dim0_2d_matches_cpu_reference() {

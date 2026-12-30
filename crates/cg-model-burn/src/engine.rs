@@ -12,7 +12,8 @@ use crate::kernels::fused_attn::{
 use crate::kernels::fused_block_ops::{
     cast_to, empty_uninit_1d_like, fused_add_rmsnorm_film_fwd, fused_dn_ab_gates_bwd,
     fused_dn_ab_gates_fwd, fused_dn_out_bwd, fused_dn_out_fwd, fused_dn_pre_bwd, fused_dn_pre_fwd,
-    fused_embedding_bwd_add_f32, fused_gqa_qk_norm_rope_fwd, fused_gqa_qkv_bwd_prep,
+    fused_embedding_bwd_add_f32, fused_gqa_o_gate_apply, fused_gqa_o_gate_bwd,
+    fused_gqa_o_gate_fwd, fused_gqa_qk_norm_rope_fwd, fused_gqa_qkv_bwd_prep,
     fused_grad_accum_f32, fused_grad_accum_f32_scaled, fused_grad_accum_f32_scaled4,
     fused_heads_to_packed_col, fused_interleaved_rope, fused_norm_film_grad_accum,
     fused_packed_col_to_heads, fused_residual_add_f32, fused_rmsnorm_bwd,
@@ -2286,15 +2287,10 @@ impl BurnComputeEngine {
             fused_flash_attn_fwd_dt(q_rope, k_rope, v_in, nh, nk, cache.attn_tile, dt, save);
         let a_flat_c = fused_heads_to_packed_col(a_out_c, b, t, nh, hd);
         let (o_in_c, saved_g_sig) = if spec.gqa_output_gate {
-            // Identity-init per-head scalar output gate: 2 * sigmoid(z1 @ Wg), Wg=0 -> 1.0 at init!
+            // Fused v1.8 identity-init per-head output gate (`2 * sigmoid(z1 @ Wg)` in 1 launch!)
             let g_pre = linear_2d_fwd(z1_c.clone(), p("o_gate_proj.weight"), DType::F32); // [N, nh]
-            let g_sig = sigmoid(g_pre); // [N, nh]
-            let g_head = g_sig.clone().mul_scalar(2.0).reshape([n, nh, 1]);
-            let gated_f32 = cast_to(a_flat_c.clone(), DType::F32)
-                .reshape([n, nh, hd])
-                .mul(g_head)
-                .reshape([n, nh * hd]);
-            (cast_to(gated_f32, dt), if save { Some(g_sig) } else { None })
+            let (o_gated, g_sig) = fused_gqa_o_gate_fwd(a_flat_c.clone(), g_pre, nh, hd);
+            (o_gated, if save { Some(g_sig) } else { None })
         } else {
             (a_flat_c.clone(), None)
         };
@@ -2404,9 +2400,7 @@ impl BurnComputeEngine {
         let a_flat_pre = saved.a_flat_c.into_tensor();
         let z1_saved_c = saved.z1_c.into_tensor();
         let (d_a_flat_c, d_z1_gate_f32) = if let Some(g_sig) = saved.g_sig {
-            let g_head = g_sig.clone().mul_scalar(2.0).reshape([n, nh, 1]);
-            let a_pre_3d = cast_to(a_flat_pre.clone(), DType::F32).reshape([n, nh, hd]);
-            let o_in_c = cast_to(a_pre_3d.clone().mul(g_head.clone()).reshape([n, nh * hd]), dt);
+            let o_in_c = fused_gqa_o_gate_apply(a_flat_pre.clone(), g_sig.clone(), nh, hd);
             let d_o_in_c = self.linear_2d_bwd_accum(
                 &format!("{prefix}.o_proj.weight"),
                 d_h_c,
@@ -2414,13 +2408,8 @@ impl BurnComputeEngine {
                 w_o,
                 dt,
             );
-            let d_o_3d = cast_to(d_o_in_c, DType::F32).reshape([n, nh, hd]);
-            let d_a_pre_c = cast_to(d_o_3d.clone().mul(g_head).reshape([n, nh * hd]), dt);
-            let d_g_head = d_o_3d.mul(a_pre_3d).sum_dim(2).reshape([n, nh]); // [N, nh]
-            let d_g_pre = d_g_head
-                .mul(g_sig.clone())
-                .mul(g_sig.neg().add_scalar(1.0))
-                .mul_scalar(2.0);
+            let (d_a_pre_c, d_g_pre) =
+                fused_gqa_o_gate_bwd(d_o_in_c, a_flat_pre, g_sig, nh, hd);
             let w_og = self.gpu_params[&format!("{prefix}.o_gate_proj.weight")].clone();
             let dz1_g = self.linear_2d_bwd_accum(
                 &format!("{prefix}.o_gate_proj.weight"),
