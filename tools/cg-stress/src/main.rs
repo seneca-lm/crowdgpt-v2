@@ -1542,7 +1542,7 @@ async fn main() -> Result<()> {
             let max_frozen_delta = |spec: &ModelSpec, delta: &BTreeMap<String, Vec<f32>>| -> f32 {
                 let mut mx = 0.0_f32;
                 for (k, vals) in delta {
-                    if spec.is_param_frozen(k) {
+                    if spec.is_param_frozen(k) || k.ends_with(".moe.router.load_bias") {
                         for &v in vals {
                             mx = mx.max(v.abs());
                         }

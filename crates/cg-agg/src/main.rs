@@ -166,6 +166,17 @@ async fn main() -> Result<()> {
     if chosen_profile.id != cg_proto::PROFILE_ADAMW_V1.id {
         runner.engine.apply_inner_optim_profile(&chosen_profile)?;
     }
+    // Astra `idea_024`: fail closed at startup if realized storage/optimizer class does NOT
+    // match the coordinator's signed profile (prevents an FP32 verifier silently draining a Q8 queue!).
+    let realized_profile_id = runner.engine.active_optim_profile_id();
+    if realized_profile_id != chosen_profile.id {
+        bail!(
+            "crowdgpt-agg startup profile mismatch: coordinator requires '{}', but realized engine profile is '{}' (optim_mode='{}'); refusing to poll",
+            chosen_profile.id,
+            realized_profile_id,
+            runner.engine.optimizer_mode_label()
+        );
+    }
 
     loop {
         let tick = runner.process_pending_once().await?;

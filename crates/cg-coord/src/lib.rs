@@ -779,6 +779,23 @@ async fn handle_commit(
         )
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
+    // Astra `idea_022`: reject duplicate `submission_id` entries inside one commit batch
+    // BEFORE any lookup or write so a repeated row can never inflate `total_tokens_added`!
+    {
+        let mut seen = std::collections::HashSet::with_capacity(req.verdicts.len());
+        for v in &req.verdicts {
+            if !seen.insert(v.submission_id.as_str()) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!(
+                        "duplicate submission_id '{}' in commit batch rejected",
+                        v.submission_id
+                    ),
+                ));
+            }
+        }
+    }
+
     // Check ALL submissions in the batch BEFORE mutating anything (`idea_017` + Astra `#012` Sec 4!).
     let mut pending_indices: Vec<usize> = Vec::new();
     let mut terminal_count = 0usize;

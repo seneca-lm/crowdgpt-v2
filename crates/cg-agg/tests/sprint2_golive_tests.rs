@@ -1087,6 +1087,43 @@ async fn astra012_partial_overlap_commit_conflict_and_altered_hparam_profile_fai
         .await
         .unwrap();
     assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
+    let body_txt = resp.text().await.unwrap();
+    assert!(
+        body_txt.contains("partial-overlap"),
+        "expected partial-overlap conflict reason, got '{body_txt}'"
+    );
+
+    // 3. Astra `idea_022`: duplicate submission_id `[r2, r2]` in one commit batch MUST return
+    //    409 CONFLICT with ZERO mutations (never double-credits `total_tokens_added`!).
+    let dup_req = CommitVerdictRequest {
+        verdicts: vec![
+            make_v(&r2.submission_id, "vol-2"),
+            make_v(&r2.submission_id, "vol-2"),
+        ],
+        expected_prior_global_step: Some(0),
+        new_global_step: 1,
+        new_checkpoint_key: Some("checkpoints/step_1/model.safetensors".into()),
+        new_checkpoint_sha256: Some("deadbeef".into()),
+        diff_from_step: None,
+        diff_key: None,
+        diff_sha256: None,
+        total_tokens_added: 256,
+        heldout_loss: None,
+        heldout_ppl: None,
+    };
+    let dup_resp = reqwest::Client::new()
+        .post(format!("{}/v2/internal/commit", c.coord_url))
+        .header("x-cg-internal-token", "s2-secret")
+        .json(&dup_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_resp.status(), reqwest::StatusCode::CONFLICT);
+    let dup_body = dup_resp.text().await.unwrap();
+    assert!(
+        dup_body.contains("duplicate submission_id"),
+        "expected duplicate submission_id conflict reason, got '{dup_body}'"
+    );
 
     // Verify ZERO mutations: step=0, tokens=0, and r2 is STILL 'pending'!
     let st: ClusterStatusResponse = reqwest::Client::new()

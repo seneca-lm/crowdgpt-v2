@@ -846,33 +846,35 @@ impl BurnComputeEngine {
     }
 
     /// Returns the canonical versioned `inner_optim_profile` ID corresponding to the engine's
-    /// ACTUAL realized inner optimizer family, state precision class, and full hyperparameters
-    /// (Astra `#011/#012`: never alias 8-bit `Blockwise8Bit`/`Bf16Residual8Bit` state to FP32,
-    /// and fail closed to `"custom_unregistered"` if any hyperparameter or NS5 precision override
-    /// deviates from the closed signed registry!).
+    /// ACTUAL realized inner optimizer family, EXACT state precision class, and full hyperparameters
+    /// (Astra `#011/#012/idea_024`: never alias `Blockwise8Bit` FP32-master Q8 or Q8 AdamW to
+    /// `Bf16Residual8Bit` or `Fp32State`, and fail closed to `"custom_unregistered"` on any deviation!).
     pub fn active_optim_profile_id(&self) -> &'static str {
         let cfg = self
             .gpu_optim
             .as_ref()
             .map_or(&self.host_optim.config, |g| &g.config);
-        let is_q8_state = self.gpu_optim.as_ref().is_some_and(|g| {
-            matches!(
-                g.mode(),
-                GpuAdamWMode::Bf16Residual8Bit | GpuAdamWMode::Blockwise8Bit
-            )
-        });
+        let gpu_mode = self.gpu_optim.as_ref().map(|g| g.mode());
         let force_fp32_ns5 = matches!(
             std::env::var("CG_MUON_NS5_FP32").ok().as_deref().map(str::trim),
             Some("1" | "true" | "TRUE" | "yes" | "on")
         );
-        let candidate = match (cfg.mode, is_q8_state) {
-            (cg_engine::HostOptimMode::AdamW, _) => &cg_proto::PROFILE_ADAMW_V1,
-            (cg_engine::HostOptimMode::Muon, false) => &cg_proto::PROFILE_MUON_NS5_FRESH_V1,
-            (cg_engine::HostOptimMode::NorMuon, true) => {
+        let candidate = match (cfg.mode, gpu_mode) {
+            (cg_engine::HostOptimMode::AdamW, None | Some(GpuAdamWMode::Fp32)) => {
+                &cg_proto::PROFILE_ADAMW_V1
+            }
+            (cg_engine::HostOptimMode::Muon, None | Some(GpuAdamWMode::Fp32)) => {
+                &cg_proto::PROFILE_MUON_NS5_FRESH_V1
+            }
+            (cg_engine::HostOptimMode::NorMuon, None | Some(GpuAdamWMode::Fp32)) => {
+                &cg_proto::PROFILE_NORMUON_NS5_FRESH_V1
+            }
+            (cg_engine::HostOptimMode::NorMuon, Some(GpuAdamWMode::Bf16Residual8Bit)) => {
                 &cg_proto::PROFILE_NORMUON_8BIT_NS5_FRESH_V1
             }
-            (cg_engine::HostOptimMode::NorMuon, false) => &cg_proto::PROFILE_NORMUON_NS5_FRESH_V1,
-            (cg_engine::HostOptimMode::Muon, true) => return "custom_unregistered",
+            // Plain `Blockwise8Bit` (FP32 master + Q8 moments) and Q8 AdamW have distinct state
+            // classes not yet registered in the signed profile registry -> fail closed!
+            _ => return "custom_unregistered",
         };
         if force_fp32_ns5 && cfg.mode != cg_engine::HostOptimMode::AdamW {
             return "custom_unregistered";
