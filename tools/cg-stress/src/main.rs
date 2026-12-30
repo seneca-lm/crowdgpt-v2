@@ -19,7 +19,7 @@ use cg_codec::{
 };
 use cg_coord::{CoordConfig, CoordState, spawn_coord_server};
 use cg_data::TokenShard;
-use cg_engine::{BackendChoice, PrecisionMode};
+use cg_engine::{BackendChoice, ComputeEngine, PrecisionMode};
 use cg_model_burn::{
     SaveDType, decode_hf_safetensors_bytes, encode_hf_safetensors_bytes, weights::init_deterministic,
 };
