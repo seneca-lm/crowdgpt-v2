@@ -64,6 +64,66 @@ done
 
 The example counts training and optimizer time after eight warm-up microsteps. It aborts on a profile mismatch, non-finite loss or skipped optimizer update. Use `--write-reference PATH` on the first run and `--compare PATH` on the others to compare the full FP32 weight changes. Use a new local file with about 4 GB available and keep it private. The reference contains model updates. No data is sent to a coordinator.
 
+### Optional microbatch calibration
+
+The default follows the assignment. When the coordinator explicitly sends
+`crossCheck.flexibleMicrobatch=true` on a seeded task, you can set
+`CROWDGPT_COHORT_MICROBATCH` to `1`, `2`, `4`, `8` or `auto`. The client preserves
+the number and order of samples, the effective batch and any partial final update.
+It keeps the assigned layout when either the total or the accumulation window
+cannot be split evenly. Larger batches can reduce the activation cache and
+change the optimizer selected by the memory planner.
+
+To calibrate an idle Linux R9700, use the same offline inputs as above and
+set `STATE` to the directory passed to the client's `--state-dir`. Expose just
+that card as logical `rocm:0`. Keep manual memory overrides unset.
+
+```bash
+target/release/examples/r9700 --model "$MODEL" --engram "$ENGRAM" \
+  --windows "$WINDOWS" --steps 48 --tune "$STATE"
+export CROWDGPT_COHORT_MICROBATCH=auto
+```
+
+The example runs each layout in a fresh process with the same sample count.
+It excludes the first optimizer step from speed, rejects optimizer changes and
+mean CE deviations over 0.01, and requires a speed gain above 2% to switch.
+The measurements stay in `cohort-layout.json`. Auto checks the version, model,
+device name and index, VRAM budget and sequence length. It applies to ROCm
+BF16 or automatic precision with 16 samples per optimizer step. Recalibrate
+after changing drivers, hardware or memory settings. Set `CG_PROFILE_COHORT=1`
+to log throughput after the first optimizer step alongside the full training rate.
+
+### Local container build and private CA support
+
+On Linux with the Rust and ROCm build toolchain installed, run
+`./scripts/build-container.sh rocm cg-r9700:local`. The script compiles on the
+host with the checked-in lockfile, stages only the client binary and Dockerfile,
+and runs an offline version check. Set `CONTAINER_ENGINE=podman` to choose Podman.
+Rootless device access depends on the host's group and user namespace setup.
+
+Example for Docker on an AMD Linux host with ROCm in `/opt/rocm` and an
+AMD-provided device ID database. Pick the render node for your GPU. If the
+host has no AMD ID file, omit that mount and check the reported GPU name.
+An outdated database may identify the card only as AMD Radeon Graphics,
+which leaves the R9700 profile disabled. Use a writable state directory and
+set `COORDINATOR` to the intended HTTPS server before starting this one-round run.
+
+```bash
+NODE=/dev/dri/renderD128
+docker run --rm --user "$(id -u):$(id -g)" \
+  --group-add "$(stat -c %g /dev/kfd)" --group-add "$(stat -c %g "$NODE")" \
+  --device /dev/kfd --device "$NODE" \
+  -v "$(readlink -f /opt/rocm):/opt/rocm:ro" \
+  -v /opt/amdgpu/share/libdrm/amdgpu.ids:/usr/share/libdrm/amdgpu.ids:ro \
+  -v "${STATE:?}:/state" cg-r9700:local run --v17 --no-tui --no-web \
+  --device rocm:0 --state-dir /state --server "${COORDINATOR:?}" --anon --rounds 1
+```
+
+The HTTPS client uses both bundled WebPKI roots and native roots. For a private
+CA on Linux, point `SSL_CERT_FILE` at a trusted PEM certificate bundle. In Docker
+add `-v "$CA_BUNDLE:/tmp/ca.pem:ro" -e SSL_CERT_FILE=/tmp/ca.pem` before the
+image name. Only mount public CA certificates. TLS verification stays enabled.
+
 ## FineWeb2-HQ Dataset Policy
 
 Before building any new FineWeb2-HQ (`epfml/FineWeb2-HQ`, `fineweb2hq_*`) training shard, run the mandatory multilingual content-filter audit gate:
