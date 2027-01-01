@@ -36,6 +36,34 @@ cargo run --release -p cg-agg -- --coord http://127.0.0.1:8080 --preset v17 --de
 cargo run --release -p cg-client -- train --coord http://127.0.0.1:8080 --preset v17 --device vulkan:0 --dtype f16 --auto-calibrate --rounds 0
 ```
 
+## R9700 profile for Crowd-v1.7
+
+On Linux, the ROCm engine checks the Radeon AI PRO R9700 at model load. It requires the standard Crowd-v1.7 model, BF16, batch 2, sequence length 4096, GPU FP32 AdamW, and at least 31 GiB in **both** the configured budget and current free VRAM. It maps the logical HIP device to its PCI address before checking available VRAM. Unknown devices, missing telemetry, smaller budgets and unsupported training shapes keep the standard planner. The engine logs the selected profile, number of cached blocks, FFN cache and CE chunk size at startup.
+
+Set `CG_R9700_PROFILE` to compare profiles. Explicit settings for `CG_CACHE_BLOCKS`, `CG_CE_CHUNK`, `CG_ACT_COMPRESS`, `CG_GPU_OPTIM` or `CG_MICRO_BATCH` take precedence and disable the profile.
+
+| Setting | Block cache | FFN activations | CE chunk |
+| --- | --- | --- | --- |
+| `off` | Standard planner | Standard planner | Standard planner |
+| `cache` | 28 | Recompute | 2048 |
+| `ffn` | 28 | Keep | 2048 |
+| `ffn1024` | 28 | Keep | 1024 |
+| `auto` (default) | Same as `ffn1024` when eligible | | |
+
+For an offline comparison, use a matching pair of the v1.7 flat model and engram files. Supply the same little-endian uint16 windows in each run, two 4097-token windows per microstep. The example uses logical ROCm device 0, so expose only the intended card to the process.
+
+```bash
+cargo build --release --locked -p cg-bench --example r9700 --no-default-features --features rocm
+export ROCR_VISIBLE_DEVICES=1  # choose the physical card for this test
+for profile in off cache ffn ffn1024; do
+  CG_R9700_PROFILE="$profile" target/release/examples/r9700 \
+    --model "$MODEL" --engram "$ENGRAM" --windows "$WINDOWS" \
+    --steps 48 --expect "$profile" || break
+done
+```
+
+The example counts training and optimizer time after eight warm-up microsteps. It aborts on a profile mismatch, non-finite loss or skipped optimizer update. Use `--write-reference PATH` on the first run and `--compare PATH` on the others to compare the full FP32 weight changes. Use a new local file with about 4 GB available and keep it private. The reference contains model updates. No data is sent to a coordinator.
+
 ## FineWeb2-HQ Dataset Policy
 
 Before building any new FineWeb2-HQ (`epfml/FineWeb2-HQ`, `fineweb2hq_*`) training shard, run the mandatory multilingual content-filter audit gate:

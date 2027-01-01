@@ -2154,7 +2154,7 @@ impl V17CoordinatorClient {
             let caps = eng.capabilities();
             let bp = eng.budget_plan();
             println!(
-                "Engine ready: {} ({}, {:?}, optim={}, cached_blocks={}/{}, act_compress={}, grad={}, ce_chunk={})",
+                "Engine ready: {} ({}, {:?}, optim={}, cached_blocks={}/{}, act_compress={}, grad={}, ce_chunk={}, ffn_cache={}, r9700_profile={})",
                 caps.device_name,
                 caps.backend,
                 caps.active_precision,
@@ -2164,6 +2164,8 @@ impl V17CoordinatorClient {
                 if eng.compress_saved_acts() { "int8" } else { "off" },
                 eng.grad_dtype_label(),
                 bp.ce_chunk_tokens,
+                eng.saves_ffn_activations(),
+                eng.r9700_profile_label(),
             );
             self.engine = Some(eng);
         }

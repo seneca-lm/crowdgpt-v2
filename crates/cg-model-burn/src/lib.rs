@@ -6,6 +6,7 @@ pub mod engine;
 pub mod kernels;
 pub mod moe;
 pub mod ops;
+mod r9700;
 pub mod safetensors_io;
 pub mod weights;
 

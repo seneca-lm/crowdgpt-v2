@@ -191,6 +191,7 @@ pub struct BurnComputeEngine {
     /// Enabled automatically when VRAM headroom permits (e.g. `<=2048` tok/step on >=14 GiB or
     /// uncompressed 32 GB+ runs); dropped when activation compression or tight VRAM is active.
     save_ffn_act: bool,
+    r9700_profile: Option<crate::r9700::Profile>,
     /// Whether cached `StageFusedCache` blocks compress large BF16/F16 saved activation tensors
     /// to blockwise INT8 (`1.031 B/elem`), nearly doubling cached zero-recompute blocks on 10–24 GB GPUs.
     compress_saved_acts: bool,
@@ -458,13 +459,8 @@ impl BurnComputeEngine {
     /// - 6 GB floor (`< 7.2 GiB`) / non-BF16 `< 11 GiB`: `0` cached blocks, fused `HostAdamW`.
     /// - 8 GB BF16 (`>= 7.2 GiB`, e.g. RTX 3060 Ti/3070/4060/4060 Ti 8 GB): **zero-duplication
     ///   `Bf16Residual8Bit` GPU AdamW** (`4.03 B/param = 2.67 GB`, `<= 1 FP32 ULP`, 0 CPU spikes!).
-    /// - 10–16 GB BF16 (RTX 3080/3060-12G/4070/5070/4080/5080, RX 9070 XT): `Bf16Residual8Bit`
-    ///   GPU AdamW + **blockwise INT8 saved-activation compression** (~10/28 cached blocks on 12 GB,
-    ///   ~20/28 cached blocks on 16 GB RTX 5080 with exact FP32 grads!).
-    /// - 24 GB BF16 (RTX 3090/4090): full FP32 `GpuAdamW` + INT8 saved-activation compression
-    ///   -> **28/28 ALL blocks cached** (zero block recomputation!).
-    /// - 32+ GB (R9700, RTX 5090): full FP32 `GpuAdamW` + **28/28 uncompressed** (`compress=false`,
-    ///   `save_ffn_act=true` -> zero compression overhead!).
+    /// - Larger cards: budget cache entries after gradients and optimizer state.
+    ///   The device-specific R9700 profile is applied separately in from_weights.
     fn plan_high_vram_policy(
         spec: &ModelSpec,
         caps: &EngineCapabilities,
@@ -634,7 +630,7 @@ impl BurnComputeEngine {
         spec: ModelSpec,
         device: Device,
         caps: EngineCapabilities,
-        budget: VramBudgetPlan,
+        mut budget: VramBudgetPlan,
         core_weights: BTreeMap<String, Vec<f32>>,
         engram_weights: Option<Vec<f32>>,
     ) -> Result<Self> {
@@ -658,8 +654,20 @@ impl BurnComputeEngine {
         let mut gpu_params = BTreeMap::new();
         let mut host_optim = HostAdamW::new(HostAdamWConfig::default());
         let stream_grads_to_host = budget.stream_grads_to_host;
-        let (gpu_optim_mode, max_cached_fused_blocks, compress_saved_acts, save_ffn_act) =
+        let (gpu_optim_mode, mut max_cached_fused_blocks, compress_saved_acts, mut save_ffn_act) =
             Self::plan_high_vram_policy(&spec, &caps, &budget, spec.core_param_count());
+        let r9700_profile = if gpu_optim_mode == Some(GpuAdamWMode::Fp32) && !compress_saved_acts {
+            crate::r9700::Profile::detect(&spec, &caps, &budget)
+        } else {
+            None
+        };
+        if let Some(profile) = r9700_profile {
+            max_cached_fused_blocks = spec.effective_layers();
+            save_ffn_act = profile != crate::r9700::Profile::Cache;
+            if profile == crate::r9700::Profile::Ffn1024 {
+                budget.ce_chunk_tokens = 1024;
+            }
+        }
         let mut gpu_optim = gpu_optim_mode
             .map(|mode| GpuAdamW::with_mode(HostAdamWConfig::default(), mode));
 
@@ -752,6 +760,7 @@ impl BurnComputeEngine {
             ckpt_stages,
             max_cached_fused_blocks,
             save_ffn_act,
+            r9700_profile,
             compress_saved_acts,
             stream_grads_to_host,
             pending_gpu_grad_bytes: 0,
@@ -833,6 +842,14 @@ impl BurnComputeEngine {
 
     pub fn max_cached_fused_blocks(&self) -> usize {
         self.max_cached_fused_blocks
+    }
+
+    pub fn r9700_profile_label(&self) -> &'static str {
+        self.r9700_profile.map_or("off", crate::r9700::Profile::label)
+    }
+
+    pub fn saves_ffn_activations(&self) -> bool {
+        self.save_ffn_act
     }
 
     pub fn compress_saved_acts(&self) -> bool {
