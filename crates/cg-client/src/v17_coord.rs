@@ -28,8 +28,9 @@ use crate::pause::{ActivityPauseConfig, detect_activity_pause};
 use crate::state::ClientControl;
 use anyhow::{Context, Result, bail};
 use cg_codec::spk3::{
-    EngramDeltaCodec, SPK3_MODEL_PARAMS, encode_engram_sparse_delta, encode_spk2, encode_spk3_flat,
-    spk3_control_ranges_from_sizes,
+    EngramDeltaCodec, SPK1_MAGIC, SPK2_MAGIC, SPK3_MAGIC, SPK3_MODEL_PARAMS,
+    decode_engram_bf16_tail, decode_spk1, decode_spk2, decode_spk3_flat,
+    encode_engram_sparse_delta, encode_spk2, encode_spk3_flat, spk3_control_ranges_from_sizes,
 };
 use cg_engine::{BackendChoice, ComputeEngine, PrecisionMode};
 use cg_model_burn::{
@@ -65,6 +66,9 @@ pub const ENGINE_HEADER_VALUE: &str = concat!("crowdgpt-v2/", env!("CARGO_PKG_VE
 const DEFAULT_HF_ENDPOINT: &str = "https://huggingface.co";
 const SPK3_WIRE_TAG: &str = "v17-fp32-1";
 const ASYNC_PEER_PROTOCOL: &str = "spk3-peer-v1";
+const BROKER_VERIFY_PROTOCOL: &str = "broker-verify-v1";
+const BVD1_MAGIC: &[u8; 4] = b"BVD1";
+const BROKER_BASE_LOSS_CACHE_MAX: usize = 8;
 const CHECKPOINT_DIFF_CODEC: &str = "xor-zlib-v1";
 const CHECKPOINT_DIFF_BLOCK: usize = 256 * 1024;
 const CHECKPOINT_DIFF_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -546,11 +550,105 @@ pub struct V17ModelConfig {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+pub struct V17BrokerDeltaMeta {
+    pub url: String,
+    #[serde(default)]
+    pub codec: Option<String>,
+    #[serde(default)]
+    pub base_bytes: usize,
+    #[serde(default)]
+    pub engram_tail_bytes: usize,
+    #[serde(default)]
+    pub engram_dim: usize,
+    #[serde(default)]
+    pub engram_buckets: usize,
+    #[serde(default)]
+    pub total_bytes: usize,
+    #[serde(default)]
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct V17BrokerEvalSpec {
+    #[serde(default)]
+    pub repo_id: Option<String>,
+    #[serde(default)]
+    pub chunk_url: Option<String>,
+    #[serde(default)]
+    pub chunk_idx: usize,
+    #[serde(default)]
+    pub sub_chunk_size: Option<usize>,
+    #[serde(default)]
+    pub tokens_per_sample: Option<usize>,
+    #[serde(default)]
+    pub token_bytes: Option<usize>,
+    #[serde(default)]
+    pub seq_len: Option<usize>,
+    #[serde(default)]
+    pub seed: u64,
+    #[serde(default)]
+    pub slice_slot: Option<u64>,
+    #[serde(default)]
+    pub window_count: usize,
+    #[serde(default)]
+    pub window_indices: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct V17BrokerTrainEvalSpec {
+    #[serde(default)]
+    pub repo_id: Option<String>,
+    #[serde(default)]
+    pub chunk_url: Option<String>,
+    #[serde(default)]
+    pub chunk_idx: usize,
+    #[serde(default)]
+    pub sub_chunk_size: Option<usize>,
+    #[serde(default)]
+    pub tokens_per_sample: Option<usize>,
+    #[serde(default)]
+    pub token_bytes: Option<usize>,
+    #[serde(default)]
+    pub seq_len: Option<usize>,
+    #[serde(default)]
+    pub slot: u64,
+    #[serde(default)]
+    pub slice_slot: Option<u64>,
+    #[serde(default)]
+    pub cohort_mode: bool,
+    #[serde(default)]
+    pub steps: usize,
+    #[serde(default)]
+    pub batch_size: usize,
+    #[serde(default)]
+    pub window_count: usize,
+    #[serde(default)]
+    pub window_indices: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct V17TaskMetadata {
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
     pub message: Option<String>,
+    #[serde(default)]
+    pub task_type: Option<String>,
+    #[serde(default)]
+    pub protocol: Option<String>,
+    #[serde(default)]
+    pub verify_job_id: Option<String>,
+    #[serde(default)]
+    pub lease_seconds: Option<u64>,
+    #[serde(default)]
+    pub delta: Option<V17BrokerDeltaMeta>,
+    #[serde(default)]
+    pub eval: Option<V17BrokerEvalSpec>,
+    #[serde(default)]
+    pub train_eval: Option<V17BrokerTrainEvalSpec>,
     #[serde(default)]
     pub task_id: String,
     #[serde(default)]
@@ -944,6 +1042,8 @@ pub struct V17CoordinatorClient {
     engine_shape: Option<(usize, usize)>,
     solo_ef_tag: Option<String>,
     solo_ef_residual: Option<Vec<f16>>,
+    broker_base_loss_cache: Vec<(String, Vec<f32>)>,
+    last_was_broker_verify: bool,
 }
 
 impl V17CoordinatorClient {
@@ -1000,6 +1100,8 @@ impl V17CoordinatorClient {
             engine_shape: None,
             solo_ef_tag,
             solo_ef_residual,
+            broker_base_loss_cache: Vec::new(),
+            last_was_broker_verify: false,
         })
     }
 
@@ -1154,6 +1256,9 @@ impl V17CoordinatorClient {
         insert_str(&mut h, "x-client-engram", engram_flag);
         if checkpoint_diff_enabled() {
             insert_str(&mut h, "x-client-checkpoint-diff", CHECKPOINT_DIFF_CODEC);
+        }
+        if broker_verify_client_enabled() {
+            insert_str(&mut h, "x-client-broker-verify", BROKER_VERIFY_PROTOCOL);
         }
         if !self.cfg.anon && async_peer_enabled() {
             insert_str(&mut h, "x-client-async-peer", ASYNC_PEER_PROTOCOL);
@@ -1982,6 +2087,15 @@ impl V17CoordinatorClient {
         let Some(md) = self.fetch_task_metadata().await? else {
             return Ok(None);
         };
+        if md.task_type.as_deref() == Some("verify_delta") {
+            self.last_was_broker_verify = true;
+            if let Err(err) = self.run_broker_verify_job(&md).await {
+                println!("[BROKER] Verification job failed ({err:#}); continuing.");
+                self.ctrl_log(&format!("[BROKER] verification failed: {err}"));
+            }
+            return Ok(None);
+        }
+        self.last_was_broker_verify = false;
         if md.task_id.is_empty() {
             return Ok(None);
         }
@@ -2799,6 +2913,418 @@ impl V17CoordinatorClient {
         }))
     }
 
+    /// Runs a lightweight coordinator-dispatched `taskType="verify_delta"` job (`broker-verify-v1`).
+    async fn run_broker_verify_job(&mut self, md: &V17TaskMetadata) -> Result<()> {
+        let t0 = Instant::now();
+        let job_id = md
+            .verify_job_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .context("verify_delta task missing verifyJobId")?;
+        let delta_meta = md
+            .delta
+            .as_ref()
+            .context("verify_delta task missing delta descriptor")?;
+        let eval_spec = md
+            .eval
+            .as_ref()
+            .context("verify_delta task missing eval descriptor")?;
+        let spec = self.cfg.spec.clone();
+        let seq_len = eval_spec
+            .seq_len
+            .or_else(|| md.model_config.as_ref().and_then(|mc| mc.max_seq_len))
+            .unwrap_or(self.cfg.default_seq_len);
+        let rev = md.resolved_hf_revision().unwrap_or("");
+        println!(
+            "[BROKER] Verifying sparse delta {job_id} ({} held-out windows{}, rev={})...",
+            eval_spec.window_indices.len(),
+            md.train_eval
+                .as_ref()
+                .map(|te| format!(" + {} train probe windows", te.window_indices.len()))
+                .unwrap_or_default(),
+            &rev[..rev.len().min(10)]
+        );
+        println!("[status] preparing");
+        self.ctrl_status("Preparing");
+
+        let result: Result<()> = async {
+            // 1. Load base weights from HF cache (or inline fallback if configured).
+            let (mut base_core, mut base_engram) = if md.has_external_weights() {
+                let (m_url, m_sha) = md.resolved_model_file();
+                let (e_url, e_sha) = md.resolved_engram_file();
+                let m_size = md
+                    .weights
+                    .as_ref()
+                    .and_then(|w| w.files.as_ref())
+                    .and_then(|f| f.model.as_ref())
+                    .and_then(|x| x.size);
+                let e_size = md
+                    .weights
+                    .as_ref()
+                    .and_then(|w| w.files.as_ref())
+                    .and_then(|f| f.engram.as_ref())
+                    .and_then(|x| x.size);
+                let hf_repo = md.resolved_hf_repo();
+                let hf_rev = md.resolved_hf_revision();
+                let (model_path, _) = self
+                    .resolve_weight_blob(
+                        "model",
+                        m_url,
+                        hf_repo,
+                        hf_rev,
+                        m_sha,
+                        m_size,
+                        md.weights.as_ref(),
+                    )
+                    .await?;
+                let engram_path = if md.engram_params != Some(0)
+                    && spec.engram.is_some()
+                    && (e_url.is_some() || hf_repo.is_some())
+                {
+                    let (ep, _) = self
+                        .resolve_weight_blob(
+                            "engram",
+                            e_url,
+                            hf_repo,
+                            hf_rev,
+                            e_sha,
+                            e_size,
+                            md.weights.as_ref(),
+                        )
+                        .await?;
+                    Some(ep)
+                } else {
+                    None
+                };
+                load_v17_flat_blobs(&spec, &model_path, engram_path.as_deref())?
+            } else {
+                let (c, e, _) = self.fetch_inline_weights(&spec).await?;
+                (c, e)
+            };
+
+            if self.is_stopped() {
+                bail!("stop requested during broker verify");
+            }
+
+            // 2. Download anonymized BVD1 sparse delta & verify SHA-256.
+            let delta_url = if delta_meta.url.starts_with("http://")
+                || delta_meta.url.starts_with("https://")
+            {
+                delta_meta.url.clone()
+            } else {
+                format!("{}{}", self.base_url(), delta_meta.url)
+            };
+            let resp = self
+                .http
+                .get(&delta_url)
+                .headers(self.base_headers())
+                .timeout(Duration::from_secs(120))
+                .send()
+                .await
+                .with_context(|| format!("GET {delta_url}"))?;
+            if !resp.status().is_success() {
+                let code = resp.status();
+                let detail = resp.text().await.unwrap_or_default();
+                bail!("GET {delta_url} failed (HTTP {code}): {detail}");
+            }
+            let raw_bvd1 = resp.bytes().await?;
+            if delta_meta.total_bytes > 0 && raw_bvd1.len() != delta_meta.total_bytes {
+                bail!(
+                    "truncated BVD1 delta: got {} bytes, expected {}",
+                    raw_bvd1.len(),
+                    delta_meta.total_bytes
+                );
+            }
+            let delta_sha = hex::encode(Sha256::digest(&raw_bvd1));
+            if !delta_meta.sha256.is_empty() && !delta_sha.eq_ignore_ascii_case(&delta_meta.sha256)
+            {
+                bail!(
+                    "BVD1 SHA-256 mismatch: {} != {}",
+                    &delta_sha[..delta_sha.len().min(12)],
+                    &delta_meta.sha256[..delta_meta.sha256.len().min(12)]
+                );
+            }
+            let decoded = decode_bvd1_payload(&raw_bvd1)?;
+            drop(raw_bvd1);
+
+            // 3. Fetch exact deterministic held-out & optional train-shard probe windows.
+            let default_tb = if spec.vocab_size <= 65_536 { 2 } else { 4 };
+            let eval_tps = eval_spec.tokens_per_sample.unwrap_or(seq_len + 1);
+            let eval_ds = V17DatasetConfig {
+                repo_id: eval_spec.repo_id.clone(),
+                chunk_idx: Some(eval_spec.chunk_idx),
+                chunk_url: eval_spec.chunk_url.clone(),
+                sub_chunk_size: eval_spec.sub_chunk_size,
+                tokens_per_sample: Some(eval_tps),
+                token_bytes: eval_spec.token_bytes,
+                ..Default::default()
+            };
+            let eval_slot = eval_spec.slice_slot.unwrap_or(eval_spec.seed);
+            let (eval_toks, _) = self
+                .fetch_token_slice(
+                    &eval_ds,
+                    eval_slot,
+                    false,
+                    eval_tps,
+                    eval_spec.window_indices.len().max(1),
+                    1,
+                    default_tb,
+                )
+                .await?;
+            let eval_n_win = eval_toks.len() / eval_tps;
+            if eval_n_win == 0 {
+                bail!("empty held-out eval slice for chunk {}", eval_spec.chunk_idx);
+            }
+            let eval_windows: Vec<Vec<i64>> = eval_spec
+                .window_indices
+                .iter()
+                .map(|&raw_idx| {
+                    let k = raw_idx % eval_n_win;
+                    eval_toks[k * eval_tps..(k + 1) * eval_tps].to_vec()
+                })
+                .collect();
+
+            let train_windows: Option<Vec<Vec<i64>>> = if let Some(te) = md.train_eval.as_ref() {
+                if te.window_indices.is_empty() {
+                    None
+                } else {
+                    let t_tps = te.tokens_per_sample.unwrap_or(seq_len + 1);
+                    let t_ds = V17DatasetConfig {
+                        repo_id: te.repo_id.clone(),
+                        chunk_idx: Some(te.chunk_idx),
+                        chunk_url: te.chunk_url.clone(),
+                        sub_chunk_size: te.sub_chunk_size,
+                        tokens_per_sample: Some(t_tps),
+                        token_bytes: te.token_bytes,
+                        ..Default::default()
+                    };
+                    let train_slot = te.slice_slot.unwrap_or(te.slot);
+                    let (t_toks, _) = self
+                        .fetch_token_slice(
+                            &t_ds,
+                            train_slot,
+                            te.cohort_mode,
+                            t_tps,
+                            te.steps.max(1),
+                            te.batch_size.max(1),
+                            default_tb,
+                        )
+                        .await?;
+                    let t_n_win = t_toks.len() / t_tps;
+                    if t_n_win == 0 {
+                        None
+                    } else {
+                        let mut order = CohortWindowOrder::new(train_slot, t_n_win);
+                        let wins: Vec<Vec<i64>> = te
+                            .window_indices
+                            .iter()
+                            .map(|&pos| {
+                                let w = if te.cohort_mode {
+                                    order.windows_at(pos, 1)[0]
+                                } else {
+                                    pos % t_n_win
+                                };
+                                t_toks[w * t_tps..(w + 1) * t_tps].to_vec()
+                            })
+                            .collect();
+                        Some(wins)
+                    }
+                }
+            } else {
+                None
+            };
+
+            // 4. Initialize or reload BurnComputeEngine with base weights.
+            if let Some(eng) = self.engine.as_mut() {
+                let mut combined = base_core.clone();
+                if let Some(eg) = &base_engram {
+                    combined.insert("engram.table.weight".into(), eg.clone());
+                }
+                eng.reload_weights(&combined)?;
+            } else {
+                let eng = BurnComputeEngine::from_host_weights(
+                    spec.clone(),
+                    base_core.clone(),
+                    base_engram.clone(),
+                    self.cfg.device,
+                    PrecisionMode::Auto,
+                    self.cfg.vram_limit_bytes,
+                    self.cfg.requested_batch.max(1),
+                    seq_len,
+                )?;
+                eng.self_check()?;
+                self.engine = Some(eng);
+            }
+
+            let prec_label = {
+                let eng = self.engine.as_ref().expect("engine initialized");
+                match eng.capabilities().active_precision {
+                    PrecisionMode::F32 => "fp32",
+                    PrecisionMode::F16 => "fp16",
+                    PrecisionMode::Bf16 | PrecisionMode::Auto => "bf16",
+                }
+            };
+            let backend_label = self.backend_header_tag().to_owned();
+            let cache_key = format!(
+                "{}|{}|{}|{}|{:?}|{}|{}",
+                rev,
+                eval_spec.chunk_idx,
+                eval_slot,
+                eval_spec.seed,
+                eval_spec.window_indices,
+                backend_label,
+                prec_label
+            );
+
+            // 5. Evaluate base losses (with per-revision cache for held-out windows).
+            let base_losses: Vec<f32> = if let Some((_, cached)) = self
+                .broker_base_loss_cache
+                .iter()
+                .find(|(k, _)| k == &cache_key)
+            {
+                cached.clone()
+            } else {
+                let eng = self.engine.as_mut().expect("engine initialized");
+                let mut out = Vec::with_capacity(eval_windows.len());
+                for win in &eval_windows {
+                    let loss = eng.eval_loss_only(win, 1, seq_len)?;
+                    if !loss.is_finite() {
+                        bail!("non-finite base eval loss ({loss})");
+                    }
+                    out.push(loss);
+                }
+                self.broker_base_loss_cache.push((cache_key, out.clone()));
+                if self.broker_base_loss_cache.len() > BROKER_BASE_LOSS_CACHE_MAX {
+                    self.broker_base_loss_cache.remove(0);
+                }
+                out
+            };
+
+            let train_base_losses: Option<Vec<f32>> = if let Some(tws) = &train_windows {
+                let eng = self.engine.as_mut().expect("engine initialized");
+                let mut out = Vec::with_capacity(tws.len());
+                for win in tws {
+                    let loss = eng.eval_loss_only(win, 1, seq_len)?;
+                    if !loss.is_finite() {
+                        bail!("non-finite train base eval loss ({loss})");
+                    }
+                    out.push(loss);
+                }
+                Some(out)
+            } else {
+                None
+            };
+
+            // 6. Apply decoded sparse delta in-place and reload candidate weights.
+            apply_bvd1_to_weight_maps(&spec, &mut base_core, base_engram.as_mut(), &decoded)?;
+            {
+                let eng = self.engine.as_mut().expect("engine initialized");
+                let mut combined = base_core;
+                if let Some(eg) = base_engram {
+                    combined.insert("engram.table.weight".into(), eg);
+                }
+                eng.reload_weights(&combined)?;
+            }
+
+            // 7. Evaluate candidate losses on exact same held-out & train probe windows.
+            let cand_losses: Vec<f32> = {
+                let eng = self.engine.as_mut().expect("engine initialized");
+                let mut out = Vec::with_capacity(eval_windows.len());
+                for win in &eval_windows {
+                    let loss = eng.eval_loss_only(win, 1, seq_len)?;
+                    if !loss.is_finite() {
+                        bail!("non-finite candidate eval loss ({loss})");
+                    }
+                    out.push(loss);
+                }
+                out
+            };
+            let train_cand_losses: Option<Vec<f32>> = if let Some(tws) = &train_windows {
+                let eng = self.engine.as_mut().expect("engine initialized");
+                let mut out = Vec::with_capacity(tws.len());
+                for win in tws {
+                    let loss = eng.eval_loss_only(win, 1, seq_len)?;
+                    if !loss.is_finite() {
+                        bail!("non-finite train candidate eval loss ({loss})");
+                    }
+                    out.push(loss);
+                }
+                Some(out)
+            } else {
+                None
+            };
+
+            let eval_s = t0.elapsed().as_secs_f64();
+            let mut body = serde_json::json!({
+                "verifyJobId": job_id,
+                "deltaSha256": delta_sha,
+                "baseLosses": base_losses,
+                "candLosses": cand_losses,
+                "evalSeconds": eval_s,
+                "backend": backend_label,
+                "precision": prec_label,
+                "engine": ENGINE_HEADER_VALUE,
+            });
+            if let (Some(tb), Some(tc)) = (&train_base_losses, &train_cand_losses) {
+                body["trainBaseLosses"] = serde_json::json!(tb);
+                body["trainCandLosses"] = serde_json::json!(tc);
+            }
+
+            let submit_url = format!("{}/fl/verify/submit", self.base_url());
+            let resp = self
+                .http
+                .post(&submit_url)
+                .headers(self.base_headers())
+                .json(&body)
+                .timeout(Duration::from_secs(30))
+                .send()
+                .await
+                .with_context(|| format!("POST {submit_url}"))?;
+            let status = resp.status();
+            let resp_text = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                bail!("POST /fl/verify/submit HTTP {status}: {resp_text}");
+            }
+            let d_ho: f64 = cand_losses
+                .iter()
+                .zip(base_losses.iter())
+                .map(|(&c, &b)| f64::from(c - b))
+                .sum::<f64>()
+                / (base_losses.len().max(1) as f64);
+            let verdict = serde_json::from_str::<serde_json::Value>(&resp_text)
+                .ok()
+                .and_then(|v| v.get("outcome").and_then(|x| x.as_str()).map(str::to_owned))
+                .unwrap_or_else(|| "ok".to_owned());
+            println!(
+                "[BROKER] Verified {job_id} in {eval_s:.1}s (dLoss={d_ho:+.5}, verdict={verdict})"
+            );
+            self.ctrl_log(&format!(
+                "[BROKER] Verified {job_id} in {eval_s:.1}s (dLoss={d_ho:+.5}, verdict={verdict})"
+            ));
+            println!("[status] waiting");
+            Ok(())
+        }
+        .await;
+
+        if result.is_err() {
+            self.release_broker_verify_job(job_id).await;
+            println!("[status] waiting");
+        }
+        result
+    }
+
+    async fn release_broker_verify_job(&self, job_id: &str) {
+        let url = format!("{}/fl/verify/release", self.base_url());
+        let _ = self
+            .http
+            .post(&url)
+            .headers(self.base_headers())
+            .json(&serde_json::json!({ "verifyJobId": job_id }))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await;
+    }
+
     pub async fn run_loop(&mut self) -> Result<()> {
         prune_hf_weight_cache(&self.cfg.state_dir, &[]);
         let mut completed = 0usize;
@@ -2829,6 +3355,10 @@ impl V17CoordinatorClient {
                     }
                 }
                 Ok(None) => {
+                    if self.last_was_broker_verify {
+                        self.last_was_broker_verify = false;
+                        continue;
+                    }
                     for _ in 0..5 {
                         if self.is_stopped() {
                             break;
@@ -2881,6 +3411,171 @@ fn emit_task_end(task_id: &str, result: &str, detail: &str) {
     })) {
         println!("[task_end] {json}");
     }
+}
+
+fn broker_verify_client_enabled() -> bool {
+    match std::env::var("CROWDGPT_BROKER_VERIFY_CLIENT") {
+        Ok(raw) => !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        Err(_) => true,
+    }
+}
+
+#[derive(Debug, Clone)]
+enum DecodedBvd1Base {
+    Sparse {
+        indices: Vec<u32>,
+        values: Vec<f32>,
+    },
+    Dense(Vec<f32>),
+}
+
+#[derive(Debug, Clone)]
+struct DecodedBvd1 {
+    model_size: usize,
+    base: DecodedBvd1Base,
+    engram_dim: usize,
+    engram_rows: Vec<u32>,
+    engram_values: Vec<f32>,
+}
+
+fn decode_bvd1_payload(raw: &[u8]) -> Result<DecodedBvd1> {
+    if raw.len() < 8 || &raw[0..4] != BVD1_MAGIC {
+        bail!("invalid BVD1 magic or truncated header");
+    }
+    let hdr_len = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
+    if hdr_len == 0 || 8 + hdr_len > raw.len() {
+        bail!("invalid BVD1 header length {hdr_len}");
+    }
+    let hdr: serde_json::Value =
+        serde_json::from_slice(&raw[8..8 + hdr_len]).context("parse BVD1 header JSON")?;
+    let model_size = hdr
+        .get("modelSize")
+        .and_then(|v| v.as_u64())
+        .context("BVD1 header missing modelSize")? as usize;
+    let base_bytes = hdr
+        .get("baseBytes")
+        .and_then(|v| v.as_u64())
+        .context("BVD1 header missing baseBytes")? as usize;
+    let engram_dim = hdr
+        .get("engramDim")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    let base_codec = hdr
+        .get("baseCodec")
+        .and_then(|v| v.as_str())
+        .unwrap_or("sparse");
+
+    let base_off = 8 + hdr_len;
+    let tail_off = base_off + base_bytes;
+    if tail_off > raw.len() {
+        bail!("truncated BVD1 base block: {} < {tail_off}", raw.len());
+    }
+    let base_raw = &raw[base_off..tail_off];
+    let base = if base_raw.len() >= 4 && &base_raw[0..4] == SPK3_MAGIC {
+        if model_size != SPK3_MODEL_PARAMS {
+            bail!("SPK3 model_size mismatch: {model_size} != {SPK3_MODEL_PARAMS}");
+        }
+        let (indices, values) = decode_spk3_flat(base_raw)?;
+        DecodedBvd1Base::Sparse { indices, values }
+    } else if base_raw.len() >= 4 && &base_raw[0..4] == SPK2_MAGIC {
+        let dec = decode_spk2(base_raw, model_size)?;
+        DecodedBvd1Base::Sparse {
+            indices: dec.indices,
+            values: dec.values,
+        }
+    } else if base_raw.len() >= 4 && &base_raw[0..4] == SPK1_MAGIC {
+        let (indices, values) = decode_spk1(base_raw, model_size)?;
+        DecodedBvd1Base::Sparse { indices, values }
+    } else if base_codec == "dense" && base_raw.len() == model_size * 2 {
+        let vals: Vec<f32> = base_raw
+            .chunks_exact(2)
+            .map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32())
+            .collect();
+        DecodedBvd1Base::Dense(vals)
+    } else {
+        bail!("unsupported BVD1 base block (codec={base_codec})");
+    };
+
+    let (engram_rows, engram_values) = decode_engram_bf16_tail(&raw[tail_off..], engram_dim)?;
+    Ok(DecodedBvd1 {
+        model_size,
+        base,
+        engram_dim,
+        engram_rows,
+        engram_values,
+    })
+}
+
+fn apply_bvd1_to_weight_maps(
+    spec: &ModelSpec,
+    core: &mut BTreeMap<String, Vec<f32>>,
+    mut engram: Option<&mut Vec<f32>>,
+    dec: &DecodedBvd1,
+) -> Result<usize> {
+    let layout = parameter_layout(spec);
+    let total_params: usize = layout.iter().map(|(_, n, _)| *n).sum();
+    if total_params != dec.model_size {
+        bail!(
+            "BVD1 model_size {} does not match spec core params {total_params}",
+            dec.model_size
+        );
+    }
+    let mut touched = 0usize;
+    match &dec.base {
+        DecodedBvd1Base::Dense(vals) => {
+            let mut off = 0usize;
+            for (name, numel, _) in &layout {
+                let dst = core
+                    .get_mut(name)
+                    .with_context(|| format!("missing weight '{name}' in base map"))?;
+                for (d, &v) in dst.iter_mut().zip(vals[off..off + numel].iter()) {
+                    *d += v;
+                }
+                off += *numel;
+                touched += *numel;
+            }
+        }
+        DecodedBvd1Base::Sparse { indices, values } => {
+            let mut off = 0usize;
+            for (name, numel, _) in &layout {
+                let end = off + *numel;
+                let lo = indices.partition_point(|&i| (i as usize) < off);
+                let hi = indices.partition_point(|&i| (i as usize) < end);
+                if hi > lo {
+                    let dst = core
+                        .get_mut(name)
+                        .with_context(|| format!("missing weight '{name}' in base map"))?;
+                    for k in lo..hi {
+                        let local = (indices[k] as usize) - off;
+                        dst[local] += values[k];
+                    }
+                    touched += hi - lo;
+                }
+                off = end;
+            }
+        }
+    }
+
+    if let (Some(eg), true) = (engram.as_deref_mut(), !dec.engram_rows.is_empty()) {
+        let dim = dec.engram_dim;
+        if dim > 0 && eg.len() % dim == 0 {
+            let n_buckets = eg.len() / dim;
+            for (r_idx, &row_u32) in dec.engram_rows.iter().enumerate() {
+                let row = row_u32 as usize;
+                if row < n_buckets {
+                    let dst_off = row * dim;
+                    let src_off = r_idx * dim;
+                    for j in 0..dim {
+                        eg[dst_off + j] += dec.engram_values[src_off + j];
+                    }
+                }
+            }
+        }
+    }
+    Ok(touched)
 }
 
 fn solo_ef_path(state_dir: &Path, device_tag: Option<&str>) -> PathBuf {
@@ -4406,5 +5101,426 @@ mod tests {
         );
         drop(hb);
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn broker_verify_end_to_end_honest_vs_poisoned() {
+        use axum::extract::Path as AxumPath;
+        use axum::http::HeaderMap as AxumHeaderMap;
+        use axum::routing::post;
+        use cg_engine::ComputeEngine;
+        use std::sync::atomic::AtomicUsize;
+
+        let spec = ModelSpec::tiny_v1_7_oracle();
+        let core_params = spec.core_param_count();
+        let eg_params = spec.engram_table_param_count();
+        let seq_len = 32usize;
+        let tps = seq_len + 1;
+
+        // Build deterministic synthetic token chunk (32 repeating windows).
+        let vocab = spec.vocab_size as u16;
+        let mut chunk_bytes = Vec::new();
+        for w in 0..32u16 {
+            for t in 0..tps as u16 {
+                let tok = ((w + t) % vocab).to_le_bytes();
+                chunk_bytes.extend_from_slice(&tok);
+            }
+        }
+
+        // Build initial weights on CPU and compute one real SGD step to get an honest delta,
+        // plus a 6x sign-flipped poisoned delta.
+        let mut base_eng = BurnComputeEngine::new(
+            spec.clone(),
+            BackendChoice::Cpu,
+            PrecisionMode::F32,
+            4 * 1024 * 1024 * 1024,
+            1,
+            seq_len,
+            42,
+        )
+        .unwrap();
+        let layout = parameter_layout(&spec);
+        // Pre-warm base weights for 12 steps on the same token distribution so base_loss is
+        // well below uniform ln(vocab) (~3.0 vs 5.55), matching a real mid-training checkpoint.
+        base_eng.set_learning_rate(6e-3);
+        for step in 0..12usize {
+            let w = step % 4;
+            let win: Vec<i64> = (0..tps)
+                .map(|t| ((w + t) % spec.vocab_size) as i64)
+                .collect();
+            let _ = base_eng.forward_backward_microbatch(&win, 1, seq_len).unwrap();
+            let _ = base_eng.optimizer_step(1.0).unwrap();
+        }
+        let init_weights = base_eng.export_master_weights();
+
+        // Serialize flat bf16 model weights for mock HF serving.
+        let mut model_bf16 = Vec::with_capacity(core_params * 2);
+        let mut init_flat = Vec::with_capacity(core_params);
+        for (name, _, _) in &layout {
+            for &v in &init_weights[name] {
+                let b = bf16::from_f32(v);
+                model_bf16.extend_from_slice(&b.to_le_bytes());
+                init_flat.push(b.to_f32());
+            }
+        }
+        // Reload quantized bf16 base so base matches served file exactly.
+        let mut q_base_map = BTreeMap::new();
+        let mut off = 0usize;
+        for (name, numel, _) in &layout {
+            q_base_map.insert(name.clone(), init_flat[off..off + numel].to_vec());
+            off += *numel;
+        }
+        if eg_params > 0 {
+            q_base_map.insert("engram.table.weight".into(), vec![0.0_f32; eg_params]);
+        }
+        base_eng.reload_weights(&q_base_map).unwrap();
+
+        // Train 6 steps on windows 0..4 to produce an honest improvement delta.
+        base_eng.set_learning_rate(4e-3);
+        for step in 0..6usize {
+            let w = step % 4;
+            let win: Vec<i64> = (0..tps)
+                .map(|t| ((w + t) % spec.vocab_size) as i64)
+                .collect();
+            let _ = base_eng.forward_backward_microbatch(&win, 1, seq_len).unwrap();
+            let _ = base_eng.optimizer_step(1.0).unwrap();
+        }
+        let trained_weights = base_eng.export_master_weights();
+        let mut honest_delta = Vec::with_capacity(core_params);
+        for (name, _, _) in &layout {
+            for (&t_v, &b_v) in trained_weights[name].iter().zip(q_base_map[name].iter()) {
+                honest_delta.push(t_v - b_v);
+            }
+        }
+        let poison_delta: Vec<f32> = honest_delta.iter().map(|&d| -4.0 * d).collect();
+
+        let eg_dim = spec.engram.as_ref().map(|e| e.dim).unwrap_or(0);
+        let eg_buckets = spec.engram.as_ref().map(|e| e.buckets).unwrap_or(0);
+        let make_bvd1 = |delta: &[f32], eg_sign: f32| -> (Vec<u8>, String) {
+            let (spk2_bytes, _) = encode_spk2(delta, 0.25, None).unwrap();
+            let mut eg_tail = Vec::new();
+            if eg_dim > 0 && eg_buckets >= 2 {
+                let rows: [u32; 2] = [0, 1];
+                eg_tail.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+                for &r in &rows {
+                    eg_tail.extend_from_slice(&r.to_le_bytes());
+                }
+                for _ in 0..(rows.len() * eg_dim) {
+                    eg_tail.extend_from_slice(&bf16::from_f32(0.005 * eg_sign).to_le_bytes());
+                }
+            } else {
+                eg_tail.extend_from_slice(&0u32.to_le_bytes());
+            }
+            let hdr = serde_json::json!({
+                "protocol": BROKER_VERIFY_PROTOCOL,
+                "modelSize": core_params,
+                "baseCodec": "sparse",
+                "baseBytes": spk2_bytes.len(),
+                "engramTailBytes": eg_tail.len(),
+                "engramDim": eg_dim,
+                "engramBuckets": eg_buckets,
+            });
+            let hb = serde_json::to_vec(&hdr).unwrap();
+            let mut out = Vec::new();
+            out.extend_from_slice(BVD1_MAGIC);
+            out.extend_from_slice(&(hb.len() as u32).to_le_bytes());
+            out.extend_from_slice(&hb);
+            out.extend_from_slice(&spk2_bytes);
+            out.extend_from_slice(&eg_tail);
+            let sha = hex::encode(Sha256::digest(&out));
+            (out, sha)
+        };
+        let (honest_bvd1, honest_sha) = make_bvd1(&honest_delta, 1.0);
+        let (poison_bvd1, poison_sha) = make_bvd1(&poison_delta, -1.0);
+
+        // Save model_bf16 as safetensors via BurnComputeEngine helper? No — serve as raw flat blob
+        // through /weights/model.bin? Even simpler: serve safetensors via save_hf_checkpoint!
+        let tmp = std::env::temp_dir().join(format!(
+            "cg_broker_verify_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let make_flat_safetensors = |raw_bf16: &[u8], numel: usize| -> Vec<u8> {
+            let hdr = format!(
+                "{{\"weights\":{{\"dtype\":\"BF16\",\"shape\":[{numel}],\"data_offsets\":[0,{}]}}}}",
+                raw_bf16.len()
+            );
+            let hb = hdr.as_bytes();
+            let mut out = Vec::with_capacity(8 + hb.len() + raw_bf16.len());
+            out.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+            out.extend_from_slice(hb);
+            out.extend_from_slice(raw_bf16);
+            out
+        };
+        let st_bytes = Arc::new(make_flat_safetensors(&model_bf16, core_params));
+        let st_sha = hex::encode(Sha256::digest(&*st_bytes));
+        let mut engram_bf16 = Vec::with_capacity(eg_params * 2);
+        if let Some(eg_vals) = init_weights.get("engram.table.weight") {
+            for &v in eg_vals {
+                engram_bf16.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+            }
+        } else if eg_params > 0 {
+            engram_bf16.resize(eg_params * 2, 0);
+        }
+        let has_eg = !engram_bf16.is_empty();
+        let eg_bytes = Arc::new(if has_eg {
+            make_flat_safetensors(&engram_bf16, eg_params)
+        } else {
+            Vec::new()
+        });
+        let eg_sha = hex::encode(Sha256::digest(&*eg_bytes));
+
+        let submissions: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let saw_broker_hdr = Arc::new(AtomicBool::new(false));
+        let task_idx = Arc::new(AtomicUsize::new(0));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let task_idx_c = task_idx.clone();
+        let saw_hdr_c = saw_broker_hdr.clone();
+        let base_url_c = base_url.clone();
+        let st_sha_c = st_sha.clone();
+        let eg_sha_c = eg_sha.clone();
+        let h_sha_c = honest_sha.clone();
+        let p_sha_c = poison_sha.clone();
+        let h_len = honest_bvd1.len();
+        let p_len = poison_bvd1.len();
+        let h_blob = Arc::new(honest_bvd1);
+        let p_blob = Arc::new(poison_bvd1);
+        let chunk_arc = Arc::new(chunk_bytes);
+        let subs_c = submissions.clone();
+
+        let app = Router::new()
+            .route(
+                "/fl/round_status",
+                get(|| async { Json(serde_json::json!({ "current_round": 1, "status": "open" })) }),
+            )
+            .route(
+                "/fl/task",
+                get(move |headers: AxumHeaderMap| {
+                    let task_idx = task_idx_c.clone();
+                    let saw_hdr = saw_hdr_c.clone();
+                    let base_url = base_url_c.clone();
+                    let st_sha = st_sha_c.clone();
+                    let eg_sha = eg_sha_c.clone();
+                    let h_sha = h_sha_c.clone();
+                    let p_sha = p_sha_c.clone();
+                    async move {
+                        if headers
+                            .get("x-client-broker-verify")
+                            .and_then(|v| v.to_str().ok())
+                            == Some(BROKER_VERIFY_PROTOCOL)
+                        {
+                            saw_hdr.store(true, Ordering::SeqCst);
+                        }
+                        let n = task_idx.fetch_add(1, Ordering::SeqCst);
+                        let (jid, sha, len) = if n == 0 {
+                            ("bv_honest", h_sha, h_len)
+                        } else {
+                            ("bv_poison", p_sha, p_len)
+                        };
+                        let mut files = serde_json::json!({
+                            "model": {
+                                "url": format!("{base_url}/weights/model_bf16.safetensors"),
+                                "sha256": st_sha
+                            }
+                        });
+                        if has_eg {
+                            files["engram"] = serde_json::json!({
+                                "url": format!("{base_url}/weights/engram_bf16.safetensors"),
+                                "sha256": eg_sha
+                            });
+                        }
+                        Json(serde_json::json!({
+                            "taskType": "verify_delta",
+                            "protocol": BROKER_VERIFY_PROTOCOL,
+                            "verifyJobId": jid,
+                            "leaseSeconds": 120,
+                            "currentRound": 1,
+                            "globalStep": 10,
+                            "modelVersion": "v1.7",
+                            "modelSize": core_params,
+                            "engramParams": if has_eg { eg_params } else { 0 },
+                            "weights": {
+                                "source": "huggingface",
+                                "repo": "test/tiny",
+                                "revision": "rev_tiny_1",
+                                "step": 10,
+                                "files": files
+                            },
+                            "delta": {
+                                "url": format!("/fl/verify/delta/{jid}"),
+                                "codec": "sparse",
+                                "totalBytes": len,
+                                "sha256": sha
+                            },
+                            "eval": {
+                                "chunkUrl": format!("{base_url}/chunks/chunk_0000.bin"),
+                                "chunkIdx": 0,
+                                "subChunkSize": 65536,
+                                "tokensPerSample": tps,
+                                "tokenBytes": 2,
+                                "seqLen": seq_len,
+                                "seed": 0,
+                                "sliceSlot": 0,
+                                "windowCount": 4,
+                                "windowIndices": [0, 1, 2, 3]
+                            },
+                            "trainEval": {
+                                "chunkUrl": format!("{base_url}/chunks/chunk_0000.bin"),
+                                "chunkIdx": 0,
+                                "subChunkSize": 65536,
+                                "tokensPerSample": tps,
+                                "tokenBytes": 2,
+                                "seqLen": seq_len,
+                                "slot": 0,
+                                "sliceSlot": 0,
+                                "cohortMode": false,
+                                "steps": 6,
+                                "batchSize": 1,
+                                "windowCount": 2,
+                                "windowIndices": [0, 1]
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/weights/model_bf16.safetensors",
+                get({
+                    let st = st_bytes.clone();
+                    move || {
+                        let st = st.clone();
+                        async move { (*st).clone() }
+                    }
+                }),
+            )
+            .route(
+                "/weights/engram_bf16.safetensors",
+                get({
+                    let eg = eg_bytes.clone();
+                    move || {
+                        let eg = eg.clone();
+                        async move { (*eg).clone() }
+                    }
+                }),
+            )
+            .route(
+                "/chunks/chunk_0000.bin",
+                get({
+                    let ch = chunk_arc.clone();
+                    move || {
+                        let ch = ch.clone();
+                        async move { (*ch).clone() }
+                    }
+                }),
+            )
+            .route(
+                "/fl/verify/delta/{job_id}",
+                get({
+                    let h = h_blob.clone();
+                    let p = p_blob.clone();
+                    move |AxumPath(job_id): AxumPath<String>| {
+                        let h = h.clone();
+                        let p = p.clone();
+                        async move {
+                            if job_id == "bv_honest" {
+                                (*h).clone()
+                            } else {
+                                (*p).clone()
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/fl/verify/submit",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let subs = subs_c.clone();
+                    async move {
+                        subs.lock().unwrap().push(body);
+                        Json(serde_json::json!({ "status": "ok", "outcome": "accepted" }))
+                    }
+                }),
+            );
+
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = V17ClientConfig {
+            server_url: base_url,
+            device: BackendChoice::Cpu,
+            layout: "v1.7".into(),
+            vram_limit_bytes: 4 * 1024 * 1024 * 1024,
+            max_rounds: 0,
+            token: Some("tok_broker".into()),
+            anon: false,
+            state_dir: tmp.join("state"),
+            requested_batch: 1,
+            default_seq_len: seq_len,
+            spec,
+            heartbeat_interval: Duration::from_secs(60),
+            pause_cfg: ActivityPauseConfig::default(),
+            stop_flag: None,
+            control: None,
+        };
+        let mut client = V17CoordinatorClient::new(cfg).unwrap();
+
+        // Job 1 (honest) + Job 2 (poisoned)
+        assert!(client.run_one_round(1).await.unwrap().is_none());
+        assert!(client.last_was_broker_verify);
+        assert!(client.run_one_round(2).await.unwrap().is_none());
+        assert!(saw_broker_hdr.load(Ordering::SeqCst));
+        // Second job on the exact same revision hit the per-revision base_loss cache!
+        assert_eq!(client.broker_base_loss_cache.len(), 1);
+
+        let subs = submissions.lock().unwrap();
+        assert_eq!(subs.len(), 2);
+        let mean_delta = |v: &serde_json::Value| -> f64 {
+            let b = v["baseLosses"].as_array().unwrap();
+            let c = v["candLosses"].as_array().unwrap();
+            b.iter()
+                .zip(c.iter())
+                .map(|(bv, cv)| cv.as_f64().unwrap() - bv.as_f64().unwrap())
+                .sum::<f64>()
+                / (b.len() as f64)
+        };
+        let d_honest = mean_delta(&subs[0]);
+        let d_poison = mean_delta(&subs[1]);
+        assert!(
+            d_honest < -0.05,
+            "honest delta should drop loss, got d_honest={d_honest}"
+        );
+        assert!(
+            d_poison > 0.2,
+            "poisoned delta should spike loss, got d_poison={d_poison}"
+        );
+        // Verify trainEval probe losses were computed & submitted too
+        let mean_train_delta = |v: &serde_json::Value| -> f64 {
+            let b = v["trainBaseLosses"].as_array().unwrap();
+            let c = v["trainCandLosses"].as_array().unwrap();
+            assert_eq!(b.len(), 2);
+            assert_eq!(c.len(), 2);
+            b.iter()
+                .zip(c.iter())
+                .map(|(bv, cv)| cv.as_f64().unwrap() - bv.as_f64().unwrap())
+                .sum::<f64>()
+                / (b.len() as f64)
+        };
+        assert!(
+            mean_train_delta(&subs[0]) < -0.05,
+            "honest trainEval should drop loss"
+        );
+        assert!(
+            mean_train_delta(&subs[1]) > 0.2,
+            "poison trainEval should spike loss"
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
