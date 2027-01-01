@@ -93,16 +93,49 @@ BF16 or automatic precision with 16 samples per optimizer step. Recalibrate
 after changing drivers, hardware or memory settings. Set `CG_PROFILE_COHORT=1`
 to log throughput after the first optimizer step alongside the full training rate.
 
-### Local container build and private CA support
+## Local container build and private CA support
 
-On Linux with the Rust and ROCm build toolchain installed, run
-`./scripts/build-container.sh rocm cg-r9700:local`. The script compiles on the
-host with the checked-in lockfile, stages only the client binary and Dockerfile,
-and runs an offline version check. Set `CONTAINER_ENGINE=podman` to choose Podman.
+Run the build script from the repository root on Linux with Rust 1.95 or newer.
+It compiles the client on the host using `Cargo.lock`, copies only the binary
+and Dockerfile into the build context, then checks the image version offline.
 Rootless device access depends on the host's group and user namespace setup.
 
-Example for Docker on an AMD Linux host with ROCm in `/opt/rocm` and an
-AMD-provided device ID database. Pick the render node for your GPU. If the
+### CUDA with Docker or Podman
+
+Install the NVIDIA driver and [configure GPU access](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/sample-workload.html)
+for your container engine. Podman uses NVIDIA CDI. The image needs the host
+CUDA toolkit (NVRTC and cuBLAS). Set `CUDA_HOME` if it lives outside `/usr/local/cuda`.
+Choose one example. Both run an offline GPU check and leave training stopped.
+
+**Docker**
+
+```bash
+./scripts/build-container.sh cuda cg-cuda:local
+docker run --rm --gpus all \
+  -v "$(readlink -f "${CUDA_HOME:-/usr/local/cuda}"):/usr/local/cuda:ro" \
+  -e LD_LIBRARY_PATH=/usr/local/cuda/lib64:/usr/local/nvidia/lib64:/usr/local/nvidia/lib \
+  cg-cuda:local --check --device cuda:0
+```
+
+**Podman**
+
+```bash
+CONTAINER_ENGINE=podman ./scripts/build-container.sh cuda cg-cuda:local
+podman run --rm --device nvidia.com/gpu=all \
+  -v "$(readlink -f "${CUDA_HOME:-/usr/local/cuda}"):/usr/local/cuda:ro" \
+  -e LD_LIBRARY_PATH=/usr/local/cuda/lib64:/usr/local/nvidia/lib64:/usr/local/nvidia/lib \
+  cg-cuda:local --check --device cuda:0
+```
+
+Look for `[check] ok` and your NVIDIA GPU name. To train, replace
+`--check --device cuda:0` with your usual `run` arguments.
+For HTTPS behind a private CA, see [Private CA certificates](#private-ca-certificates).
+
+### ROCm with Docker
+
+Build the image with `./scripts/build-container.sh rocm cg-r9700:local`.
+This example uses ROCm in `/opt/rocm` and an AMD-provided device ID database.
+Pick the render node for your GPU. If the
 host has no AMD ID file, omit that mount and check the reported GPU name.
 An outdated database may identify the card only as AMD Radeon Graphics,
 which leaves the R9700 profile disabled. Use a writable state directory and
@@ -119,10 +152,19 @@ docker run --rm --user "$(id -u):$(id -g)" \
   --device rocm:0 --state-dir /state --server "${COORDINATOR:?}" --anon --rounds 1
 ```
 
-The HTTPS client uses both bundled WebPKI roots and native roots. For a private
-CA on Linux, point `SSL_CERT_FILE` at a trusted PEM certificate bundle. In Docker
-add `-v "$CA_BUNDLE:/tmp/ca.pem:ro" -e SSL_CERT_FILE=/tmp/ca.pem` before the
-image name. Only mount public CA certificates. TLS verification stays enabled.
+### Private CA certificates
+
+The HTTPS client uses both bundled WebPKI roots and native roots. On Linux,
+set `SSL_CERT_FILE` to the absolute path of a trusted PEM bundle containing
+your CA. For Docker or Podman, add these options before the image name
+to pass the bundle to the client.
+
+```bash
+  -v "${SSL_CERT_FILE:?}:/tmp/ca.pem:ro" -e SSL_CERT_FILE=/tmp/ca.pem \
+```
+
+Mount only public CA certificates. TLS verification stays enabled.
+The offline GPU check does not test HTTPS.
 
 ## FineWeb2-HQ Dataset Policy
 
