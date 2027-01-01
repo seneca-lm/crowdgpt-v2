@@ -840,6 +840,14 @@ impl BurnComputeEngine {
         }
     }
 
+    /// Precision of the optimizer state, independent of the model's compute dtype.
+    pub fn uses_quantized_adamw(&self) -> bool {
+        self.gpu_optim.as_ref().is_some_and(|g| match g.mode() {
+            GpuAdamWMode::Fp32 => false,
+            GpuAdamWMode::Blockwise8Bit | GpuAdamWMode::Bf16Residual8Bit => true,
+        })
+    }
+
     pub fn max_cached_fused_blocks(&self) -> usize {
         self.max_cached_fused_blocks
     }

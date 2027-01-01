@@ -379,6 +379,8 @@ pub struct V17CrossCheckConfig {
     #[serde(default)]
     pub target_accum_steps: Option<usize>,
     #[serde(default)]
+    pub flexible_microbatch: bool,
+    #[serde(default)]
     pub target_autocast: Option<String>,
     #[serde(default)]
     pub target_optimizer: Option<String>,
@@ -400,6 +402,31 @@ pub struct V17CrossCheckConfig {
     pub is_solo: Option<bool>,
     #[serde(default)]
     pub cohort_size: Option<usize>,
+}
+
+impl V17CrossCheckConfig {
+    /// Preserve the order, number of windows per optimizer step and any partial tail.
+    fn local_layout(&self, requested: usize) -> Option<(usize, usize, usize)> {
+        if !self.enabled
+            || !self.flexible_microbatch
+            || self.target_seed.is_none()
+            || !matches!(requested, 1 | 2 | 4 | 8)
+        {
+            return None;
+        }
+        let batch = self.target_batch_size?;
+        let total = batch.checked_mul(self.target_local_steps?)?;
+        let window = batch.checked_mul(self.target_accum_steps?)?;
+        if batch == requested
+            || total == 0
+            || window == 0
+            || total % requested != 0
+            || window % requested != 0
+        {
+            return None;
+        }
+        Some((total / requested, requested, window / requested))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -914,11 +941,29 @@ pub struct V17CoordinatorClient {
     last_observed_tok_s_bf16: Option<f64>,
     last_observed_tok_s_fp32: Option<f64>,
     engine: Option<BurnComputeEngine>,
+    engine_shape: Option<(usize, usize)>,
     solo_ef_tag: Option<String>,
     solo_ef_residual: Option<Vec<f16>>,
 }
 
 impl V17CoordinatorClient {
+    /// Only use an offline measurement for this binary, device and task shape.
+    fn measured_microbatch(&self, seq_len: usize) -> Option<usize> {
+        let file = self.cfg.state_dir.join("cohort-layout.json");
+        let row: serde_json::Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+        if row["version"] != env!("CARGO_PKG_VERSION")
+            || row["device"] != format!("{:?}", self.cfg.device)
+            || row["gpu"] != self.detected_gpu_name
+            || row["budget"] != self.cfg.vram_limit_bytes
+            || row["seq"] != seq_len
+            || row["model"] != self.cfg.spec.name
+        {
+            return None;
+        }
+        let batch = usize::try_from(row["batch"].as_u64()?).ok()?;
+        matches!(batch, 1 | 2 | 4 | 8).then_some(batch)
+    }
+
     pub fn new(cfg: V17ClientConfig) -> Result<Self> {
         std::fs::create_dir_all(&cfg.state_dir)?;
         let device_id = load_or_create_device_id(&cfg.state_dir)?;
@@ -952,6 +997,7 @@ impl V17CoordinatorClient {
             last_observed_tok_s_bf16: None,
             last_observed_tok_s_fp32: None,
             engine: None,
+            engine_shape: None,
             solo_ef_tag,
             solo_ef_residual,
         })
@@ -1969,6 +2015,33 @@ impl V17CoordinatorClient {
             .unwrap_or(self.cfg.requested_batch)
             .max(1);
         let grad_accum = cc.and_then(|c| c.target_accum_steps).unwrap_or(1).max(1);
+        let reference_layout = (target_micro_steps, req_batch, grad_accum);
+        let target_autocast_norm = cc
+            .and_then(|c| c.target_autocast.as_deref())
+            .map(|s| s.trim().to_ascii_lowercase());
+        let requested_precision =
+            resolve_round_precision(cohort_mode, target_autocast_norm.as_deref());
+        let preference = std::env::var("CROWDGPT_COHORT_MICROBATCH").unwrap_or_default();
+        let requested = match preference.trim() {
+            "auto" if cohort_mode
+                && cc.is_some_and(|c| c.flexible_microbatch)
+                && req_batch.checked_mul(grad_accum) == Some(16)
+                && matches!(self.cfg.device, BackendChoice::Rocm(_))
+                && matches!(requested_precision, PrecisionMode::Bf16 | PrecisionMode::Auto) => {
+                let measured = self.measured_microbatch(seq_len);
+                if let Some(batch) = measured {
+                    println!("[COHORT] Measured local batch={batch}");
+                }
+                measured
+            }
+            value => value.parse::<usize>().ok(),
+        };
+        let (target_micro_steps, req_batch, grad_accum) = requested
+            .and_then(|b| cc?.local_layout(b))
+            .unwrap_or(reference_layout);
+        if (target_micro_steps, req_batch, grad_accum) != reference_layout {
+            println!("[COHORT] Local layout: bs={req_batch} accum={grad_accum} micro-steps={target_micro_steps}");
+        }
         let sparse_frac = cc.and_then(|c| c.target_sparse_frac).unwrap_or(0.0625);
         let engram_codec = match cc
             .and_then(|c| c.target_engram_codec.as_deref())
@@ -2033,12 +2106,6 @@ impl V17CoordinatorClient {
                 emb_beta
             );
         }
-
-        let target_autocast_norm = cc
-            .and_then(|c| c.target_autocast.as_deref())
-            .map(|s| s.trim().to_ascii_lowercase());
-        let requested_precision =
-            resolve_round_precision(cohort_mode, target_autocast_norm.as_deref());
 
         // 1. Load initial weights (from HF content-addressed cache, xor-zlib-v1 patch, or inline payload)
         let mut downloaded_bytes = 0usize;
@@ -2130,8 +2197,9 @@ impl V17CoordinatorClient {
                 }
             }
         });
-        if precision_changed {
+        if precision_changed || self.engine_shape != Some((req_batch, seq_len)) {
             self.engine = None;
+            self.engine_shape = None;
         }
         if let Some(eng) = self.engine.as_mut() {
             let mut combined = start_core.clone();
@@ -2168,6 +2236,7 @@ impl V17CoordinatorClient {
                 eng.r9700_profile_label(),
             );
             self.engine = Some(eng);
+            self.engine_shape = Some((req_batch, seq_len));
         }
 
         // Guard: if a cohort explicitly required reduced precision (`bf16`/`fp16`) but this
@@ -2192,13 +2261,27 @@ impl V17CoordinatorClient {
             return Ok(None);
         }
 
+        let quantized = self.engine.as_ref().expect("engine initialized").uses_quantized_adamw();
+        if cohort_mode
+            && quantized
+            && cc.and_then(|c| c.target_optimizer.as_deref())
+                .is_some_and(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("any"))
+        {
+            println!("[COHORT] The selected memory plan needs 8-bit AdamW, incompatible with this assignment.");
+            println!("[status] waiting");
+            return Ok(None);
+        }
         let eff_b = {
             let engine = self.engine.as_mut().expect("engine initialized");
             // Exact upstream CrowdGPT v1.7 AdamW defaults: wd=0.01, engram_lr=base_lr, clip=1.0
             engine.set_optimizer_hparams(base_lr, base_lr, V17_WEIGHT_DECAY, V17_GRAD_CLIP_NORM);
             engine.set_emb_shared_beta(emb_beta);
-            engine.budget_plan().micro_batch.min(req_batch).max(1)
+            // A shorter last sub-batch would overweight those samples when normalizing
+            // by the number of sub-batches. Keep all sub-batches equally sized.
+            let limit = engine.budget_plan().micro_batch.min(req_batch).max(1);
+            (1..=limit).rev().find(|b| req_batch % b == 0).unwrap_or(1)
         };
+        println!("[COHORT] Execution batch={eff_b} samples per sub-batch");
 
         // 2. Fetch training shard slice (exact upstream `dataset.py` cohort sizing & slot offset)
         let ds_cfg = md.dataset_config.clone().unwrap_or_default();
@@ -2246,6 +2329,8 @@ impl V17CoordinatorClient {
         }
 
         let t_train = Instant::now();
+        let measure_layout = std::env::var_os("CG_PROFILE_COHORT").is_some();
+        let mut after_warmup = None;
         let bg_heartbeat = if !self.cfg.heartbeat_interval.is_zero() {
             Some(BackgroundHeartbeat::start(
                 self.http.clone(),
@@ -2437,12 +2522,21 @@ impl V17CoordinatorClient {
                 }
             } else {
                 opt_applied += 1;
+                if measure_layout && opt_applied == 1 {
+                    after_warmup = Some((Instant::now(), total_tokens));
+                }
             }
         }
         drop(bg_heartbeat);
 
         let train_secs = t_train.elapsed().as_secs_f64().max(1e-4);
         let observed_tok_s = (total_tokens as f64) / train_secs;
+        if let Some((start, skipped)) = after_warmup {
+            let measured = total_tokens - skipped;
+            let elapsed = start.elapsed().as_secs_f64().max(1e-4);
+            println!("[layout] measured={} seconds={elapsed:.6} tok_s={:.2} total_tok_s={observed_tok_s:.2}",
+                measured, measured as f64 / elapsed);
+        }
         if !self.is_stopped() && total_tokens > 0 && train_secs >= 0.05 {
             match active_prec {
                 PrecisionMode::Bf16 | PrecisionMode::F16 => {
@@ -2603,7 +2697,7 @@ impl V17CoordinatorClient {
             actual_batch_size: req_batch,
             declared_batch_size: self.cfg.requested_batch.max(1),
             oom_downscales: 0,
-            actual_optimizer: "adamw_fp32".to_owned(),
+            actual_optimizer: if quantized { "adamw8bit" } else { "adamw_fp32" }.to_owned(),
             actual_autocast,
             actual_deltanet_kernel: "torch".to_owned(),
             actual_lr: base_lr_f64,
@@ -3458,6 +3552,101 @@ mod tests {
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     };
+
+    #[test]
+    fn measured_layout_rejects_stale_incompatible_and_invalid_files() {
+        let state = std::env::temp_dir().join(format!("cg_tune_mock_{}", std::process::id()));
+        let client = V17CoordinatorClient::new(V17ClientConfig {
+            server_url: "http://127.0.0.1".into(),
+            device: BackendChoice::Cpu,
+            layout: "max".into(),
+            vram_limit_bytes: 32 << 30,
+            max_rounds: 1,
+            token: None,
+            anon: true,
+            state_dir: state.clone(),
+            requested_batch: 2,
+            default_seq_len: 4096,
+            spec: ModelSpec::crowd_v1_7(),
+            heartbeat_interval: Duration::ZERO,
+            pause_cfg: ActivityPauseConfig::default(),
+            stop_flag: None,
+            control: None,
+        }).unwrap();
+        let file = state.join("cohort-layout.json");
+        let valid = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"), "device": "Cpu",
+            "gpu": client.detected_gpu_name, "budget": client.cfg.vram_limit_bytes,
+            "seq": 4096, "model": client.cfg.spec.name, "batch": 2
+        });
+        std::fs::write(&file, valid.to_string()).unwrap();
+        assert_eq!(client.measured_microbatch(4096), Some(2));
+        assert_eq!(client.measured_microbatch(2048), None);
+        for key in ["version", "device", "gpu", "budget", "model", "batch"] {
+            let mut bad = valid.clone();
+            bad[key] = serde_json::json!(3);
+            std::fs::write(&file, bad.to_string()).unwrap();
+            assert_eq!(client.measured_microbatch(4096), None, "{key}");
+        }
+        std::fs::write(&file, "{").unwrap();
+        assert_eq!(client.measured_microbatch(4096), None);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(client.measured_microbatch(4096), None);
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    fn flexible_task() -> V17CrossCheckConfig {
+        serde_json::from_value(serde_json::json!({
+            "enabled": true, "targetSeed": 7, "targetLocalSteps": 48,
+            "targetBatchSize": 2, "targetAccumSteps": 8, "flexibleMicrobatch": true
+        })).unwrap()
+    }
+
+    #[test]
+    fn flexible_layout_requires_an_explicit_seeded_assignment() {
+        let strict: V17CrossCheckConfig = serde_json::from_value(serde_json::json!({
+            "enabled": true, "targetSeed": 7, "targetLocalSteps": 48,
+            "targetBatchSize": 2, "targetAccumSteps": 8
+        })).unwrap();
+        assert_eq!(strict.local_layout(4), None);
+        for task in [
+            V17CrossCheckConfig { enabled: false, ..flexible_task() },
+            V17CrossCheckConfig { target_seed: None, ..flexible_task() },
+            V17CrossCheckConfig { target_local_steps: None, ..flexible_task() },
+            V17CrossCheckConfig { target_batch_size: None, ..flexible_task() },
+            V17CrossCheckConfig { target_accum_steps: None, ..flexible_task() },
+            V17CrossCheckConfig { target_accum_steps: Some(0), ..flexible_task() },
+            V17CrossCheckConfig { target_local_steps: Some(usize::MAX), ..flexible_task() },
+            V17CrossCheckConfig { target_accum_steps: Some(usize::MAX), ..flexible_task() },
+        ] {
+            assert_eq!(task.local_layout(4), None);
+        }
+        for batch in [0, 2, 3, 5, 16, usize::MAX] {
+            assert_eq!(flexible_task().local_layout(batch), None);
+        }
+    }
+
+    #[test]
+    fn flexible_layout_preserves_windows_and_partial_optimizer_steps() {
+        fn groups((steps, batch, accum): (usize, usize, usize)) -> Vec<Vec<usize>> {
+            let mut reader = CohortWindowOrder::new(7, 13);
+            let samples: Vec<_> = (0..steps)
+                .flat_map(|i| reader.windows_at(i * batch, batch))
+                .collect();
+            samples.chunks(batch * accum).map(<[usize]>::to_vec).collect()
+        }
+        for batch in [1, 4, 8] {
+            let layout = flexible_task().local_layout(batch).unwrap();
+            assert_eq!(layout, (96 / batch, batch, 16 / batch));
+            assert_eq!(groups(layout), groups((48, 2, 8)));
+        }
+        let mut partial = flexible_task();
+        partial.target_local_steps = Some(18);
+        assert_eq!(partial.local_layout(8), None);
+        assert_eq!(groups(partial.local_layout(4).unwrap()), groups((18, 2, 8)));
+        partial.target_accum_steps = Some(3);
+        assert_eq!(partial.local_layout(4), None);
+    }
 
     #[test]
     fn mt19937_matches_numpy_randomstate_bit_for_bit() {
